@@ -1,0 +1,31 @@
+{
+  "name": "flowcue-v3-desktop",
+  "version": "3.0.0-alpha.1",
+  "private": true,
+  "description": "FlowCue v3.0 — GPU-accelerated Electron + React 19 desktop frontend for FlowCue-Core",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev:web": "vite --host 127.0.0.1 --port 5173",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "electron": "electron .",
+    "start": "npm run build && electron ."
+  },
+  "dependencies": {
+    "@tanstack/react-virtual": "^3.13.12",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zustand": "^5.0.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.10",
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.6",
+    "@vitejs/plugin-react": "^4.6.0",
+    "electron": "^36.4.0",
+    "tailwindcss": "^4.1.10",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

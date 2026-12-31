@@ -1,13 +1,96 @@
 # -*- coding: utf-8 -*-
 import os
-import shutil
 import re
+import shutil
+import sys
 from pathlib import Path
+
+_CACHED_SYSTEM_DOWNLOADS = None
+_CACHED_SYSTEM_DOWNLOADS_SET = False
+
 
 class VideoChecker:
     """Service to check generated video completeness and relocate video files,
     strictly scoped to specific project directories and identifiers.
     """
+
+    @staticmethod
+    def get_system_downloads_dir() -> Path | None:
+        """Resolves the OS Downloads directory once (cached in-process).
+        Honors `FLOWCUE_SYSTEM_DOWNLOADS_DIR` env override for deterministic testing.
+        """
+        env_dir = str(os.environ.get("FLOWCUE_SYSTEM_DOWNLOADS_DIR") or "").strip()
+        if env_dir:
+            return Path(env_dir)
+
+        global _CACHED_SYSTEM_DOWNLOADS, _CACHED_SYSTEM_DOWNLOADS_SET
+        if _CACHED_SYSTEM_DOWNLOADS_SET:
+            return _CACHED_SYSTEM_DOWNLOADS
+
+        resolved: Path | None = None
+        if sys.platform == "win32":
+            try:
+                import winreg
+
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+                ) as key:
+                    val, _ = winreg.QueryValueEx(key, "{374DE290-123F-4565-9164-39C4925E467B}")
+                    if val:
+                        expanded = os.path.expandvars(str(val).strip())
+                        if expanded:
+                            resolved = Path(expanded)
+            except Exception:
+                resolved = None
+
+        if resolved is None:
+            try:
+                resolved = Path.home() / "Downloads"
+            except Exception:
+                resolved = None
+
+        _CACHED_SYSTEM_DOWNLOADS = resolved
+        _CACHED_SYSTEM_DOWNLOADS_SET = True
+        return resolved
+
+    @staticmethod
+    def get_candidate_flow_roots(base_storage_path=None, extra_flow_roots=None) -> list[Path]:
+        """Returns ordered, deduplicated existing `Flow` root directories:
+        1) `{base_storage_path}/Flow` (Priority 1: same-workspace / manual browser setting)
+        2) Any caller-provided `extra_flow_roots`
+        3) System `Downloads/Flow` (Priority 2: zero-setup browser default download folder)
+        """
+        candidates: list[Path] = []
+        if base_storage_path:
+            candidates.append(Path(base_storage_path) / "Flow")
+        for er in (extra_flow_roots or []):
+            if er:
+                candidates.append(Path(er))
+
+        env_override = str(os.environ.get("FLOWCUE_SYSTEM_DOWNLOADS_DIR") or "").strip()
+        sys_dl = VideoChecker.get_system_downloads_dir()
+        if sys_dl:
+            candidates.append(sys_dl / "Flow")
+        if not env_override:
+            try:
+                candidates.append(Path.home() / "Downloads" / "Flow")
+            except Exception:
+                pass
+
+        unique_roots: list[Path] = []
+        seen: set[str] = set()
+        for cand in candidates:
+            try:
+                if not cand.exists() or not cand.is_dir():
+                    continue
+                norm_key = os.path.normcase(str(cand.resolve()))
+            except OSError:
+                continue
+            if norm_key not in seen:
+                seen.add(norm_key)
+                unique_roots.append(cand)
+        return unique_roots
 
     @staticmethod
     def get_file_size_str(filepath):
@@ -20,64 +103,131 @@ class VideoChecker:
             return "未知"
 
     @staticmethod
+    def parse_repeat_variant_stem(stem: str) -> tuple[str, str] | None:
+        """Parses repeat variant stems like '01-a', '11-后-b' -> ('01', 'a'), ('11-后', 'b')."""
+        s = str(stem or "").strip()
+        m = re.match(r"^(.+)-([a-zA-Z])$", s)
+        if not m:
+            return None
+        base = m.group(1).strip()
+        if not base or base.endswith("-"):
+            return None
+        return base, m.group(2).lower()
+
+    @staticmethod
     def is_matching_video_file(filename, seq_num):
-        """Strictly checks if a video filename matches a segment index (seq_num).
-        Ensures digit boundaries to prevent false positives like matching 106 for index 6.
+        """Strictly checks if a video filename matches a segment key or index (e.g. 11, '11', '11-前', '11-后', '01-a').
+        Ensures digit, sub-segment, and repeat-variant boundaries so '01-a.mp4' NEVER falsely matches finalized '01.mp4'.
         """
         ext = Path(filename).suffix.lower()
         if ext not in ['.mp4', '.mov', '.webm', '.avi']:
             return False
 
-        stem = Path(filename).stem
-        
-        # Exact match: "01", "1"
-        if stem.strip() == f"{seq_num:02d}" or stem.strip() == str(seq_num):
-            return True
+        stem = Path(filename).stem.strip()
+        if isinstance(seq_num, int):
+            key_str = f"{seq_num:02d}"
+        else:
+            key_str = str(seq_num or "").strip()
+        if not key_str:
+            return False
 
-        # Boundary regex match:
-        pattern = re.compile(rf'(?:^|[_\-\s\(\[])0*{seq_num}(?=[_\-\s\.\)\]]|$)', re.IGNORECASE)
-        return bool(pattern.search(stem))
+        # Case 0: Repeat variant key like '01-a', '11-后-b'
+        rep_key = VideoChecker.parse_repeat_variant_stem(key_str)
+        if rep_key is not None:
+            r_base, r_letter = rep_key
+            if stem.lower() == f"{r_base}-{r_letter}".lower():
+                return True
+            rep_file = VideoChecker.parse_repeat_variant_stem(stem)
+            if rep_file is None or rep_file[1] != r_letter:
+                return False
+            return VideoChecker.is_matching_video_file(f"{rep_file[0]}{ext}", r_base)
+
+        # Plain keys MUST NOT match repeat variant files (e.g. '01-a.mp4' != finalized '01.mp4')
+        if VideoChecker.parse_repeat_variant_stem(stem) is not None:
+            return False
+
+        # Case A: Sub-segment key like '11-前', '11-后', '03-前', '11-后2'
+        sub_m = re.match(r'^0*(\d+)[_\-](前|后)(\d*)$', key_str)
+        if sub_m:
+            if stem.lower() == key_str.lower():
+                return True
+            num_str, dir_ch, ord_str = sub_m.group(1), sub_m.group(2), sub_m.group(3)
+            pattern = re.compile(
+                rf'(?:^|[_\-\s\(\[])0*{re.escape(num_str)}[_\-]{re.escape(dir_ch)}{re.escape(ord_str)}(?=[_\-\s\.\)\]]|$)',
+                re.IGNORECASE,
+            )
+            return bool(pattern.search(stem))
+
+        # Case B: Normal numeric segment key like 11, '11', '01'
+        if key_str.isdigit():
+            # Strictly exclude any sub-segment file (e.g. '11-前.mp4', '11-后.mp4', '11-后2.mp4')
+            if re.search(r'[_\-](?:前|后)\d*(?=[_\-\s\.\)\]]|$)', stem):
+                return False
+            seq_int = int(key_str)
+            # Exact match: "01", "1"
+            if stem == f"{seq_int:02d}" or stem == str(seq_int):
+                return True
+            # Boundary regex match:
+            pattern = re.compile(rf'(?:^|[_\-\s\(\[])0*{seq_int}(?=[_\-\s\.\)\]]|$)', re.IGNORECASE)
+            return bool(pattern.search(stem))
+
+        # Case C: Any other custom string key
+        return stem.lower() == key_str.lower()
 
     @staticmethod
-    def find_project_folders(search_dir, project_id, index, col1_name):
+    def find_project_folders(search_dir, project_id, index, col1_name, prelisted_entries=None):
         """Finds subdirectories in search_dir that specifically belong to this project."""
-        if not search_dir or not search_dir.exists() or not search_dir.is_dir():
+        if prelisted_entries is None and (not search_dir or not search_dir.exists() or not search_dir.is_dir()):
             return []
 
         idx_prefix = f"{index:02d}_"
+        pid_lower = str(project_id or "").lower()
+        pid_no_flow = pid_lower[:-5] if pid_lower.endswith("-flow") else pid_lower
+        col1_lower = str(col1_name or "").strip().lower()
         matched = []
 
         try:
-            for entry in search_dir.iterdir():
-                if entry.is_dir():
+            entries = (
+                prelisted_entries
+                if prelisted_entries is not None
+                else [entry for entry in search_dir.iterdir() if entry.is_dir()]
+            )
+            # Pass 1: exact match on project_id or project_id without -flow suffix
+            for entry in entries:
+                name_lower = entry.name.lower()
+                if name_lower == pid_lower or name_lower == pid_no_flow:
+                    matched.append(entry)
+
+            # Pass 2: match exact {index:02d}_{col1_name}... prefix when no exact directory name match exists
+            if not matched and col1_lower:
+                for entry in entries:
                     name_lower = entry.name.lower()
-                    pid_lower = project_id.lower()
-                    
-                    # 1. Exact match on project_id or project_id without suffix
-                    if name_lower == pid_lower or name_lower == pid_lower.replace("-flow", ""):
-                        matched.append(entry)
+                    if not name_lower.startswith(idx_prefix):
                         continue
-                        
-                    # 2. Match index prefix (e.g. "02_") and col1_name
-                    if entry.name.startswith(idx_prefix):
-                        if not col1_name or col1_name.lower() in name_lower:
-                            matched.append(entry)
-                            continue
-                            
-                    # 3. Match folder containing full project_id string
-                    if pid_lower in name_lower or pid_lower.replace("-flow", "") in name_lower:
+                    rest = name_lower[len(idx_prefix):]
+                    if rest.endswith("-flow"):
+                        rest = rest[:-5]
+                    if rest == col1_lower or rest.startswith(f"{col1_lower}_"):
                         matched.append(entry)
-                        continue
         except Exception as e:
             print(f"Error finding project folders in {search_dir}: {e}")
 
         return matched
 
     @staticmethod
-    def check_project_videos(project_model, project_path, base_storage_path=None, custom_search_dir=None):
+    def check_project_videos(
+        project_model,
+        project_path,
+        base_storage_path=None,
+        custom_search_dir=None,
+        extra_flow_roots=None,
+        prelisted_flow_roots=None,
+    ):
         """Scans disk for generated video files STRICTLY scoped to:
         1. Post-relocation path (Project internal): {project_path}/downloads/videos/
-        2. Pre-relocation path (Base download): {base_storage_path}/Flow/{project_id}/ (or custom_search_dir)
+        2. Pre-relocation paths (Priority order):
+           a) `{base_storage_path}/Flow/{project_id}/` (or `custom_search_dir` if explicitly specified)
+           b) System `Downloads/Flow/{project_id}/` (and any `extra_flow_roots`)
         """
         if not project_model or not project_model.spanish_segments:
             return {
@@ -106,38 +256,63 @@ class VideoChecker:
         post_relocate_dir = project_path_obj / "downloads" / "videos"
         post_relocate_dir.mkdir(parents=True, exist_ok=True)
 
-        # 2. Pre-relocation directory (Flow download folder under base_storage_path)
+        # 2. Pre-relocation directory (Flow download folder under base_storage_path first, then system Downloads/Flow)
         pre_relocate_search_dirs = []
-        
+        seen_pre_dirs: set[str] = set()
+
+        def _add_pre_dir(d: Path) -> None:
+            try:
+                if not d.exists() or not d.is_dir():
+                    return
+                rk = os.path.normcase(str(d.resolve()))
+            except OSError:
+                return
+            if rk not in seen_pre_dirs:
+                seen_pre_dirs.add(rk)
+                pre_relocate_search_dirs.append(d)
+
         if custom_search_dir:
-            cd = Path(custom_search_dir)
-            if cd.exists():
-                pre_relocate_search_dirs.append(cd)
+            _add_pre_dir(Path(custom_search_dir))
+            pre_relocate_display_str = str(pre_relocate_search_dirs[0]) if pre_relocate_search_dirs else str(custom_search_dir)
         else:
             # Determine base storage path if not explicitly provided
             if not base_storage_path:
                 base_storage_path = project_path_obj.parent
             else:
                 base_storage_path = Path(base_storage_path)
-                
-            flow_base = base_storage_path / "Flow"
-            if flow_base.exists() and flow_base.is_dir():
-                # Locate specific project folders inside base_storage_path/Flow/
-                matched_subfolders = VideoChecker.find_project_folders(flow_base, project_id, index, col1_name)
-                for sf in matched_subfolders:
-                    pre_relocate_search_dirs.append(sf)
-                
-                # Also check direct folder Flow/project_id if not caught above
-                direct_proj_flow = flow_base / project_id
-                if direct_proj_flow.exists() and direct_proj_flow.is_dir():
-                    if direct_proj_flow.resolve() not in [p.resolve() for p in pre_relocate_search_dirs]:
-                        pre_relocate_search_dirs.append(direct_proj_flow)
-                        
-                # Also include Flow root directory as search dir if no subfolder found
-                if not pre_relocate_search_dirs:
-                    pre_relocate_search_dirs.append(flow_base)
 
-        pre_relocate_display_str = str(pre_relocate_search_dirs[0]) if pre_relocate_search_dirs else str(Path(base_storage_path or project_path_obj.parent) / "Flow" / project_id)
+            for flow_base in VideoChecker.get_candidate_flow_roots(
+                base_storage_path,
+                extra_flow_roots=extra_flow_roots,
+            ):
+                root_key = os.path.normcase(str(flow_base))
+                if prelisted_flow_roots is not None and root_key in prelisted_flow_roots:
+                    entries = prelisted_flow_roots[root_key]
+                    matched_subfolders = VideoChecker.find_project_folders(
+                        flow_base,
+                        project_id,
+                        index,
+                        col1_name,
+                        prelisted_entries=entries,
+                    )
+                    for sf in matched_subfolders:
+                        _add_pre_dir(sf)
+                    pid_low = str(project_id or "").lower()
+                    for entry in entries:
+                        if entry.name.lower() == pid_low:
+                            _add_pre_dir(entry)
+                            break
+                else:
+                    matched_subfolders = VideoChecker.find_project_folders(flow_base, project_id, index, col1_name)
+                    for sf in matched_subfolders:
+                        _add_pre_dir(sf)
+                    direct_proj_flow = flow_base / project_id
+                    _add_pre_dir(direct_proj_flow)
+
+            if pre_relocate_search_dirs:
+                pre_relocate_display_str = " | ".join(str(p) for p in pre_relocate_search_dirs)
+            else:
+                pre_relocate_display_str = str(Path(base_storage_path or project_path_obj.parent) / "Flow" / project_id)
 
         # 3. Match segment files STRICTLY inside Post-relocation vs Pre-relocation
         segments_detail = []
@@ -177,86 +352,117 @@ class VideoChecker:
             except OSError:
                 pass
 
+        from models.project_model import ProjectModel
+
+        def _locate_key_file(match_key: str):
+            dl_name = f"{match_key}.mp4"
+            dl_low = dl_name.lower()
+            if dl_low in post_files_by_lower:
+                return post_files_by_lower[dl_low], True
+            for entry in post_entries:
+                if VideoChecker.is_matching_video_file(entry.name, match_key):
+                    return entry, True
+            for _p_dir, by_lower, entries in pre_dir_caches:
+                if dl_low in by_lower:
+                    return by_lower[dl_low], False
+                for entry in entries:
+                    if VideoChecker.is_matching_video_file(entry.name, match_key):
+                        return entry, False
+            return None, False
+
+        def _discover_variant_keys(base_key: str) -> list[str]:
+            found_letters: set[str] = set()
+            all_entries = list(post_entries)
+            for _p_dir, _bl, entries in pre_dir_caches:
+                all_entries.extend(entries)
+            for entry in all_entries:
+                rep_info = VideoChecker.parse_repeat_variant_stem(entry.stem)
+                if rep_info is None:
+                    continue
+                r_base, r_letter = rep_info
+                if VideoChecker.is_matching_video_file(f"{r_base}{entry.suffix}", base_key):
+                    found_letters.add(r_letter)
+            return [f"{base_key}-{lt}" for lt in sorted(found_letters)]
+
         for idx, seg in enumerate(segments):
             seq_num = idx + 1
-            idx_str = f"{seq_num:02d}"
+            seg_key = ProjectModel.get_segment_key(seg, idx)
+            rep_count = ProjectModel.get_segment_repeat_count(seg)
             text = seg.get("text", "")
-            download_name = f"{idx_str}.mp4"
-            download_name_lower = download_name.lower()
-            target_path = post_relocate_dir / download_name
 
-            found_file = None
-            is_already_in_target = False
-
-            # A. Check Post-relocation directory ({project_path}/downloads/videos/)
-            if download_name_lower in post_files_by_lower:
-                found_file = post_files_by_lower[download_name_lower]
-                is_already_in_target = True
+            # If finalized plain file already exists in post_relocate_dir, treat segment as finalized single file
+            final_found, final_in_target = _locate_key_file(seg_key)
+            if final_found is not None and final_in_target:
+                check_keys = [seg_key]
             else:
-                for entry in post_entries:
-                    if VideoChecker.is_matching_video_file(entry.name, seq_num):
-                        found_file = entry
-                        is_already_in_target = True
-                        break
-
-            # B. If not in Post-relocation directory, check Pre-relocation directories
-            if not found_file:
-                for _p_dir, by_lower, entries in pre_dir_caches:
-                    if download_name_lower in by_lower:
-                        found_file = by_lower[download_name_lower]
-                        is_already_in_target = False
-                        break
-                    for entry in entries:
-                        if VideoChecker.is_matching_video_file(entry.name, seq_num):
-                            found_file = entry
-                            is_already_in_target = False
-                            break
-                    if found_file:
-                        break
-
-            # C. Record segment report
-            if found_file:
-                file_size = VideoChecker.get_file_size_str(found_file)
-                if is_already_in_target:
-                    already_count += 1
-                    status_text = "✅ 已归位"
+                disk_variant_keys = _discover_variant_keys(seg_key)
+                if rep_count > 1 or disk_variant_keys:
+                    expected_keys = [
+                        f"{seg_key}-{ProjectModel.repeat_suffix_for_index(r)}"
+                        for r in range(rep_count)
+                    ] if rep_count > 1 else []
+                    seen_k = set()
+                    check_keys = []
+                    for ck in expected_keys + disk_variant_keys:
+                        ck_l = ck.lower()
+                        if ck_l not in seen_k:
+                            seen_k.add(ck_l)
+                            check_keys.append(ck)
                 else:
-                    pending_count += 1
-                    status_text = "⚠️ 待归位"
+                    check_keys = [seg_key]
 
-                segments_detail.append({
-                    "index": seq_num,
-                    "text": text,
-                    "download_name": download_name,
-                    "found": True,
-                    "already_in_target": is_already_in_target,
-                    "status_text": status_text,
-                    "source_path": found_file,
-                    "target_path": target_path,
-                    "file_size": file_size
-                })
-            else:
-                missing_count += 1
-                segments_detail.append({
-                    "index": seq_num,
-                    "text": text,
-                    "download_name": download_name,
-                    "found": False,
-                    "already_in_target": False,
-                    "status_text": "❌ 缺失",
-                    "source_path": None,
-                    "target_path": target_path,
-                    "file_size": "-"
-                })
+            for c_key in check_keys:
+                download_name = f"{c_key}.mp4"
+                target_path = post_relocate_dir / download_name
+                found_file, is_already_in_target = _locate_key_file(c_key)
+
+                if found_file:
+                    file_size = VideoChecker.get_file_size_str(found_file)
+                    if is_already_in_target:
+                        already_count += 1
+                        status_text = "✅ 已归位"
+                    else:
+                        pending_count += 1
+                        status_text = "⚠️ 待归位"
+
+                    segments_detail.append({
+                        "index": seq_num,
+                        "segment_key": c_key,
+                        "label": c_key,
+                        "text": text,
+                        "download_name": download_name,
+                        "found": True,
+                        "already_in_target": is_already_in_target,
+                        "status_text": status_text,
+                        "source_path": found_file,
+                        "target_path": target_path,
+                        "file_size": file_size
+                    })
+                else:
+                    missing_count += 1
+                    segments_detail.append({
+                        "index": seq_num,
+                        "segment_key": c_key,
+                        "label": c_key,
+                        "text": text,
+                        "download_name": download_name,
+                        "found": False,
+                        "already_in_target": False,
+                        "status_text": "❌ 缺失",
+                        "source_path": None,
+                        "target_path": target_path,
+                        "file_size": "-"
+                    })
 
         found_count = already_count + pending_count
-        completion_rate = (found_count / total_segments * 100.0) if total_segments > 0 else 0.0
+        effective_total = max(total_segments, len(segments_detail))
+        completion_rate = (found_count / effective_total * 100.0) if effective_total > 0 else 0.0
 
         return {
             "project_id": project_id,
             "project_name": col1_name or project_id,
             "project_path": str(project_path),
-            "total_segments": total_segments,
+            "total_segments": effective_total,
             "found_count": found_count,
             "already_count": already_count,
             "pending_count": pending_count,
@@ -278,13 +484,37 @@ class VideoChecker:
         pending_count_total = 0
         missing_count_total = 0
 
+        # Pre-list candidate Flow roots once to avoid repeated iterdir() per project
+        prelisted_flow_roots: dict[str, list[Path]] = {}
+        try:
+            for flow_base in VideoChecker.get_candidate_flow_roots(base_storage_path):
+                root_key = os.path.normcase(str(flow_base))
+                if root_key in prelisted_flow_roots:
+                    continue
+                if flow_base.exists() and flow_base.is_dir():
+                    try:
+                        prelisted_flow_roots[root_key] = [
+                            entry for entry in flow_base.iterdir() if entry.is_dir()
+                        ]
+                    except OSError:
+                        prelisted_flow_roots[root_key] = []
+                else:
+                    prelisted_flow_roots[root_key] = []
+        except Exception:
+            prelisted_flow_roots = {}
+
         for proj in projects_list:
             proj_path = proj.get("path")
             if not proj_path or not Path(proj_path).exists():
                 continue
                 
             proj_model = ProjectModel(proj_path)
-            report = VideoChecker.check_project_videos(proj_model, proj_path, base_storage_path=base_storage_path)
+            report = VideoChecker.check_project_videos(
+                proj_model,
+                proj_path,
+                base_storage_path=base_storage_path,
+                prelisted_flow_roots=prelisted_flow_roots,
+            )
             projects_reports.append(report)
 
             if report["completion_rate"] >= 100.0 and report["pending_count"] == 0:
@@ -311,6 +541,7 @@ class VideoChecker:
         moved_count = 0
         already_count = 0
         error_msgs = []
+        touched_src_dirs: set[Path] = set()
 
         for item in details:
             if not item.get("found") or not item.get("source_path"):
@@ -326,12 +557,21 @@ class VideoChecker:
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(src), str(dst))
+                touched_src_dirs.add(src.parent)
                 item["source_path"] = dst
                 item["already_in_target"] = True
                 item["status_text"] = "✅ 已归位"
                 moved_count += 1
             except Exception as e:
                 error_msgs.append(f"移动 {src.name} 失败: {e}")
+
+        # Clean up empty temporary Flow/{project_id} subfolders after relocation
+        for d in touched_src_dirs:
+            try:
+                if d.is_dir() and d.parent.name.lower() == "flow":
+                    d.rmdir()
+            except OSError:
+                pass
 
         # Update summary counters in report
         if moved_count > 0:
@@ -375,7 +615,7 @@ class VideoChecker:
         }
 
     @staticmethod
-    def delete_segment_video_files(project_model, project_path, segment_indices, base_storage_path=None):
+    def delete_segment_video_files(project_model, project_path, segment_indices, base_storage_path=None, extra_flow_roots=None):
         """Deletes video files on disk for specific segment indices and resets their metadata."""
         if not project_model or not project_path or not segment_indices:
             return {"deleted_count": 0, "errors": []}
@@ -385,42 +625,63 @@ class VideoChecker:
         
         # Determine pre-relocate search directories
         pre_relocate_search_dirs = []
+        seen_pre_dirs: set[str] = set()
         if not base_storage_path:
             base_storage_path = project_path_obj.parent
         else:
             base_storage_path = Path(base_storage_path)
 
-        flow_base = base_storage_path / "Flow"
-        if flow_base.exists() and flow_base.is_dir():
-            project_id = getattr(project_model, "project_id", project_path_obj.name)
-            index = getattr(project_model, "index", 1)
-            col1_name = getattr(project_model, "col1_name", "")
+        project_id = getattr(project_model, "project_id", project_path_obj.name)
+        index = getattr(project_model, "index", 1)
+        col1_name = getattr(project_model, "col1_name", "")
+
+        for flow_base in VideoChecker.get_candidate_flow_roots(
+            base_storage_path,
+            extra_flow_roots=extra_flow_roots,
+        ):
             matched_subfolders = VideoChecker.find_project_folders(flow_base, project_id, index, col1_name)
             for sf in matched_subfolders:
-                pre_relocate_search_dirs.append(sf)
+                rk = os.path.normcase(str(sf.resolve()))
+                if rk not in seen_pre_dirs:
+                    seen_pre_dirs.add(rk)
+                    pre_relocate_search_dirs.append(sf)
             direct_proj_flow = flow_base / project_id
             if direct_proj_flow.exists() and direct_proj_flow.is_dir():
-                if direct_proj_flow.resolve() not in [p.resolve() for p in pre_relocate_search_dirs]:
+                rk = os.path.normcase(str(direct_proj_flow.resolve()))
+                if rk not in seen_pre_dirs:
+                    seen_pre_dirs.add(rk)
                     pre_relocate_search_dirs.append(direct_proj_flow)
-            if not pre_relocate_search_dirs:
-                pre_relocate_search_dirs.append(flow_base)
+
+        ws_flow_base = base_storage_path / "Flow"
+        if not pre_relocate_search_dirs and ws_flow_base.exists() and ws_flow_base.is_dir():
+            pre_relocate_search_dirs.append(ws_flow_base)
 
         deleted_files_count = 0
         error_msgs = []
         segments = project_model.spanish_segments if project_model else []
 
+        from models.project_model import ProjectModel
+
         for idx in segment_indices:
             if idx < 0 or idx >= len(segments):
                 continue
             
-            seq_num = idx + 1
+            seg_key = ProjectModel.get_segment_key(segments[idx], idx)
             files_to_delete = set()
+
+            def _entry_matches_seg_or_variant(entry_obj: Path, base_k: str) -> bool:
+                if VideoChecker.is_matching_video_file(entry_obj.name, base_k):
+                    return True
+                rep_i = VideoChecker.parse_repeat_variant_stem(entry_obj.stem)
+                if rep_i is not None:
+                    return VideoChecker.is_matching_video_file(f"{rep_i[0]}{entry_obj.suffix}", base_k)
+                return False
 
             # 1. Look in post-relocate directory
             if post_relocate_dir.exists():
                 try:
                     for entry in post_relocate_dir.iterdir():
-                        if entry.is_file() and VideoChecker.is_matching_video_file(entry.name, seq_num):
+                        if entry.is_file() and _entry_matches_seg_or_variant(entry, seg_key):
                             files_to_delete.add(entry)
                 except Exception as e:
                     error_msgs.append(f"扫描目录 {post_relocate_dir} 失败: {e}")
@@ -430,7 +691,7 @@ class VideoChecker:
                 if p_dir.exists() and p_dir.is_dir():
                     try:
                         for entry in p_dir.iterdir():
-                            if entry.is_file() and VideoChecker.is_matching_video_file(entry.name, seq_num):
+                            if entry.is_file() and _entry_matches_seg_or_variant(entry, seg_key):
                                 files_to_delete.add(entry)
                     except Exception as e:
                         error_msgs.append(f"扫描目录 {p_dir} 失败: {e}")

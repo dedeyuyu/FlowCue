@@ -100,7 +100,7 @@ class VideoCheckDialog(QDialog):
         main_layout.setSpacing(12)
         
         # 1. Double Path Scoping Bar
-        group_search_dir = QGroupBox("📁 视频排查路径（精准双路径锁定）")
+        group_search_dir = QGroupBox("📁 视频排查路径（自动兼容项目路径 Flow 与浏览器默认下载目录 Downloads/Flow）")
         dir_layout = QVBoxLayout(group_search_dir)
         dir_layout.setContentsMargins(12, 12, 12, 12)
         dir_layout.setSpacing(6)
@@ -252,54 +252,57 @@ class VideoCheckDialog(QDialog):
             self.btn_relocate.setStyleSheet("background-color: #9CA3AF; color: white; font-weight: bold;")
 
         details = self.report.get("segments_detail", [])
-        self.table_details.setRowCount(len(details))
         from services.theme_manager import ThemeManager
-        
-        for r, item in enumerate(details):
-            # 0. Index
-            self.table_details.setItem(r, 0, QTableWidgetItem(str(item["index"])))
-            
-            # 1. Text
-            self.table_details.setItem(r, 1, QTableWidgetItem(item["text"]))
-            
-            # 2. Download name
-            self.table_details.setItem(r, 2, QTableWidgetItem(item["download_name"]))
-            
-            # 3. Status
-            status_str = item.get("status_text", "❌ 缺失")
-            status_item = QTableWidgetItem(status_str)
-            if item.get("already_in_target"):
-                orig_bg_hex = "#d1fae5"
-                status_fg_hex = "#10b981"
-            elif item["found"]:
-                orig_bg_hex = "#fef3c7"
-                status_fg_hex = "#d97706"
-            else:
-                orig_bg_hex = "#fee2e2"
-                status_fg_hex = "#ef4444"
+        from views.table_delegates import bulk_table_update
+        with bulk_table_update(self.table_details):
+            self.table_details.setRowCount(len(details))
+            for r, item in enumerate(details):
+                # 0. Index / segment label (e.g. '11', '11-前', '11-后')
+                raw_lbl = str(item.get("label") or item["index"])
+                disp_lbl = str(int(raw_lbl)) if raw_lbl.isdigit() else raw_lbl
+                self.table_details.setItem(r, 0, QTableWidgetItem(disp_lbl))
                 
-            status_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.table_details.setItem(r, 3, status_item)
-            
-            # 4. File size
-            self.table_details.setItem(r, 4, QTableWidgetItem(item["file_size"]))
-            
-            # 5. Path
-            path_str = str(item["source_path"]) if item.get("source_path") else "未找到文件"
-            self.table_details.setItem(r, 5, QTableWidgetItem(path_str))
-            
-            # Apply row background and readable foreground color (supports both light & dark modes)
-            bg_c, fg_c = ThemeManager.adapt_item_bg_fg(orig_bg_hex)
-            for c in range(6):
-                it = self.table_details.item(r, c)
-                if it:
-                    it.setData(int(Qt.ItemDataRole.UserRole) + 998, orig_bg_hex)
-                    it.setBackground(bg_c)
-                    if c == 3:
-                        _, st_fg = ThemeManager.adapt_item_bg_fg(orig_bg_hex, status_fg_hex)
-                        it.setForeground(st_fg)
-                    else:
-                        it.setForeground(fg_c)
+                # 1. Text
+                self.table_details.setItem(r, 1, QTableWidgetItem(item["text"]))
+                
+                # 2. Download name
+                self.table_details.setItem(r, 2, QTableWidgetItem(item["download_name"]))
+                
+                # 3. Status
+                status_str = item.get("status_text", "❌ 缺失")
+                status_item = QTableWidgetItem(status_str)
+                if item.get("already_in_target"):
+                    orig_bg_hex = "#d1fae5"
+                    status_fg_hex = "#10b981"
+                elif item["found"]:
+                    orig_bg_hex = "#fef3c7"
+                    status_fg_hex = "#d97706"
+                else:
+                    orig_bg_hex = "#fee2e2"
+                    status_fg_hex = "#ef4444"
+                    
+                status_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.table_details.setItem(r, 3, status_item)
+                
+                # 4. File size
+                self.table_details.setItem(r, 4, QTableWidgetItem(item["file_size"]))
+                
+                # 5. Path
+                path_str = str(item["source_path"]) if item.get("source_path") else "未找到文件"
+                self.table_details.setItem(r, 5, QTableWidgetItem(path_str))
+                
+                # Apply row background and readable foreground color (supports both light & dark modes)
+                bg_c, fg_c = ThemeManager.adapt_item_bg_fg(orig_bg_hex)
+                for c in range(6):
+                    it = self.table_details.item(r, c)
+                    if it:
+                        it.setData(int(Qt.ItemDataRole.UserRole) + 998, orig_bg_hex)
+                        it.setBackground(bg_c)
+                        if c == 3:
+                            _, st_fg = ThemeManager.adapt_item_bg_fg(orig_bg_hex, status_fg_hex)
+                            it.setForeground(st_fg)
+                        else:
+                            it.setForeground(fg_c)
 
     def do_relocate(self):
         res = VideoChecker.relocate_found_videos(self.report)
@@ -322,8 +325,27 @@ class VideoCheckDialog(QDialog):
         self.refresh_report()
         
         main_win = self.window()
-        if hasattr(main_win, "reload_projects_list"):
-            main_win.reload_projects_list()
+        if (main_win is self or not hasattr(main_win, "reload_projects_list")) and self.parent() is not None:
+            main_win = self.parent().window()
+        target_path = getattr(self, "base_storage_path", None) or getattr(self, "project_path", None)
+        ws = None
+        if main_win is not None and target_path:
+            if hasattr(main_win, "find_workspace_for_project_path"):
+                ws = main_win.find_workspace_for_project_path(target_path)
+            if ws is None and hasattr(main_win, "get_all_workspaces"):
+                try:
+                    norm_target = Path(str(target_path)).resolve()
+                    for candidate in (main_win.get_all_workspaces() or []):
+                        sm = getattr(candidate, "storage_manager", None)
+                        bp = sm.get_base_path() if sm else None
+                        if bp and Path(str(bp)).resolve() == norm_target:
+                            ws = candidate
+                            break
+                except Exception:
+                    pass
+        reload_target = ws or main_win
+        if reload_target is not None and hasattr(reload_target, "reload_projects_list"):
+            reload_target.reload_projects_list()
 
 
 class BatchVideoCheckDialog(QDialog):
@@ -400,7 +422,7 @@ class BatchVideoCheckDialog(QDialog):
         main_layout.setSpacing(12)
         
         # 1. Header Info
-        header_box = QGroupBox("📊 全项目视频完成度汇总概览")
+        header_box = QGroupBox("📊 全项目视频完成度汇总概览（自动识别项目路径与浏览器下载目录中的 Flow 视频）")
         h_layout = QVBoxLayout(header_box)
         
         cards_layout = QHBoxLayout()
@@ -483,87 +505,88 @@ class BatchVideoCheckDialog(QDialog):
             self.btn_batch_relocate.setStyleSheet("background-color: #9CA3AF; color: white; font-weight: bold;")
 
         reports = self.batch_report.get("projects_reports", [])
-        self.table_projects.setRowCount(len(reports))
         from services.theme_manager import ThemeManager
-        
-        for r, proj_rep in enumerate(reports):
-            # 0. ID
-            pid = proj_rep.get("project_id", "")
-            self.table_projects.setItem(r, 0, QTableWidgetItem(pid))
-            
-            # 1. Name
-            pname = proj_rep.get("project_name", pid)
-            self.table_projects.setItem(r, 1, QTableWidgetItem(pname))
-            
-            # 2. Segments
-            tot_seg = proj_rep.get("total_segments", 0)
-            self.table_projects.setItem(r, 2, QTableWidgetItem(str(tot_seg)))
-            
-            # 3. Already
-            already = proj_rep.get("already_count", 0)
-            it_already = QTableWidgetItem(str(already))
-            self.table_projects.setItem(r, 3, it_already)
-            
-            # 4. Pending
-            pending = proj_rep.get("pending_count", 0)
-            it_pending = QTableWidgetItem(str(pending))
-            self.table_projects.setItem(r, 4, it_pending)
-            
-            # 5. Missing
-            missing = proj_rep.get("missing_count", 0)
-            it_missing = QTableWidgetItem(str(missing))
-            self.table_projects.setItem(r, 5, it_missing)
-            
-            # 6. Completion rate
-            rate = proj_rep.get("completion_rate", 0.0)
-            it_rate = QTableWidgetItem(f"{rate:.1f}%")
-            it_rate.setFont(self.font())
-            self.table_projects.setItem(r, 6, it_rate)
-            
-            # Row highlight color (with automatic dark-mode high-contrast adaptation)
-            if rate >= 100.0 and pending == 0:
-                orig_bg_hex = "#d1fae5"
-            elif pending > 0:
-                orig_bg_hex = "#fef3c7"
-            else:
-                orig_bg_hex = "#fee2e2" if missing > 0 else "#ffffff"
+        from views.table_delegates import bulk_table_update
+        with bulk_table_update(self.table_projects):
+            self.table_projects.setRowCount(len(reports))
+            for r, proj_rep in enumerate(reports):
+                # 0. ID
+                pid = proj_rep.get("project_id", "")
+                self.table_projects.setItem(r, 0, QTableWidgetItem(pid))
                 
-            bg_c, fg_c = ThemeManager.adapt_item_bg_fg(orig_bg_hex)
-            for c in range(7):
-                it = self.table_projects.item(r, c)
-                if it:
-                    it.setData(int(Qt.ItemDataRole.UserRole) + 998, orig_bg_hex)
-                    it.setBackground(bg_c)
-                    it.setForeground(fg_c)
-
-            # Column-specific status accents
-            _, fg_ok = ThemeManager.adapt_item_bg_fg(orig_bg_hex, "#059669")
-            it_already.setForeground(fg_ok)
-            if pending > 0:
-                _, fg_pend = ThemeManager.adapt_item_bg_fg(orig_bg_hex, "#d97706")
-                it_pending.setForeground(fg_pend)
-            if missing > 0:
-                _, fg_miss = ThemeManager.adapt_item_bg_fg(orig_bg_hex, "#dc2626")
-                it_missing.setForeground(fg_miss)
+                # 1. Name
+                pname = proj_rep.get("project_name", pid)
+                self.table_projects.setItem(r, 1, QTableWidgetItem(pname))
+                
+                # 2. Segments
+                tot_seg = proj_rep.get("total_segments", 0)
+                self.table_projects.setItem(r, 2, QTableWidgetItem(str(tot_seg)))
+                
+                # 3. Already
+                already = proj_rep.get("already_count", 0)
+                it_already = QTableWidgetItem(str(already))
+                self.table_projects.setItem(r, 3, it_already)
+                
+                # 4. Pending
+                pending = proj_rep.get("pending_count", 0)
+                it_pending = QTableWidgetItem(str(pending))
+                self.table_projects.setItem(r, 4, it_pending)
+                
+                # 5. Missing
+                missing = proj_rep.get("missing_count", 0)
+                it_missing = QTableWidgetItem(str(missing))
+                self.table_projects.setItem(r, 5, it_missing)
+                
+                # 6. Completion rate
+                rate = proj_rep.get("completion_rate", 0.0)
+                it_rate = QTableWidgetItem(f"{rate:.1f}%")
+                it_rate.setFont(self.font())
+                self.table_projects.setItem(r, 6, it_rate)
+                
+                # Row highlight color (with automatic dark-mode high-contrast adaptation)
+                if rate >= 100.0 and pending == 0:
+                    orig_bg_hex = "#d1fae5"
+                elif pending > 0:
+                    orig_bg_hex = "#fef3c7"
+                else:
+                    orig_bg_hex = "#fee2e2" if missing > 0 else "#ffffff"
                     
-            # 7. Operations Widget (View Detail & Relocate Single)
-            op_widget = QWidget()
-            op_layout = QHBoxLayout(op_widget)
-            op_layout.setContentsMargins(4, 2, 4, 2)
-            op_layout.setSpacing(6)
-            
-            btn_detail = QPushButton("🔍 明细")
-            btn_detail.setStyleSheet("background-color: #0284C7; color: white; padding: 3px 8px; font-size: 11px;")
-            btn_detail.clicked.connect(lambda _, rep=proj_rep: self.open_project_detail_dialog(rep))
-            op_layout.addWidget(btn_detail)
-            
-            if pending > 0:
-                btn_rel_single = QPushButton("📦 归位")
-                btn_rel_single.setStyleSheet("background-color: #10B981; color: white; padding: 3px 8px; font-size: 11px;")
-                btn_rel_single.clicked.connect(lambda _, rep=proj_rep: self.relocate_single_project(rep))
-                op_layout.addWidget(btn_rel_single)
+                bg_c, fg_c = ThemeManager.adapt_item_bg_fg(orig_bg_hex)
+                for c in range(7):
+                    it = self.table_projects.item(r, c)
+                    if it:
+                        it.setData(int(Qt.ItemDataRole.UserRole) + 998, orig_bg_hex)
+                        it.setBackground(bg_c)
+                        it.setForeground(fg_c)
+
+                # Column-specific status accents
+                _, fg_ok = ThemeManager.adapt_item_bg_fg(orig_bg_hex, "#059669")
+                it_already.setForeground(fg_ok)
+                if pending > 0:
+                    _, fg_pend = ThemeManager.adapt_item_bg_fg(orig_bg_hex, "#d97706")
+                    it_pending.setForeground(fg_pend)
+                if missing > 0:
+                    _, fg_miss = ThemeManager.adapt_item_bg_fg(orig_bg_hex, "#dc2626")
+                    it_missing.setForeground(fg_miss)
+                        
+                # 7. Operations Widget (View Detail & Relocate Single)
+                op_widget = QWidget()
+                op_layout = QHBoxLayout(op_widget)
+                op_layout.setContentsMargins(4, 2, 4, 2)
+                op_layout.setSpacing(6)
                 
-            self.table_projects.setCellWidget(r, 7, op_widget)
+                btn_detail = QPushButton("🔍 明细")
+                btn_detail.setStyleSheet("background-color: #0284C7; color: white; padding: 3px 8px; font-size: 11px;")
+                btn_detail.clicked.connect(lambda _, rep=proj_rep: self.open_project_detail_dialog(rep))
+                op_layout.addWidget(btn_detail)
+                
+                if pending > 0:
+                    btn_rel_single = QPushButton("📦 归位")
+                    btn_rel_single.setStyleSheet("background-color: #10B981; color: white; padding: 3px 8px; font-size: 11px;")
+                    btn_rel_single.clicked.connect(lambda _, rep=proj_rep: self.relocate_single_project(rep))
+                    op_layout.addWidget(btn_rel_single)
+                    
+                self.table_projects.setCellWidget(r, 7, op_widget)
 
     def open_project_detail_dialog(self, proj_rep):
         from models.project_model import ProjectModel
@@ -589,8 +612,27 @@ class BatchVideoCheckDialog(QDialog):
         self.refresh_batch_report()
         
         main_win = self.window()
-        if hasattr(main_win, "reload_projects_list"):
-            main_win.reload_projects_list()
+        if (main_win is self or not hasattr(main_win, "reload_projects_list")) and self.parent() is not None:
+            main_win = self.parent().window()
+        target_path = getattr(self, "base_storage_path", None) or getattr(self, "project_path", None)
+        ws = None
+        if main_win is not None and target_path:
+            if hasattr(main_win, "find_workspace_for_project_path"):
+                ws = main_win.find_workspace_for_project_path(target_path)
+            if ws is None and hasattr(main_win, "get_all_workspaces"):
+                try:
+                    norm_target = Path(str(target_path)).resolve()
+                    for candidate in (main_win.get_all_workspaces() or []):
+                        sm = getattr(candidate, "storage_manager", None)
+                        bp = sm.get_base_path() if sm else None
+                        if bp and Path(str(bp)).resolve() == norm_target:
+                            ws = candidate
+                            break
+                except Exception:
+                    pass
+        reload_target = ws or main_win
+        if reload_target is not None and hasattr(reload_target, "reload_projects_list"):
+            reload_target.reload_projects_list()
 
     def do_batch_relocate(self):
         res = VideoChecker.relocate_batch_videos(self.batch_report)
@@ -610,5 +652,24 @@ class BatchVideoCheckDialog(QDialog):
         self.refresh_batch_report()
         
         main_win = self.window()
-        if hasattr(main_win, "reload_projects_list"):
-            main_win.reload_projects_list()
+        if (main_win is self or not hasattr(main_win, "reload_projects_list")) and self.parent() is not None:
+            main_win = self.parent().window()
+        target_path = getattr(self, "base_storage_path", None) or getattr(self, "project_path", None)
+        ws = None
+        if main_win is not None and target_path:
+            if hasattr(main_win, "find_workspace_for_project_path"):
+                ws = main_win.find_workspace_for_project_path(target_path)
+            if ws is None and hasattr(main_win, "get_all_workspaces"):
+                try:
+                    norm_target = Path(str(target_path)).resolve()
+                    for candidate in (main_win.get_all_workspaces() or []):
+                        sm = getattr(candidate, "storage_manager", None)
+                        bp = sm.get_base_path() if sm else None
+                        if bp and Path(str(bp)).resolve() == norm_target:
+                            ws = candidate
+                            break
+                except Exception:
+                    pass
+        reload_target = ws or main_win
+        if reload_target is not None and hasattr(reload_target, "reload_projects_list"):
+            reload_target.reload_projects_list()

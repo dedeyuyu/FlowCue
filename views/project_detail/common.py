@@ -11,10 +11,10 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                              QPushButton, QTextEdit, QTableWidget, QTableWidgetItem, 
                              QHeaderView, QTabWidget, QListWidget, QListWidgetItem, 
                              QMessageBox, QSplitter, QLineEdit, QAbstractItemView, 
-                              QToolTip, QComboBox, QFrame, QDialog, QCheckBox, QScrollArea,
+                              QToolTip, QComboBox, QSpinBox, QFrame, QDialog, QCheckBox, QScrollArea,
                              QInputDialog, QMenu)
 from PyQt6.QtCore import Qt, pyqtSlot, QUrl, QTimer, QDateTime
-from PyQt6.QtGui import QDesktopServices, QGuiApplication, QCursor, QPixmap
+from PyQt6.QtGui import QDesktopServices, QGuiApplication, QCursor, QPixmap, QColor
 from models.project_model import ProjectModel
 from services.text_processor import TextProcessor
 from services.downloader import DownloadThread
@@ -22,6 +22,12 @@ from services.downloader import DownloadThread
 
 class NoWheelComboBox(QComboBox):
     """禁用鼠标滚轮切换选项的下拉框，防止鼠标停留滚动时误改片段配置"""
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class NoWheelSpinBox(QSpinBox):
+    """禁用鼠标滚轮调整数值的微调框，防止页面滚动时误改配置"""
     def wheelEvent(self, event):
         event.ignore()
 
@@ -35,6 +41,7 @@ def flip_image_horizontally_replace(file_path) -> Path:
     """
     import gc
     import time
+    import uuid
     from PIL import Image, ImageOps
 
     path = Path(file_path)
@@ -52,7 +59,7 @@ def flip_image_horizontally_replace(file_path) -> Path:
         flipped = transposed.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         flipped.load()
 
-    tmp_path = path.with_name(f".flip_tmp_{int(time.time() * 1000)}_{os.getpid()}{path.suffix}")
+    tmp_path = path.with_name(f".flip_tmp_{int(time.time() * 1000)}_{os.getpid()}_{uuid.uuid4().hex[:8]}{path.suffix}")
     try:
         save_img = flipped
         if ext in (".jpg", ".jpeg"):
@@ -74,9 +81,18 @@ def flip_image_horizontally_replace(file_path) -> Path:
             raise RuntimeError("翻转后的新图片写入失败")
 
         gc.collect()
-        if path.exists():
-            path.unlink()
-        tmp_path.rename(path)
+        last_err = None
+        for attempt in range(4):
+            try:
+                os.replace(str(tmp_path), str(path))
+                last_err = None
+                break
+            except PermissionError as pe:
+                last_err = pe
+                gc.collect()
+                time.sleep(0.06 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
         return path
     except Exception:
         if tmp_path.exists():

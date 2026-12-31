@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QUrl, QRectF, pyqtSignal
 from PyQt6.QtGui import (
-    QColor, QFont, QDesktopServices, QPainter, QPen, QBrush, QLinearGradient
+    QColor, QFont, QDesktopServices, QGuiApplication, QPainter, QPen, QBrush, QLinearGradient
 )
 
 # Optional multimedia support - graceful fallback if not installed
@@ -286,6 +286,11 @@ class VideoCompareWidget(QWidget):
         self._continuous_preview_active = False
         self._last_merged_result = None
         self._applied_cfg_pads = None  # (pad_before, pad_after) last applied from config
+        self._pending_seek_sec = None
+        from services.perf_runtime import CoalescedInvoker
+        self._cut_save_coalescer = CoalescedInvoker(self._flush_project_save, delay_ms=250, parent=self)
+        self._seek_coalescer = CoalescedInvoker(self._do_media_seek, delay_ms=65, parent=self)
+        self._extract_save_coalescer = CoalescedInvoker(self._flush_project_save, delay_ms=500, parent=self)
         self.init_ui()
 
     def init_ui(self):
@@ -829,7 +834,7 @@ class VideoCompareWidget(QWidget):
 
         right_layout.addWidget(compare_splitter, stretch=1)
 
-        # Similarity score & Streamlined 3 Core Actions Bar (调整时长 / 替换重跑核对 / 直接删除)
+        # Similarity score & Streamlined Actions Bar
         action_layout = QHBoxLayout()
         action_layout.setSpacing(6)
 
@@ -839,31 +844,87 @@ class VideoCompareWidget(QWidget):
 
         action_layout.addStretch()
 
-        # Core Action: Replace / Re-verify current segment (自动归位新生成的视频并重新核对切气口)
-        self.btn_extract_single = QPushButton("🔄 替换 / 重新核对本段")
-        self.btn_extract_single.setStyleSheet("background-color: #0D9488; color: white; padding: 6px 10px;")
-        self.btn_extract_single.setEnabled(False)
-        self.btn_extract_single.setToolTip(
-            "【时间线核心操作：替换】\n"
-            "• 如果您刚用 JSON 重新生成了这一段的新视频，点击即可自动将新视频归位替换老视频，并重新跑一遍 AI 核对与气口剪切！\n"
-            "• 如果视频已在本地，点击将强制重新跑一遍本段 AI 语音核对与气口剪切。"
-        )
-        self.btn_extract_single.clicked.connect(self.replace_or_reverify_current_segment)
-        action_layout.addWidget(self.btn_extract_single)
+        # 已移除冗余的「替换 / 重新核对本段」与「标记待删」按钮（极速核对已覆盖重核），保留空属性防历史引用异常
+        self.btn_extract_single = None
+        self.btn_mark_delete = None
 
-        # Core Action: Direct Delete current wrong video (直接删除错误视频，方便直接复制 JSON 重新生成)
-        self.btn_delete_single_now = QPushButton("🗑️ 直接删除此视频")
-        self.btn_delete_single_now.setStyleSheet("background-color: #DC2626; color: white; padding: 6px 10px;")
+        # 往前加片段（如 11-前）
+        self.btn_add_seg_before = QPushButton("⬅️ 往前加片段")
+        self.btn_add_seg_before.setObjectName("btn_add_seg_before")
+        self.btn_add_seg_before.setStyleSheet("""
+            QPushButton#btn_add_seg_before {
+                background-color: #0284C7;
+                color: white;
+                padding: 6px 9px;
+            }
+            QPushButton#btn_add_seg_before:hover { background-color: #0369A1; }
+            QPushButton#btn_add_seg_before:disabled { background-color: #D7CCC8; color: #A1887F; }
+        """)
+        self.btn_add_seg_before.setToolTip(
+            "在当前片段前面插入补录片段（如 11-前）：\n"
+            "• 手动输入前面缺失的文本内容\n"
+            "• 自动沿用当前片段的图片与生成提示词/运镜预设，仅按新文本重新计算时长\n"
+            "• 不影响后续已有视频的编号；生成后自动按顺序切气口并合并"
+        )
+        self.btn_add_seg_before.setEnabled(False)
+        self.btn_add_seg_before.clicked.connect(lambda: self.open_insert_sub_segment_dialog("before"))
+        action_layout.addWidget(self.btn_add_seg_before)
+
+        # 往后加片段（如 11-后）
+        self.btn_add_seg_after = QPushButton("➡️ 往后加片段")
+        self.btn_add_seg_after.setObjectName("btn_add_seg_after")
+        self.btn_add_seg_after.setStyleSheet("""
+            QPushButton#btn_add_seg_after {
+                background-color: #7C3AED;
+                color: white;
+                padding: 6px 9px;
+            }
+            QPushButton#btn_add_seg_after:hover { background-color: #6D28D9; }
+            QPushButton#btn_add_seg_after:disabled { background-color: #D7CCC8; color: #A1887F; }
+        """)
+        self.btn_add_seg_after.setToolTip(
+            "在当前片段后面插入补录片段（如 11-后）：\n"
+            "• 手动输入后面缺失的文本内容\n"
+            "• 自动沿用当前片段的图片与生成提示词/运镜预设，仅按新文本重新计算时长\n"
+            "• 不影响后续已有视频的编号；生成后自动按顺序切气口并合并"
+        )
+        self.btn_add_seg_after.setEnabled(False)
+        self.btn_add_seg_after.clicked.connect(lambda: self.open_insert_sub_segment_dialog("after"))
+        action_layout.addWidget(self.btn_add_seg_after)
+
+        # Manual AI Text Fix for stubbornly failing / policy-violating segment
+        self.btn_ai_fix_text_compare = QPushButton("✨ AI改词")
+        self.btn_ai_fix_text_compare.setObjectName("btn_ai_fix_text_compare")
+        self.btn_ai_fix_text_compare.setStyleSheet("""
+            QPushButton#btn_ai_fix_text_compare {
+                background-color: #EA580C;
+                color: white;
+                padding: 6px 9px;
+            }
+            QPushButton#btn_ai_fix_text_compare:hover { background-color: #C2410C; }
+            QPushButton#btn_ai_fix_text_compare:disabled { background-color: #D7CCC8; color: #A1887F; }
+        """)
+        self.btn_ai_fix_text_compare.setToolTip(
+            "当前片段因违反 Flow 规则反复生成失败时，手动一键让 AI 修改本句文本：\n"
+            "• 同步重算字数、时长与生成提示词\n"
+            "• 同步修改后期核对用的分段字幕文本 (custom_srt_text)"
+        )
+        self.btn_ai_fix_text_compare.setEnabled(False)
+        self.btn_ai_fix_text_compare.clicked.connect(lambda _checked=False: self.trigger_ai_fix_current_segment())
+        action_layout.addWidget(self.btn_ai_fix_text_compare)
+
+        # Core Action: Direct Delete current wrong video
+        self.btn_delete_single_now = QPushButton("🗑️ 直接删除")
+        self.btn_delete_single_now.setStyleSheet("background-color: #DC2626; color: white; padding: 6px 9px;")
         self.btn_delete_single_now.setToolTip(
-            "【时间线核心操作：删除】\n"
-            "发现当前片段字幕错了或画面不对时，一键删除当前错误视频并重置为【❌ 缺失】状态。\n"
-            "删除后可直接复制 JSON 重新生成新视频，生成完再点左侧【🔄 替换 / 重新核对本段】即可！"
+            "发现当前片段字幕错了或画面不对时，一键删除当前错误视频并重置为【❌ 缺失】状态，\n"
+            "删除后可直接重新生成新视频，生成完点上方【🚀 极速核对（单任务）】自动归位核对。"
         )
         self.btn_delete_single_now.clicked.connect(self.delete_current_segment_video_immediately)
         action_layout.addWidget(self.btn_delete_single_now)
 
-        self.btn_mark_checked = QPushButton("✅ 标记核对无误")
-        self.btn_mark_checked.setStyleSheet("background-color: #10B981; color: white; padding: 6px 10px;")
+        self.btn_mark_checked = QPushButton("✅ 标记无误")
+        self.btn_mark_checked.setStyleSheet("background-color: #10B981; color: white; padding: 6px 9px;")
         self.btn_mark_checked.clicked.connect(self.mark_checked)
         action_layout.addWidget(self.btn_mark_checked)
 
@@ -871,22 +932,6 @@ class VideoCompareWidget(QWidget):
         self.btn_mark_unchecked.setStyleSheet("background-color: #B0BEC5; color: #37474F; padding: 6px 8px;")
         self.btn_mark_unchecked.clicked.connect(self.mark_unchecked)
         action_layout.addWidget(self.btn_mark_unchecked)
-
-        self.btn_mark_delete = QPushButton("🚩 标记待删")
-        self.btn_mark_delete.setObjectName("btn_mark_delete")
-        self.btn_mark_delete.setStyleSheet("""
-            QPushButton#btn_mark_delete {
-                background-color: #F97316;
-                color: white;
-                padding: 6px 8px;
-            }
-            QPushButton#btn_mark_delete:hover {
-                background-color: #EA580C;
-            }
-        """)
-        self.btn_mark_delete.setToolTip("先打上待删除标记，稍后可用顶部【🗑️ 一键删除标记视频】批量清理")
-        self.btn_mark_delete.clicked.connect(self.toggle_mark_delete)
-        action_layout.addWidget(self.btn_mark_delete)
 
         right_layout.addLayout(action_layout)
 
@@ -911,6 +956,7 @@ class VideoCompareWidget(QWidget):
     # ═══════════════════════════════════════════════════════
     def set_project(self, project_model, project_path, config_manager=None):
         """Called when project is loaded/changed. Populates all data."""
+        self._flush_project_save()
         self.cleanup()
         self.project_model = project_model
         self.project_path = Path(project_path) if project_path else None
@@ -953,8 +999,32 @@ class VideoCompareWidget(QWidget):
         except Exception:
             pass
 
+    def _flush_project_save(self):
+        """Flushes any coalesced cut/extract project saves immediately."""
+        has_pending = False
+        for attr in ("_cut_save_coalescer", "_extract_save_coalescer"):
+            coal = getattr(self, attr, None)
+            if coal is not None and coal.is_pending():
+                has_pending = True
+                coal.cancel()
+        if has_pending and self.project_model is not None:
+            self.project_model.save()
+
+    def _do_media_seek(self, time_sec: float = None):
+        """Executes throttled media player seek."""
+        if time_sec is None:
+            time_sec = self._pending_seek_sec
+        self._pending_seek_sec = None
+        if time_sec is None or not self.media_player:
+            return
+        self.media_player.setPosition(int(round(float(time_sec) * 1000)))
+
     def cleanup(self):
         """Stops media player and active background worker threads cleanly."""
+        self._flush_project_save()
+        if getattr(self, "_seek_coalescer", None) is not None:
+            self._seek_coalescer.cancel()
+        self._pending_seek_sec = None
         self._continuous_preview_active = False
         if hasattr(self, "btn_preview_all_timeline") and self.btn_preview_all_timeline:
             self.btn_preview_all_timeline.setText("🔗 跨片段联播预览")
@@ -997,11 +1067,11 @@ class VideoCompareWidget(QWidget):
         super().hideEvent(event)
 
     def _get_base_storage_path(self):
+        if self.project_path:
+            return Path(self.project_path).parent
         main_win = self.window()
         if hasattr(main_win, "storage_manager") and main_win.storage_manager:
             return main_win.storage_manager.get_base_path()
-        if self.project_path:
-            return Path(self.project_path).parent
         return None
 
     def refresh_data(self):
@@ -1080,6 +1150,12 @@ class VideoCompareWidget(QWidget):
             self.btn_mark_delete.setEnabled(False)
         if hasattr(self, "btn_delete_single_now") and self.btn_delete_single_now:
             self.btn_delete_single_now.setEnabled(False)
+        if hasattr(self, "btn_add_seg_before") and self.btn_add_seg_before:
+            self.btn_add_seg_before.setEnabled(False)
+        if hasattr(self, "btn_add_seg_after") and self.btn_add_seg_after:
+            self.btn_add_seg_after.setEnabled(False)
+        if hasattr(self, "btn_ai_fix_text_compare") and self.btn_ai_fix_text_compare:
+            self.btn_ai_fix_text_compare.setEnabled(False)
         if self.media_player:
             self.media_player.stop()
         self._current_video_path = None
@@ -1126,6 +1202,7 @@ class VideoCompareWidget(QWidget):
                 continue
 
             seq_num = detail.get("index", i + 1)
+            seg_label = str(detail.get("label") or f"{seq_num:02d}")
             text = detail.get("text", "")
             truncated = text[:28] + "..." if len(text) > 28 else text
 
@@ -1156,7 +1233,7 @@ class VideoCompareWidget(QWidget):
             if cut_in is not None and cut_out is not None and float(cut_out) > float(cut_in):
                 dur_tag = f" [{float(cut_out) - float(cut_in):.1f}s]"
 
-            label = f"{seq_num:02d} {video_icon}{check_icon} {truncated}{sim_label}{dur_tag}"
+            label = f"{seg_label} {video_icon}{check_icon} {truncated}{sim_label}{dur_tag}"
 
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, i)
@@ -1182,6 +1259,87 @@ class VideoCompareWidget(QWidget):
             self.list_segments.addItem(item)
 
         self.list_segments.blockSignals(False)
+
+    def _update_single_segment_list_item(self, seg_idx: int):
+        """Updates a single segment item's label and styling in-place without rebuilding the whole list."""
+        if not self.video_report or seg_idx < 0:
+            return
+        details = self.video_report.get("segments_detail", [])
+        if seg_idx >= len(details):
+            return
+        segments = self.project_model.spanish_segments if self.project_model else []
+        detail = details[seg_idx]
+        seg_data = segments[seg_idx] if seg_idx < len(segments) else {}
+
+        target_item = None
+        for row in range(self.list_segments.count()):
+            it = self.list_segments.item(row)
+            if it is not None and it.data(Qt.ItemDataRole.UserRole) == seg_idx:
+                target_item = it
+                break
+        if target_item is None:
+            return
+
+        is_found = detail.get("found", False)
+        is_relocated = detail.get("already_in_target", False)
+        is_missing = not is_found
+        is_checked = seg_data.get("checked", False)
+        is_marked_delete = seg_data.get("marked_for_deletion", False)
+        is_flagged = seg_data.get("mismatch_flagged", False)
+        similarity = seg_data.get("similarity_score", 0)
+        has_extracted = bool(seg_data.get("extracted_text", ""))
+
+        seq_num = detail.get("index", seg_idx + 1)
+        seg_label = str(detail.get("label") or f"{seq_num:02d}")
+        text = detail.get("text", "")
+        truncated = text[:28] + "..." if len(text) > 28 else text
+
+        if is_marked_delete:
+            video_icon = "🗑️"
+            check_icon = "[待删]"
+        elif is_missing:
+            video_icon = "❌"
+            check_icon = "—"
+        elif is_relocated:
+            video_icon = "✅"
+            if is_checked:
+                check_icon = "🟢"
+            elif is_flagged or (has_extracted and 0 < similarity < 70):
+                check_icon = "🔴"
+            elif has_extracted and similarity >= 70:
+                check_icon = "🟡"
+            else:
+                check_icon = "⚪"
+        else:
+            video_icon = "⚠️待归位"
+            check_icon = "⚪"
+
+        sim_label = f" ({similarity:.0f}%)" if has_extracted and similarity > 0 else ""
+        cut_in = seg_data.get("cut_in")
+        cut_out = seg_data.get("cut_out")
+        dur_tag = ""
+        if cut_in is not None and cut_out is not None and float(cut_out) > float(cut_in):
+            dur_tag = f" [{float(cut_out) - float(cut_in):.1f}s]"
+
+        target_item.setText(f"{seg_label} {video_icon}{check_icon} {truncated}{sim_label}{dur_tag}")
+
+        from services.theme_manager import ThemeManager
+        is_dark = ThemeManager.is_dark()
+        font = target_item.font()
+        font.setBold(bool(is_marked_delete))
+        target_item.setFont(font)
+        if is_marked_delete:
+            target_item.setForeground(QColor("#F87171" if is_dark else "#DC2626"))
+        elif is_missing:
+            target_item.setForeground(QColor("#F87171" if is_dark else "#C62828"))
+        elif is_flagged or (has_extracted and 0 < similarity < 70):
+            target_item.setForeground(QColor("#F87171" if is_dark else "#C62828"))
+        elif is_checked:
+            target_item.setForeground(QColor("#4ADE80" if is_dark else "#2E7D32"))
+        elif is_relocated:
+            target_item.setForeground(ThemeManager.get_default_item_fg())
+        else:
+            target_item.setForeground(QColor("#FBBF24" if is_dark else "#D97706"))
 
     def _update_summary(self):
         """Updates the top summary statistics bar."""
@@ -1244,6 +1402,7 @@ class VideoCompareWidget(QWidget):
         detail = details[index]
         seg = segments[index]
         seq_num = detail.get("index", index + 1)
+        seg_label = str(detail.get("label") or f"{seq_num:02d}")
         text = seg.get("text", "")
         char_count = len(text)
 
@@ -1252,7 +1411,13 @@ class VideoCompareWidget(QWidget):
             is_edge = (index == 0 or index == len(segments) - 1)
             duration_label = f" | 预期时长: {self.config_manager.get_duration_label(char_count, is_edge=is_edge)}"
 
-        self.lbl_segment_info.setText(f"序号 {seq_num:02d} | {char_count} 字符{duration_label}")
+        self.lbl_segment_info.setText(f"序号 {seg_label} | {char_count} 字符{duration_label}")
+        if hasattr(self, "btn_add_seg_before") and self.btn_add_seg_before:
+            self.btn_add_seg_before.setEnabled(True)
+        if hasattr(self, "btn_add_seg_after") and self.btn_add_seg_after:
+            self.btn_add_seg_after.setEnabled(True)
+        if hasattr(self, "btn_ai_fix_text_compare") and self.btn_ai_fix_text_compare:
+            self.btn_ai_fix_text_compare.setEnabled(True)
         self.txt_original.setPlainText(text)
 
         extracted = seg.get("extracted_text", "")
@@ -1322,18 +1487,19 @@ class VideoCompareWidget(QWidget):
                 self.media_player.stop()
                 self.media_player.setSource(QUrl.fromLocalFile(str(video_path)))
             self.btn_play.setEnabled(_HAS_MULTIMEDIA)
-            self.btn_extract_single.setEnabled(True)
+            if getattr(self, "btn_extract_single", None):
+                self.btn_extract_single.setEnabled(True)
             self.btn_delete_single_now.setEnabled(True)
         else:
             self._current_video_path = None
-            self.lbl_video_info.setText("❌ 视频文件缺失（如已在 Flow 重新生成，请点击右下方【🔄 替换 / 重新核对本段】自动归位并核对）")
+            self.lbl_video_info.setText("❌ 视频文件缺失（请前往生成该片段视频，生成完点击上方【🚀 极速核对（单任务）】自动归位并核对）")
             self._sync_cut_controls(0.0, 0.0, 0.0, [], 0.0, 0.0)
             if self.media_player:
                 self.media_player.stop()
                 self.media_player.setSource(QUrl())
             self.btn_play.setEnabled(False)
-            # Even if missing in downloads/videos, allow clicking Replace to scan Flow/ folder!
-            self.btn_extract_single.setEnabled(True)
+            if getattr(self, "btn_extract_single", None):
+                self.btn_extract_single.setEnabled(True)
             self.btn_delete_single_now.setEnabled(False)
 
     def _sync_cut_controls(self, vid_dur: float, cut_in: float, cut_out: float, words: list, speech_start: float = 0.0, speech_end: float = 0.0):
@@ -1388,18 +1554,20 @@ class VideoCompareWidget(QWidget):
             vid_dur = float(seg.get("video_duration", self.timeline_bar.duration) or 0.0)
             kept = max(0.0, cut_out - cut_in)
             self.lbl_kept_duration.setText(f"保留: {kept:.2f}s / 原长: {vid_dur:.2f}s")
-            self.project_model.save()
-            # Update current list item label
-            cur_row = self.list_segments.currentRow()
-            self._populate_segment_list()
-            if cur_row >= 0 and cur_row < self.list_segments.count():
-                self.list_segments.blockSignals(True)
-                self.list_segments.setCurrentRow(cur_row)
-                self.list_segments.blockSignals(False)
+            # Update current list item label in-place and debounce disk save
+            self._update_single_segment_list_item(self.current_segment_index)
+            if getattr(self, "_cut_save_coalescer", None) is not None:
+                self._cut_save_coalescer.schedule()
+            else:
+                self.project_model.save()
 
     def _on_timeline_bar_seek(self, time_sec: float):
         if self.media_player:
-            self.media_player.setPosition(int(round(time_sec * 1000)))
+            self._pending_seek_sec = time_sec
+            if getattr(self, "_seek_coalescer", None) is not None:
+                self._seek_coalescer.schedule(self._do_media_seek, time_sec)
+            else:
+                self._do_media_seek(time_sec)
 
     def reset_current_segment_breath_cut(self):
         """Recalculates and restores AI breath cut points for the current segment."""
@@ -1706,22 +1874,182 @@ class VideoCompareWidget(QWidget):
             else:
                 self._load_segment_detail(self.current_segment_index)
 
+    def trigger_ai_fix_current_segment(self):
+        """手动一键将视频比对中当前选中的片段送入全局 AI 队列修改分句文本（同步时长、提示词与分段字幕）。"""
+        if self.current_segment_index < 0 or not self.project_model:
+            QMessageBox.information(self, "提示", "请先在左侧列表中选择一个需要修改文本的片段。")
+            return
+        # Find owning ProjectDetailWidget in parent chain
+        cur = self.parentWidget()
+        while cur is not None:
+            if hasattr(cur, "open_ai_fix_segment_text_dialog"):
+                cur.open_ai_fix_segment_text_dialog([self.current_segment_index])
+                return
+            cur = cur.parentWidget()
+        QMessageBox.warning(self, "提示", "未定位到所属项目详情工作台，请在「📝 分句与提示词」标签页中点击「✨ AI改词」。")
+
+    def open_insert_sub_segment_dialog(self, direction: str):
+        """Opens manual text input dialog to insert a supplement sub-segment immediately before ('11-前')
+        or after ('11-后') the currently selected segment, inheriting its image and prompt/motion presets."""
+        if self.current_segment_index < 0 or not self.project_model:
+            return
+        segments = self.project_model.spanish_segments or []
+        anchor_idx = self.current_segment_index
+        if anchor_idx >= len(segments):
+            return
+
+        from models.project_model import ProjectModel
+        from services.text_processor import TextProcessor
+
+        anchor_seg = segments[anchor_idx]
+        anchor_label = ProjectModel.get_segment_display_label(anchor_seg, anchor_idx)
+        next_key = ProjectModel.preview_next_sub_segment_key(segments, anchor_idx, direction)
+        is_before = str(direction).strip().lower() in ("before", "prev", "前")
+        dir_title = "往前加片段" if is_before else "往后加片段"
+        dir_arrow = "⬅️" if is_before else "➡️"
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{dir_arrow} {dir_title}（将新增：{next_key}）")
+        dlg.resize(560, 380)
+        dlg.setStyleSheet("""
+            QDialog { background-color: #FAF6F0; color: #5D4037; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+            QLabel { font-size: 12px; color: #5D4037; }
+            QTextEdit { background-color: white; border: 1px solid #D7CCC8; border-radius: 5px; padding: 8px; font-size: 13px; color: #3E2723; }
+            QPushButton { background-color: #E0A96D; color: white; border: none; border-radius: 4px; padding: 6px 14px; font-size: 12px; font-weight: bold; }
+            QPushButton:hover { background-color: #D2904C; }
+        """)
+        vlay = QVBoxLayout(dlg)
+        vlay.setContentsMargins(14, 14, 14, 14)
+        vlay.setSpacing(8)
+
+        pos_desc = f"片段【{anchor_label}】之前" if is_before else f"片段【{anchor_label}】之后"
+        lbl_head = QLabel(
+            f"<b>将在 {pos_desc} 插入补录片段：<span style='color:#0284C7;'>{next_key}</span>（对应视频：{next_key}.mp4）</b>"
+        )
+        vlay.addWidget(lbl_head)
+
+        img_name = str(anchor_seg.get("image_name") or "").strip()
+        if not img_name and self.project_path:
+            try:
+                from services.batch_planner import list_project_images, resolve_image_name
+                img_name = resolve_image_name(anchor_idx, anchor_seg, list_project_images(self.project_path)) or ""
+            except Exception:
+                img_name = ""
+        img_name = img_name or "未关联图片"
+        orig_preview = str(anchor_seg.get("text") or "").strip()
+        if len(orig_preview) > 120:
+            orig_preview = orig_preview[:120] + "..."
+        lbl_ref = QLabel(
+            f"📌 原片段【{anchor_label}】文本：{orig_preview or '（空）'}\n"
+            f"🖼️ 自动沿用图片：{img_name}   ｜   🎨 自动沿用提示词与运镜预设   ｜   ⏱️ 按新文本重算时长"
+        )
+        lbl_ref.setWordWrap(True)
+        lbl_ref.setStyleSheet(
+            "background-color: #EFEBE9; border: 1px solid #D7CCC8; border-radius: 5px; padding: 8px; font-size: 12px; color: #4E342E;"
+        )
+        vlay.addWidget(lbl_ref)
+
+        vlay.addWidget(QLabel(f"<b>请手动输入 / 粘贴【{next_key}】缺失的文本内容：</b>"))
+        txt_edit = QTextEdit()
+        txt_edit.setPlaceholderText("在此粘贴或输入该补录片段要说的台词文本...")
+        vlay.addWidget(txt_edit, 1)
+
+        lbl_dur_preview = QLabel("当前字符数: 0 ｜ 自动计算时长: —")
+        lbl_dur_preview.setStyleSheet("font-size: 12px; font-weight: bold; color: #0F766E;")
+        vlay.addWidget(lbl_dur_preview)
+
+        def _update_preview():
+            cleaned = TextProcessor.remove_punctuation(txt_edit.toPlainText().strip())
+            n_chars = len(cleaned)
+            if n_chars <= 0:
+                lbl_dur_preview.setText("当前字符数: 0 ｜ 自动计算时长: —")
+                return
+            insert_idx = anchor_idx if is_before else (anchor_idx + 1)
+            is_edge = (insert_idx == 0 or insert_idx == len(segments))
+            if self.config_manager:
+                dur_lbl = self.config_manager.get_duration_label(n_chars, is_edge=is_edge)
+            else:
+                dur_val = 10
+                for lim, sec in ((30, 3), (45, 4), (65, 5), (90, 6), (110, 7), (130, 8), (150, 9), (170, 10)):
+                    if n_chars <= lim:
+                        dur_val = sec
+                        break
+                dur_lbl = f"{dur_val}s"
+            lbl_dur_preview.setText(f"当前字符数: {n_chars} ｜ 自动计算时长: {dur_lbl}")
+
+        txt_edit.textChanged.connect(_update_preview)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.setStyleSheet("background-color: #94A3B8; color: white;")
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_row.addWidget(btn_cancel)
+
+        btn_ok = QPushButton(f"✅ 确认添加【{next_key}】")
+        btn_ok.setStyleSheet("background-color: #10B981; color: white; padding: 6px 16px;")
+        btn_row.addWidget(btn_ok)
+        vlay.addLayout(btn_row)
+
+        def _on_accept():
+            raw = txt_edit.toPlainText().strip()
+            cleaned = TextProcessor.remove_punctuation(raw)
+            if not cleaned:
+                QMessageBox.warning(dlg, "文本为空", "请输入该补录片段的文本内容后再点击确认。")
+                return
+            dlg.accept()
+
+        btn_ok.clicked.connect(_on_accept)
+        txt_edit.setFocus()
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        entered_text = txt_edit.toPlainText().strip()
+        try:
+            new_idx, new_seg = self.project_model.insert_sub_segment(
+                anchor_index=anchor_idx,
+                direction="before" if is_before else "after",
+                raw_text=entered_text,
+                config_manager=self.config_manager,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "添加失败", f"添加补录片段失败：{exc}")
+            return
+
+        # 同步通知「文案、切分与提示词」页刷新表格
+        self.videos_deleted.emit()
+        self.current_segment_index = new_idx
+        self.refresh_data()
+        QMessageBox.information(
+            self,
+            "添加成功",
+            f"✅ 已成功添加补录片段【{new_seg['segment_key']}】！\n\n"
+            f"• 沿用图片：{new_seg.get('image_name') or '（未设置）'}\n"
+            f"• 自动时长：{new_seg.get('duration')} 秒（{new_seg.get('length')} 字符）\n"
+            f"• 对应视频：{new_seg['segment_key']}.mp4\n\n"
+            f"💡 该片段目前为【❌ 缺失】待生成状态，可直接去全局托管或导出批量 JSON 单独生成该补录片段；\n"
+            f"生成并核对切气口后，一键拼接会自动按顺序对接合并！",
+        )
+
     def delete_current_segment_video_immediately(self):
-        """Streamlined Action 2 (🗑️ 直接删除此视频):
+        """Streamlined Action (🗑️ 直接删除):
         Deletes the wrong video file on disk for the current segment immediately and resets status to Missing,
         so the user can copy JSON in FlowCue to regenerate it.
         """
         if self.current_segment_index < 0 or not self.project_model or not self.project_path:
             return
         idx = self.current_segment_index
-        seq_num = idx + 1
+        from models.project_model import ProjectModel
+        seg_cur = self.project_model.spanish_segments[idx] if idx < len(self.project_model.spanish_segments) else {}
+        seg_label = ProjectModel.get_segment_display_label(seg_cur, idx)
 
         reply = QMessageBox.question(
             self, "确认删除当前片段视频",
-            f"确定要直接删除第 {seq_num:02d} 段的视频文件吗？\n\n"
+            f"确定要直接删除片段【{seg_label}】的视频文件吗？\n\n"
             f"• 删除后该段将变为【❌ 缺失】状态\n"
-            f"• 您可以直接在【📝 文案、切分与提示词】点击「📋 导出批量生成 JSON」重新生成该段视频\n"
-            f"• 新视频生成完后，回到此处点击【🔄 替换 / 重新核对本段】即可自动归位并重新核对！",
+            f"• 您可以直接在【📝 文案、切分与提示词】点击「📋 导出批量生成 JSON」或使用全局托管重新生成该段视频\n"
+            f"• 新视频生成完后，回到此处点击上方【🚀 极速核对（单任务）】即可自动归位并重新核对！",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
@@ -1815,11 +2143,12 @@ class VideoCompareWidget(QWidget):
         details = self.video_report.get("segments_detail", [])
         detail = details[idx]
 
+        seg_label = str(detail.get("label") or f"{idx + 1:02d}")
         if not detail.get("found") or not detail.get("source_path"):
             QMessageBox.warning(
                 self, "未检测到新视频",
-                f"第 {idx + 1:02d} 段目前未找到已下载的视频文件 ({expected_name})。\n\n"
-                f"请先在 Google Flow 生成下载该视频，再点击【🔄 替换 / 重新核对本段】。"
+                f"第 {seg_label} 段目前未找到已下载的视频文件 ({expected_name})。\n\n"
+                f"请先在 Google Flow 生成下载该视频，再点击上方【⚡ 极速核对】。"
             )
             return
 
@@ -1898,7 +2227,7 @@ class VideoCompareWidget(QWidget):
             QMessageBox.information(
                 self, "提示",
                 "所有已存在的视频均已完成核对，且下载目录中没有新的待替换视频。\n"
-                "如需强制重新核对某一段，请选中该段点击右下方【🔄 替换 / 重新核对本段】。"
+                "如需强制重新核对，请点击上方【⚡ 极速核对】。"
             )
             return
 
@@ -2089,7 +2418,8 @@ class VideoCompareWidget(QWidget):
         engine = self.combo_engine.currentData()
         self.btn_extract_all.setEnabled(False)
         self.btn_extract_all.setText("⏳ 极速并发提取中...")
-        self.btn_extract_single.setEnabled(False)
+        if getattr(self, "btn_extract_single", None):
+            self.btn_extract_single.setEnabled(False)
         self.btn_refresh.setEnabled(False)
 
         from services.speech_extractor import ExtractionWorker
@@ -2172,15 +2502,20 @@ class VideoCompareWidget(QWidget):
                     seg["checked"] = False
                     seg["mismatch_flagged"] = False
 
-            self.project_model.save()
+            if getattr(self, "_extract_save_coalescer", None) is not None:
+                self._extract_save_coalescer.schedule()
+            else:
+                self.project_model.save()
 
         if self.current_segment_index == segment_index:
             self._load_segment_detail(segment_index)
 
     def _on_extraction_finished(self, success_count, total_count, errors):
+        self._flush_project_save()
         self.btn_extract_all.setEnabled(True)
         self.btn_extract_all.setText(self.BTN_TEXT_EXTRACT_ALL)
-        self.btn_extract_single.setEnabled(True)
+        if getattr(self, "btn_extract_single", None):
+            self.btn_extract_single.setEnabled(True)
         self.btn_refresh.setEnabled(True)
 
         self._populate_segment_list()
@@ -2290,6 +2625,7 @@ class VideoCompareWidget(QWidget):
             plan.append({
                 "segment_index": i,
                 "seq_num": detail.get("index", i + 1),
+                "seg_label": str(detail.get("label") or f"{detail.get('index', i + 1):02d}"),
                 "video_path": str(vp),
                 "text": seg.get("text", ""),
                 "cut_in": cut_in,
@@ -2303,6 +2639,7 @@ class VideoCompareWidget(QWidget):
         """Trims each segment to [cut_in, cut_out], concatenates into final MP4, and exports synchronized SRT."""
         if not self.project_model or not self.project_path:
             return
+        self._flush_project_save()
 
         try:
             from services.runtime_installer import is_ffmpeg_runtime_installed, RuntimeInstallDialog
@@ -2334,13 +2671,14 @@ class VideoCompareWidget(QWidget):
         output_dir = self.project_path / "merged_output"
         output_dir.mkdir(parents=True, exist_ok=True)
         proj_name = self.project_model.project_id or self.project_path.name
-        output_video_path = output_dir / f"{proj_name}_成片.mp4"
+        from services.video_splice_service import VideoSpliceService, VideoSpliceWorker
+        safe_stem = VideoSpliceService.make_safe_output_stem(proj_name, max_chars=60)
+        output_video_path = output_dir / f"{safe_stem}.mp4"
 
         self.btn_splice_export.setEnabled(False)
         self.btn_splice_export.setText("⏳ 正在合并拼接...")
         self._send_to_reels_after_splice = bool(send_to_reels_after)
 
-        from services.video_splice_service import VideoSpliceWorker
         self._splice_worker = VideoSpliceWorker(
             segments_plan=plan,
             output_video_path=str(output_video_path),
@@ -2436,7 +2774,13 @@ class VideoCompareWidget(QWidget):
                 pass
 
         main_win = self.window()
-        storage_mgr = getattr(main_win, "storage_manager", None)
+        storage_mgr = None
+        if main_win and getattr(self, "project_path", None) and hasattr(main_win, "find_workspace_for_project_path"):
+            ws = main_win.find_workspace_for_project_path(self.project_path)
+            if ws:
+                storage_mgr = getattr(ws, "storage_manager", None)
+        if not storage_mgr:
+            storage_mgr = getattr(main_win, "storage_manager", None)
         if not storage_mgr:
             QMessageBox.warning(self, "提示", "未找到存储管理器，请先在主界面设置存储路径。")
             return
@@ -2453,14 +2797,20 @@ class VideoCompareWidget(QWidget):
         if self.project_model and self.project_path:
             merged_dir = Path(self.project_path) / "merged_output"
             proj_name = self.project_model.project_id or Path(self.project_path).name
-            manifest_path = merged_dir / f"{proj_name}_成片-工程" / "处理片段" / "处理片段清单.json"
-            if manifest_path.exists():
+            from services.video_splice_service import VideoSpliceService
+            safe_stem = VideoSpliceService.make_safe_output_stem(proj_name, max_chars=60)
+            manifest_path = VideoSpliceService.resolve_manifest_path(
+                merged_dir,
+                output_video_path=merged_dir / f"{safe_stem}.mp4",
+                proj_name=proj_name,
+            )
+            if manifest_path is not None and manifest_path.exists():
                 try:
                     import json as _json
                     m_data = _json.loads(manifest_path.read_text(encoding="utf-8"))
                     self._last_merged_result = {
-                        "video_path": m_data.get("output_path", str(merged_dir / f"{proj_name}_成片.mp4")),
-                        "srt_path": m_data.get("srt_path", str(merged_dir / f"{proj_name}_成片.srt")),
+                        "video_path": m_data.get("output_path", str(merged_dir / f"{safe_stem}.mp4")),
+                        "srt_path": m_data.get("srt_path", str(merged_dir / f"{safe_stem}.srt")),
                         "manifest_path": str(manifest_path),
                         "total_duration": m_data.get("total_duration", 0.0),
                         "merged_words": m_data.get("merged_words", []),
@@ -2472,7 +2822,13 @@ class VideoCompareWidget(QWidget):
     def open_batch_all_tasks_verify_dialog(self):
         """Opens the parallel multi-task batch subtitle verification dialog (up to 4 tasks in parallel)."""
         main_win = self.window()
-        storage_mgr = getattr(main_win, "storage_manager", None)
+        storage_mgr = None
+        if main_win and getattr(self, "project_path", None) and hasattr(main_win, "find_workspace_for_project_path"):
+            ws = main_win.find_workspace_for_project_path(self.project_path)
+            if ws:
+                storage_mgr = getattr(ws, "storage_manager", None)
+        if not storage_mgr:
+            storage_mgr = getattr(main_win, "storage_manager", None)
         cfg_mgr = self.config_manager or getattr(main_win, "config_manager", None)
         if not storage_mgr:
             QMessageBox.warning(self, "提示", "未找到存储管理器，请先在主界面设置存储路径。")
@@ -2521,11 +2877,17 @@ class BatchAllTasksVerifyDialog(QDialog):
         default_pad_before=None,
         default_pad_after=None,
         parent=None,
+        allowed_project_paths=None,
     ):
         super().__init__(parent)
         self.storage_manager = storage_manager
         self.config_manager = config_manager
         self.default_engine = default_engine
+        self.allowed_project_paths = (
+            {os.path.normcase(os.path.abspath(str(p))) for p in allowed_project_paths if p}
+            if allowed_project_paths is not None
+            else None
+        )
         # Fall back to 规则设置 (config) 前留白/后留白 defaults when not explicitly provided
         if default_pad_before is None:
             default_pad_before = getattr(config_manager, "breath_pad_before", 0.10)
@@ -2804,6 +3166,12 @@ class BatchAllTasksVerifyDialog(QDialog):
         self._row_by_proj_id = {}
 
         projects = self.storage_manager.list_projects() if self.storage_manager else []
+        if self.allowed_project_paths is not None:
+            projects = [
+                p for p in projects
+                if os.path.normcase(os.path.abspath(str(p.get("path") or ""))) in self.allowed_project_paths
+            ]
+            self.setWindowTitle(f"📚 批量核对文案（已按左侧勾选筛选 {len(projects)} 个任务 · 多 Key 自动限流）")
         base_dir = self.storage_manager.get_base_path() if self.storage_manager else None
 
         for row_idx, p_info in enumerate(projects):
@@ -3095,11 +3463,16 @@ class BatchAllTasksVerifyDialog(QDialog):
 class BatchAllTasksSpliceDialog(QDialog):
     """Dialog for selecting multiple/all FlowCue tasks, splicing them (up to 4 in parallel), and sending all to Batch Reels."""
 
-    def __init__(self, storage_manager, main_window=None, parent=None, config_manager=None):
+    def __init__(self, storage_manager, main_window=None, parent=None, config_manager=None, allowed_project_paths=None):
         super().__init__(parent)
         self.storage_manager = storage_manager
         self.main_window = main_window
         self.config_manager = config_manager or getattr(main_window, "config_manager", None)
+        self.allowed_project_paths = (
+            {os.path.normcase(os.path.abspath(str(p))) for p in allowed_project_paths if p}
+            if allowed_project_paths is not None
+            else None
+        )
         self._worker = None
         self._projects_data = []
         self._row_by_proj_id = {}
@@ -3365,11 +3738,20 @@ class BatchAllTasksSpliceDialog(QDialog):
             model = ProjectModel(p_path)
             model.custom_srt_text = cleaned
             model.save()
-            # 若主界面当前正打开该项目，同步更新内存中的 custom_srt_text
-            if self.main_window and hasattr(self.main_window, "detail_widget"):
-                dw = self.main_window.detail_widget
-                if getattr(dw, "project_model", None) and Path(getattr(dw, "project_path", "")) == p_path:
-                    dw.project_model.custom_srt_text = cleaned
+            # 若主界面中任何工作区当前正打开该项目，同步更新内存中的 custom_srt_text
+            if self.main_window:
+                detail_widgets = []
+                if hasattr(self.main_window, "get_all_workspaces"):
+                    for ws in (self.main_window.get_all_workspaces() or []):
+                        dw = getattr(ws, "detail_widget", None)
+                        if dw is not None:
+                            detail_widgets.append(dw)
+                elif hasattr(self.main_window, "detail_widget") and self.main_window.detail_widget is not None:
+                    detail_widgets.append(self.main_window.detail_widget)
+                for dw in detail_widgets:
+                    dw_path = getattr(dw, "project_path", None)
+                    if getattr(dw, "project_model", None) and dw_path and Path(dw_path) == p_path:
+                        dw.project_model.custom_srt_text = cleaned
         except Exception as e:
             print(f"Error saving custom_srt_text for {p_path}: {e}")
         self._update_row_srt_cell(row_idx, cleaned)
@@ -3592,6 +3974,12 @@ class BatchAllTasksSpliceDialog(QDialog):
         self._row_by_proj_id = {}
 
         projects = self.storage_manager.list_projects() if self.storage_manager else []
+        if self.allowed_project_paths is not None:
+            projects = [
+                p for p in projects
+                if os.path.normcase(os.path.abspath(str(p.get("path") or ""))) in self.allowed_project_paths
+            ]
+            self.setWindowTitle(f"📚 批量拼接成片 (+SRT)（已按左侧勾选筛选 {len(projects)} 个任务）")
         base_dir = self.storage_manager.get_base_path() if self.storage_manager else None
 
         for row_idx, p_info in enumerate(projects):

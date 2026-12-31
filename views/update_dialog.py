@@ -9,7 +9,7 @@ from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices
 
 from version import __version__
-from services.updater import CheckUpdateThread, DownloadUpdateThread, launch_installer, FALLBACK_EXT_URL, RELEASES_PAGE_URL
+from services.updater import CheckUpdateThread, DownloadUpdateThread, launch_installer, is_newer, FALLBACK_EXT_URL, RELEASES_PAGE_URL
 
 
 class UpdateDialog(QDialog):
@@ -87,7 +87,14 @@ class UpdateDialog(QDialog):
             self.start_check()
 
     def _open_release_page(self):
-        url = (self.info or {}).get("page_url") or RELEASES_PAGE_URL
+        from urllib.parse import urlparse
+        raw = str((self.info or {}).get("page_url") or "").strip()
+        try:
+            p = urlparse(raw)
+            host = (p.hostname or "").lower()
+            url = raw if (p.scheme == "https" and (host == "github.com" or host.endswith(".github.com"))) else RELEASES_PAGE_URL
+        except Exception:
+            url = RELEASES_PAGE_URL
         QDesktopServices.openUrl(QUrl(url))
 
     def _show_download_failed_hint(self):
@@ -113,13 +120,18 @@ class UpdateDialog(QDialog):
             self._show_download_failed_hint()
         elif res["has_update"]:
             mb = f"（{res['size'] / 1048576:.1f} MB）" if res["size"] else ""
-            self.lbl_status.setText(f"🎉 发现新版本 v{res['version']} {mb}")
+            self.lbl_status.setText(f"🎉 发现新版本 v{res['version']} {mb}（当前 v{__version__}）")
             self.txt_notes.setPlainText(res["notes"] or "（无更新说明）")
             self.btn_update.setEnabled(True)
+        elif res.get("remote_newer") or is_newer(res.get("version", "")):
+            ver_txt = res.get("version") or ""
+            self.lbl_status.setText(f"⚠️ 检测到 GitHub 新版本 v{ver_txt}，但发布页尚未匹配到安装包（FlowCue-Setup-*.exe）")
+            self.txt_notes.setPlainText(res.get("notes") or "（可点击「🌐 浏览器下载」前往发布页查看或手动下载）")
+            self._show_download_failed_hint()
         else:
             ver_txt = res.get("version") or __version__
             self.lbl_status.setText(
-                f"✅ 软件已是最新版本（v{__version__}）"
+                f"✅ 软件已是最新版本（当前 v{__version__}，GitHub 最新 v{ver_txt}）"
                 + ("   |   💡 如需获取最新浏览器插件，请点击下方「🧩 下载最新插件」" if res.get("ext_url") else "")
                 + (f"\n{res['error']}" if res["error"] else "")
             )
@@ -337,10 +349,12 @@ class UpdateDialog(QDialog):
             mw = self.parent()
             if mw is not None:
                 try:
-                    if hasattr(mw, "batch_reels_tab") and mw.batch_reels_tab:
-                        mw.batch_reels_tab.restart_engine()
-                    if hasattr(mw, "visual_review_tab") and mw.visual_review_tab and mw.visual_review_tab.isVisible():
-                        mw.visual_review_tab.ensure_engine_started()
+                    br_tab = mw._get_loaded_tab("batch_reels") if hasattr(mw, "_get_loaded_tab") else getattr(mw, "batch_reels_tab", None)
+                    if br_tab is not None:
+                        br_tab.restart_engine()
+                    vr_tab = mw._get_loaded_tab("visual_review") if hasattr(mw, "_get_loaded_tab") else getattr(mw, "visual_review_tab", None)
+                    if vr_tab is not None and vr_tab.isVisible():
+                        vr_tab.ensure_engine_started()
                 except Exception as e:
                     print(f"[UpdateDialog] restart reels engine after runtime install warning: {e}")
             QMessageBox.information(

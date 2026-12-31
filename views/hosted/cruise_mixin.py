@@ -49,11 +49,36 @@ class CruiseMixin:
                 return True
         return False
 
-    def _get_cruise_target_clients(self):
-        """获取需要巡航展开的浏览器列表：仅包含已分配任务且正在执行中的主标签页浏览器。"""
-        clients = self._clients()
+    def _get_all_cruise_candidates(self):
+        """获取所有已连接插件的主标签页浏览器（双向模式下同时包含 Flow 与 Vids 在线浏览器，按备注/ID 排序）。"""
+        if hasattr(self, "_is_dual_flow_vids_engine") and self._is_dual_flow_vids_engine() and self.plugin_server:
+            try:
+                raw_all = self.plugin_server.get_online_clients() or []
+            except Exception:
+                raw_all = []
+            excluded = {
+                "runninghub", "muse", "dola", "seedance", "pixverse",
+                "chatgpt", "gpt", "colab", "colab_h3", "gemini", "gemini_music",
+            }
+            clients = [c for c in raw_all if str(c.get("platform") or "flow").strip().lower() not in excluded]
+        else:
+            clients = self._clients()
         primary = [c for c in clients if not c.get("secondary_tab")]
         candidates = primary if primary else clients
+        return sorted(
+            candidates,
+            key=lambda c: ((self._alias(c) or "").lower(), self._iid(c) or c.get("client_id", ""))
+        )
+
+    def _get_cruise_target_clients(self, only_executing=True):
+        """
+        获取需要巡航展开的浏览器列表：
+        - only_executing=False（单次巡航）：所有已连接插件的浏览器
+        - only_executing=True（循环巡航）：仅正在进行任务（上传中 / 已发送 / 生成中）的浏览器
+        """
+        candidates = self._get_all_cruise_candidates()
+        if not only_executing:
+            return candidates
         return [c for c in candidates if self._is_client_executing_task(c)]
 
     def _update_cruise_buttons(self):
@@ -63,13 +88,16 @@ class CruiseMixin:
         self.btn_cruise_loop.setEnabled(not self.cruise_active)
         self.btn_cruise_stop.setEnabled(self.cruise_active)
         if self.cruise_active and self.cruise_loop_mode:
-            self.btn_cruise_loop.setText("🔁 循环巡航运行中...")
+            self.btn_cruise_loop.setText("🔁 巡航中...")
         else:
-            self.btn_cruise_loop.setText("🔁 开启循环巡航")
+            self.btn_cruise_loop.setText("🔁 循环巡航")
 
     def start_cruise(self, loop_mode=False):
         self._flush_pending_settings()
-        """启动单次巡航或循环巡航：依次将每个正在执行任务的浏览器窗口展开并切到画面最上面。"""
+        """启动单次巡航或循环巡航：
+        - 单次巡航：依次将所有已连接插件的浏览器窗口全部展开巡航一遍。
+        - 循环巡航：仅巡航正在进行任务（上传中 / 已发送 / 生成中）的浏览器，没有进行任务的浏览器不巡航。
+        """
         if self.cruise_active:
             self.stop_cruise(finished_naturally=False)
 
@@ -77,27 +105,47 @@ class CruiseMixin:
             if not self.start_recognition():
                 return
 
-        if not self._clients():
+        if not self._get_all_cruise_candidates():
             QMessageBox.information(
                 self,
                 "提示",
-                "当前没有已连接的浏览器。\n\n请确认已打开 Google Flow 页面，且上方「开始识别浏览器」已开启（开启后约 5~10 秒自动连接）。"
+                "当前没有已连接的浏览器。\n\n请确认已打开 Google Flow / Google Vids / Muse 页面，且上方「开始识别浏览器」已开启（开启后约 5~10 秒自动连接）。"
             )
             return
 
-        targets = self._get_cruise_target_clients()
-        if not targets:
+        loop_mode = bool(loop_mode)
+        targets = self._get_cruise_target_clients(only_executing=loop_mode)
+        if loop_mode and not targets:
+            if (
+                getattr(self, "running", False)
+                or getattr(self, "upload_group_active", False)
+                or bool(getattr(self, "upload_queue", None))
+                or getattr(self, "auto_pipeline_active", False)
+            ):
+                self.cruise_active = True
+                self.cruise_loop_mode = True
+                self.cruise_round = 0
+                self.cruise_queue = []
+                self.cruise_total_in_round = 0
+                self.cruise_current_idx = 0
+                self.cruise_waiting_next_round = True
+                self.cruise_next_round_deadline = time.time() + 5
+                self._update_cruise_buttons()
+                self.lbl_cruise_status.setText("🔁 循环巡航：等待下一批任务启动中，5 秒后检测...")
+                self._log("🔁 已开启循环巡航：暂未检测到执行中的浏览器，等待任务启动...")
+                self.cruise_wait_timer.start()
+                return
             QMessageBox.information(
                 self,
                 "提示",
                 "当前没有正在执行任务的浏览器。\n\n"
-                "💡 巡航功能仅会展开【已分配任务且任务正在执行中（上传中 / 已发送 / 生成中）】的浏览器；\n"
-                "未分配任务、尚未开始执行或已全部完成的浏览器均不会打开。"
+                "💡 「🔁 开启循环巡航」仅会巡航正在进行任务（上传中 / 已发送 / 生成中）的浏览器，没有进行任务的浏览器不会巡航；\n"
+                "若需将所有已连接插件的浏览器全部展开巡航一遍，请点击「🧭 单次巡航」。"
             )
             return
 
         self.cruise_active = True
-        self.cruise_loop_mode = bool(loop_mode)
+        self.cruise_loop_mode = loop_mode
         self.cruise_round = 1
         self.cruise_queue = list(targets)
         self.cruise_total_in_round = len(self.cruise_queue)
@@ -114,7 +162,7 @@ class CruiseMixin:
                 f"每轮结束后等待 {interval_min:g} 分钟自动进行下一轮（直至点击「⏹ 停止巡航」）"
             )
         else:
-            self._log(f"🧭 开始单次巡航：共 {self.cruise_total_in_round} 个正在执行任务的浏览器，每个停留 {dwell:g} 秒...")
+            self._log(f"🧭 开始单次巡航：共 {self.cruise_total_in_round} 个已连接浏览器，每个停留 {dwell:g} 秒...")
 
         self._cruise_step()
 
@@ -135,24 +183,28 @@ class CruiseMixin:
             self._log(f"⏹ 用户已手动停止{mode_str}")
 
     def _cruise_step(self):
-        """展开当前轮队列中的下一个正在执行任务的浏览器窗口，并在停留指定秒数后继续下一个。"""
+        """展开当前轮队列中的下一个浏览器窗口，并在停留指定秒数后继续下一个。"""
         if not self.cruise_active:
             return
 
-        # 跳过在排队期间已经执行完成或不再处于执行状态的浏览器
+        online_map = {x.get("client_id"): x for x in self._get_all_cruise_candidates()}
         c = None
         while self.cruise_queue:
             candidate = self.cruise_queue.pop(0)
-            if self._is_client_executing_task(candidate):
-                c = candidate
-                break
+            live = online_map.get(candidate.get("client_id")) or self._client_for(candidate)
+            if not live:
+                continue
+            # 仅循环巡航跳过已完成或尚未开始执行的浏览器；单次巡航遍历所有已连接浏览器
+            if self.cruise_loop_mode and not self._is_client_executing_task(live):
+                continue
+            c = live
+            break
 
         if c is None:
-            # 本轮所有正在执行任务的浏览器已全部展开完毕
             if not self.cruise_loop_mode:
                 total = self.cruise_current_idx
-                self._log(f"✅ 单次巡航完成：已依次展开全部 {total} 个正在执行任务的浏览器窗口！")
-                self.lbl_cruise_status.setText(f"✅ 单次巡航已完成（共展开 {total} 个执行中浏览器）")
+                self._log(f"✅ 单次巡航完成：已依次展开全部 {total} 个已连接浏览器窗口！")
+                self.lbl_cruise_status.setText(f"✅ 单次巡航已完成（共展开 {total} 个已连接浏览器）")
                 self.stop_cruise(finished_naturally=True)
                 return
 
@@ -202,17 +254,16 @@ class CruiseMixin:
         if rem <= 0:
             self.cruise_wait_timer.stop()
             self.cruise_waiting_next_round = False
-            targets = self._get_cruise_target_clients()
+            targets = self._get_cruise_target_clients(only_executing=True)
             if not targets:
-                assigned_batches = [b for b in getattr(self, "batches", []) if b.get("cid")]
                 if (
-                    assigned_batches
-                    and not getattr(self, "running", False)
+                    not getattr(self, "running", False)
                     and not getattr(self, "upload_group_active", False)
-                    and all(b.get("run_state") == "完成" for b in assigned_batches)
+                    and not getattr(self, "upload_queue", None)
+                    and not getattr(self, "auto_pipeline_active", False)
                 ):
-                    self._log("✅ 循环巡航结束：所有已分配任务的浏览器均已执行完成，自动停止循环巡航。")
-                    self.lbl_cruise_status.setText("✅ 所有分配任务已全部完成，循环巡航已自动结束")
+                    self._log("✅ 循环巡航结束：当前已无正在执行任务的浏览器，自动停止循环巡航。")
+                    self.lbl_cruise_status.setText("✅ 已无正在执行任务的浏览器，循环巡航已自动结束")
                     self.stop_cruise(finished_naturally=True)
                     return
 

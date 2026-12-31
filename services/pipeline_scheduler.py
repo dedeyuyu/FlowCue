@@ -118,9 +118,10 @@ class PipelineScheduler(QObject):
         # Calculate completed count strictly based on real disk MP4 files
         completed_count = 0
         skipped_fail_count = 0
+        from models.project_model import ProjectModel
         for idx, seg in enumerate(segments):
             videos_dir = detail.project_path / "downloads" / "videos" if detail.project_path else Path("downloads/videos")
-            mp4_file = videos_dir / f"{idx + 1:02d}.mp4"
+            mp4_file = videos_dir / ProjectModel.get_segment_video_filename(seg, idx)
             if mp4_file.exists() and mp4_file.stat().st_size > 0:
                 completed_count += 1
                 seg["copied"] = True

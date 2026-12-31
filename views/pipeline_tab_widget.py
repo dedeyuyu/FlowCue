@@ -23,8 +23,8 @@ import ctypes.wintypes
 
 logger = logging.getLogger(__name__)
 
-# 积分消耗表: 时长(秒) -> 消耗积分
-DURATION_COST = {4: 7, 5: 7, 6: 10, 8: 12, 10: 15}
+# 积分消耗表 (Omni 1.2 Flash 默认: 3分/秒): 时长(秒) -> 消耗积分
+DURATION_COST = {3: 9, 4: 12, 5: 15, 6: 18, 7: 21, 8: 24, 9: 27, 10: 30}
 
 # ──────────────────────────────────────────
 # Win32 桌面自动化：操控原生文件选择器对话框
@@ -172,10 +172,12 @@ class PipelineTabWidget(QWidget):
 
         self.init_ui()
 
-        # 定时刷新浏览器表
+        # 定时刷新浏览器表（切到后台隐藏时自动暂停，切回时立即恢复并刷新）
+        from services.perf_runtime import gate_timer_by_visibility
         self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(self.refresh_browser_table)
         self._refresh_timer.start(3000)
+        gate_timer_by_visibility(self, self._refresh_timer, 3000, on_show_callback=self.refresh_browser_table)
 
     def set_dependencies(self, plugin_server, storage_manager, config_manager):
         """注入依赖 (由 MainWindow 调用)"""
@@ -581,11 +583,12 @@ class PipelineTabWidget(QWidget):
         self._task_status.clear()
 
         # 获取未完成的片段
+        from models.project_model import ProjectModel
         project_path = Path(self._current_project_info["path"])
         videos_dir = project_path / "downloads" / "videos"
         pending_segments = []
         for idx, seg in enumerate(self._current_segments):
-            mp4_file = videos_dir / f"{idx + 1:02d}.mp4"
+            mp4_file = videos_dir / ProjectModel.get_segment_video_filename(seg, idx)
             if not mp4_file.exists() or mp4_file.stat().st_size == 0:
                 pending_segments.append((idx, seg))
 
@@ -601,11 +604,23 @@ class PipelineTabWidget(QWidget):
         client_ids = [c.get("client_id") for c in idle_clients]
         worker_points = {cid: next((c.get("remaining_points", 0) for c in idle_clients if c.get("client_id") == cid), 0) for cid in client_ids}
 
+        from models.config_manager import ConfigManager
+        cm = getattr(self.window(), "config_manager", None) if hasattr(self, "window") else None
+        try:
+            proj_model_for_res = ProjectModel(project_path)
+        except Exception:
+            proj_model_for_res = None
         for seg_idx, seg in pending_segments:
             duration = seg.get("duration", 6)
             if isinstance(duration, str):
                 duration = int(duration.replace("s", ""))
-            cost = DURATION_COST.get(duration, 10)
+            eff_res = ConfigManager.resolve_segment_resolution(
+                seg, seg_idx, project_model=proj_model_for_res, config_manager=cm
+            )
+            if cm and hasattr(cm, "get_points_for_duration"):
+                cost = cm.get_points_for_duration(duration, resolution=eff_res)
+            else:
+                cost = ConfigManager.omni_1_2_points_for_duration(duration, resolution=eff_res)
 
             assigned = False
             # Try to assign to the current worker, if not enough points, move to the next
@@ -613,7 +628,7 @@ class PipelineTabWidget(QWidget):
                 cid = client_ids[worker_idx]
                 if worker_points[cid] >= cost:
                     worker_points[cid] -= cost
-                    task = self._build_task_dict(seg_idx, seg, project_path)
+                    task = self._build_task_dict(seg_idx, seg, project_path, project_model=proj_model_for_res)
                     self._allocated_tasks[cid].append(task)
                     self._task_status[(cid, seg_idx)] = "pending"
                     assigned = True
@@ -635,7 +650,7 @@ class PipelineTabWidget(QWidget):
             self.lbl_step1_status.setText("✅ 已分配，可以上传图片")
             self.lbl_step1_status.setStyleSheet("font-size: 12px; color: #059669; font-weight: bold;")
 
-    def _build_task_dict(self, seg_idx, seg, project_path):
+    def _build_task_dict(self, seg_idx, seg, project_path, project_model=None):
         """构建单个任务字典"""
         # 获取图片路径
         media_dir = project_path / "downloads" / "images"
@@ -659,15 +674,24 @@ class PipelineTabWidget(QWidget):
         if isinstance(duration, str):
             duration = int(duration.replace("s", ""))
 
+        from models.config_manager import ConfigManager
+        cm = getattr(self.window(), "config_manager", None) if hasattr(self, "window") else None
+        default_model = getattr(cm, "default_video_model", ConfigManager.DEFAULT_VIDEO_MODEL) if cm else ConfigManager.DEFAULT_VIDEO_MODEL
+        eff_res = ConfigManager.resolve_segment_resolution(seg, seg_idx, project_model=project_model, config_manager=cm)
+        from models.project_model import ProjectModel
+        seg_key = ProjectModel.get_segment_key(seg, seg_idx)
         return {
             "index": seg_idx,
+            "segment_no": seg_key,
             "prompt": prompt_text,
             "image_name": image_name,
             "image_path": str(image_path) if image_path.exists() else "",
             "duration": duration,
             "mode": "VIDEO_FRAMES",
-            "model": "omni_1_1_flash",
-            "download_path": str(project_path / "downloads" / "videos" / f"{seg_idx + 1:02d}.mp4"),
+            "model": default_model,
+            "resolution": ConfigManager.to_flow_resolution_code(eff_res),
+            "_resolution_label": eff_res,
+            "download_path": str(project_path / "downloads" / "videos" / f"{seg_key}.mp4"),
         }
 
     # ──────────────────────────────────────────
@@ -836,7 +860,7 @@ class PipelineTabWidget(QWidget):
                     "image": task.get("image_name", ""),
                     "duration": task.get("duration", 6),
                     "mode": task.get("mode", "VIDEO_FRAMES"),
-                    "model": task.get("model", "omni_1_1_flash"),
+                    "model": task.get("model", "omni_1_2_flash"),
                     "download_path": task.get("download_path", ""),
                     "index": task.get("index", 0),
                 }

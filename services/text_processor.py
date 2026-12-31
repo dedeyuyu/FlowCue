@@ -289,6 +289,151 @@ class TextProcessor:
         return results
 
     @staticmethod
+    def _get_6_7s_char_bounds(config_manager, min_chars: int, effective_max_limit: int) -> tuple[int, int, int, float]:
+        """Derives (lo_67, max_6, hi_67, ideal) character band for 6~7s segments from active rules."""
+        rules = None
+        if config_manager is not None and hasattr(config_manager, "get_char_duration_rules"):
+            try:
+                rules = config_manager.get_char_duration_rules()
+            except Exception:
+                rules = None
+        if not rules:
+            rules = [
+                {"max_chars": 30, "duration": 3},
+                {"max_chars": 45, "duration": 4},
+                {"max_chars": 65, "duration": 5},
+                {"max_chars": 90, "duration": 6},
+                {"max_chars": 110, "duration": 7},
+                {"max_chars": 130, "duration": 8},
+                {"max_chars": 150, "duration": 9},
+                {"max_chars": 170, "duration": 10},
+            ]
+        sorted_rules = sorted(
+            [r for r in rules if isinstance(r, dict) and r.get("max_chars") and r.get("duration")],
+            key=lambda x: int(x["max_chars"]),
+        )
+        prev_5_max = max((int(r["max_chars"]) for r in sorted_rules if int(r["duration"]) <= 5), default=65)
+        max_6 = max((int(r["max_chars"]) for r in sorted_rules if int(r["duration"]) <= 6), default=90)
+        max_7 = max((int(r["max_chars"]) for r in sorted_rules if int(r["duration"]) <= 7), default=max_6)
+        lo_67 = min(effective_max_limit, max(min_chars, prev_5_max + 1))
+        hi_67 = max(lo_67, min(effective_max_limit, max_7))
+        max_6_clamped = max(lo_67, min(hi_67, max_6))
+        ideal = (lo_67 + hi_67) / 2.0
+        return lo_67, max_6_clamped, hi_67, ideal
+
+    @staticmethod
+    def _segment_block_prefer_6_7s(cleaned_text: str, max_limit: int, config_manager=None) -> list[str]:
+        """DP-based segmentation that maximizes natural 6~7s segments while respecting min_chars and punctuation."""
+        import math
+        min_chars = max(0, int(getattr(config_manager, "min_segment_chars", 0) or 0)) if config_manager else 0
+        language = getattr(config_manager, "speech_language", "es") if config_manager else "es"
+        edge_extra = max(0, int(getattr(config_manager, "edge_extra_duration", 0) or 0)) if config_manager else 0
+        effective_max_limit = max(max_limit, min_chars) if min_chars > 0 else max_limit
+
+        words, break_types = TextProcessor._extract_words_and_breaks(cleaned_text, language=language)
+        m = len(words)
+        if m == 0:
+            return []
+        joined_all = " ".join(words)
+        total_len = len(joined_all)
+
+        lo_67, max_6, hi_67, ideal = TextProcessor._get_6_7s_char_bounds(
+            config_manager, min_chars, effective_max_limit
+        )
+        if total_len <= max(min_chars, hi_67):
+            return [joined_all]
+
+        # Prefix character lengths of " ".join(words[:i])
+        prefix = [0] * (m + 1)
+        for i in range(1, m + 1):
+            prefix[i] = prefix[i - 1] + len(words[i - 1]) + (1 if i > 1 else 0)
+
+        def seg_len(a: int, b: int) -> int:
+            return prefix[b] - prefix[a] - (1 if a > 0 else 0)
+
+        def _solve(enforce_min: bool) -> list[str] | None:
+            INF = float("inf")
+            dp = [INF] * (m + 1)
+            prev_idx = [-1] * (m + 1)
+            dp[0] = 0.0
+            for b in range(1, m + 1):
+                is_end = (b == m)
+                bt = break_types[b - 1] if not is_end else 2
+                # Boundary adjustment: prefer sentence ends > comma breaks > mid-phrase splits
+                if not is_end:
+                    if bt == 2:
+                        b_pen = -280.0
+                    elif bt == 1:
+                        b_pen = -140.0
+                    else:
+                        b_pen = 420.0
+                else:
+                    b_pen = 0.0
+
+                for a in range(b - 1, -1, -1):
+                    if dp[a] == INF:
+                        continue
+                    L = seg_len(a, b)
+                    if L > effective_max_limit and b > a + 1:
+                        break
+                    if enforce_min and L < min_chars:
+                        continue
+
+                    # Slight downward target nudge for edge segments when edge padding is enabled
+                    local_hi = hi_67
+                    local_ideal = ideal
+                    if edge_extra > 0 and (a == 0 or is_end):
+                        local_hi = max(lo_67, max_6)
+                        local_ideal = (lo_67 + local_hi) / 2.0
+
+                    if lo_67 <= L <= local_hi:
+                        len_cost = 0.08 * ((L - local_ideal) ** 2)
+                    else:
+                        dist = (lo_67 - L) if L < lo_67 else (L - local_hi)
+                        len_cost = 650.0 + 2.0 * (dist ** 2)
+
+                    cand = dp[a] + len_cost + b_pen
+                    if cand < dp[b]:
+                        dp[b] = cand
+                        prev_idx[b] = a
+
+            if dp[m] == INF or prev_idx[m] < 0:
+                return None
+            out: list[str] = []
+            cur = m
+            while cur > 0:
+                p = prev_idx[cur]
+                out.append(" ".join(words[p:cur]))
+                cur = p
+            out.reverse()
+            return out
+
+        res = _solve(enforce_min=(min_chars > 0))
+        if res:
+            return res
+
+        # Fallback: balanced partition near ideal 6~7s target respecting min_chars
+        if min_chars > 0:
+            k_est = max(1, round(total_len / max(1.0, ideal)))
+            k_max = max(1, (total_len + 1) // (min_chars + 1))
+            for k in (k_est, min(k_max, k_est + 1), max(1, k_est - 1)):
+                if 1 <= k <= k_max:
+                    bal = TextProcessor._partition_words_balanced(
+                        words, k, min_chars=min_chars,
+                        max_limit=effective_max_limit, break_types=break_types,
+                    )
+                    if bal:
+                        return bal
+            bal_any = TextProcessor._partition_words_balanced(
+                words, max(1, min(k_est, k_max)), min_chars=min_chars,
+                max_limit=None, break_types=break_types,
+            )
+            if bal_any:
+                return bal_any
+
+        return _solve(enforce_min=False) or [joined_all]
+
+    @staticmethod
     def _segment_single_block(cleaned_text, max_limit, config_manager=None):
         """Segments a single forced block, giving min_segment_chars the highest priority."""
         import math
@@ -298,6 +443,30 @@ class TextProcessor:
         sent_joiner = "। " if is_nepali else ". "
         # If user set min_chars higher than max_limit, min_chars takes precedence
         effective_max_limit = max(max_limit, min_chars) if min_chars > 0 else max_limit
+
+        prefer_6_7s = bool(getattr(config_manager, "prefer_6_7s_segments", False)) if config_manager else False
+        if prefer_6_7s:
+            segments = TextProcessor._segment_block_prefer_6_7s(cleaned_text, max_limit, config_manager)
+            block_results = []
+            for seg in segments:
+                seg_text = TextProcessor.remove_punctuation(seg)
+                if not seg_text:
+                    continue
+                length = len(seg_text)
+                if config_manager:
+                    duration_val = config_manager.get_duration_for_length(length)
+                else:
+                    duration_val = 10
+                    for lim, sec in ((30, 3), (45, 4), (65, 5), (90, 6), (110, 7), (130, 8), (150, 9), (170, 10)):
+                        if length <= lim:
+                            duration_val = sec
+                            break
+                block_results.append({
+                    "text": seg_text,
+                    "length": length,
+                    "duration": duration_val,
+                })
+            return block_results
 
         initial_chunks = []
         if is_nepali:
@@ -493,14 +662,11 @@ class TextProcessor:
             if config_manager:
                 duration_val = config_manager.get_duration_for_length(length)
             else:
-                if length <= 40:
-                    duration_val = 4
-                elif length <= 90:
-                    duration_val = 6
-                elif length <= 130:
-                    duration_val = 8
-                else:
-                    duration_val = 10
+                duration_val = 10
+                for lim, sec in ((30, 3), (45, 4), (65, 5), (90, 6), (110, 7), (130, 8), (150, 9), (170, 10)):
+                    if length <= lim:
+                        duration_val = sec
+                        break
                 
             block_results.append({
                 "text": seg_text,

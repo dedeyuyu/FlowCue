@@ -20,7 +20,14 @@ import subprocess
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from PyQt6.QtCore import QThread, pyqtSignal
+if os.environ.get("FLOWCUE_HEADLESS") == "1" and "PyQt6" not in sys.modules:
+    class QThread:  # type: ignore[no-redef]
+        def __init__(self, parent=None):
+            pass
+    def pyqtSignal(*_args, **_kwargs):  # type: ignore[no-redef]
+        return None
+else:
+    from PyQt6.QtCore import QThread, pyqtSignal
 
 from services.ffmpeg_helper import FFmpegHelper, _SUBPROCESS_FLAGS
 
@@ -293,6 +300,26 @@ class VideoSpliceService:
         ]
 
     @staticmethod
+    def _link_or_copy_clip(src: Path, dst: Path):
+        """Creates an instant zero-I/O NTFS hardlink on same volume; falls back to shutil.copy2."""
+        src = Path(src)
+        dst = Path(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if dst.exists():
+                try:
+                    if os.path.samefile(str(src), str(dst)):
+                        return
+                except Exception:
+                    pass
+                dst.unlink()
+            os.link(str(src), str(dst))
+            return
+        except Exception:
+            pass
+        shutil.copy2(str(src), str(dst))
+
+    @staticmethod
     def compute_clip_cache_signature(
         video_path: Path,
         cut_in: float,
@@ -300,10 +327,12 @@ class VideoSpliceService:
         target_width: int,
         target_height: int,
         fps: float,
+        encoder: str = "libx264",
     ) -> str:
         stat = video_path.stat()
+        enc_norm = str(encoder or "libx264").strip().lower()
         payload = {
-            "v": 1,
+            "v": 2 if enc_norm != "libx264" else 1,
             "path": str(video_path.resolve()),
             "size": stat.st_size,
             "mtime": int(stat.st_mtime),
@@ -313,8 +342,91 @@ class VideoSpliceService:
             "h": int(target_height),
             "fps": round(float(fps), 2),
         }
+        if enc_norm != "libx264":
+            payload["enc"] = enc_norm
         raw = json.dumps(payload, sort_keys=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    @classmethod
+    def make_safe_output_stem(cls, proj_name: str, max_chars: int = 60) -> str:
+        """Builds a short, Windows-safe merged output stem (<= max_chars including '_成片')."""
+        raw = str(proj_name or "").strip() or "merged_output"
+        # Strip illegal Windows filename characters
+        raw = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw)
+        # Preserve trailing -flow / _flow tag if present, then strip appended URL tails like _httpswww...
+        tail_tag = ""
+        m_tag = re.search(r"([-_]flow)$", raw, flags=re.IGNORECASE)
+        if m_tag:
+            tail_tag = m_tag.group(1)
+            raw_no_tag = raw[: m_tag.start()]
+        else:
+            raw_no_tag = raw
+        raw_no_tag = re.sub(r"[-_]?https?(?:www\.)?[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$", "", raw_no_tag, flags=re.IGNORECASE)
+        raw_no_tag = raw_no_tag.strip(" _-.") or "merged_output"
+
+        suffix = "_成片"
+        limit = max(12, int(max_chars or 60))
+        body_budget = max(6, limit - len(suffix) - len(tail_tag))
+        body = raw_no_tag[:body_budget].rstrip(" _-.") if len(raw_no_tag) > body_budget else raw_no_tag
+        if not body:
+            body = "merged"
+        stem = f"{body}{tail_tag}{suffix}"
+        if len(stem) > limit:
+            stem = f"{body[: max(1, limit - len(suffix))]}{suffix}"
+        return stem
+
+    @classmethod
+    def resolve_manifest_path(cls, merged_dir: Path, output_video_path: Path = None, proj_name: str = "") -> Path | None:
+        """Finds 处理片段清单.json across both new short '_工程' dir and legacy '<name>-工程' dirs."""
+        m_dir = Path(merged_dir)
+        candidates: list[Path] = [
+            m_dir / "_工程" / "处理片段" / "处理片段清单.json",
+        ]
+        if output_video_path is not None:
+            out_stem = Path(output_video_path).stem
+            candidates.append(m_dir / f"{out_stem}-工程" / "处理片段" / "处理片段清单.json")
+        p_name = str(proj_name or "").strip()
+        if p_name:
+            candidates.append(m_dir / f"{p_name}_成片-工程" / "处理片段" / "处理片段清单.json")
+            candidates.append(m_dir / f"{p_name}-工程" / "处理片段" / "处理片段清单.json")
+        seen: set[str] = set()
+        for cand in candidates:
+            key = str(cand)
+            if key in seen:
+                continue
+            seen.add(key)
+            if cand.is_file():
+                return cand
+        return None
+
+    @classmethod
+    def _build_clip_vf_filter(
+        cls,
+        target_width: int,
+        target_height: int,
+        fps_int: int,
+        src_width: int = 0,
+        src_height: int = 0,
+        src_fps: float = 0.0,
+    ) -> str:
+        """Skips redundant software scale/pad/fps resampling when source already matches target specs."""
+        same_size = (
+            int(src_width or 0) == int(target_width)
+            and int(src_height or 0) == int(target_height)
+            and int(target_width) % 2 == 0
+            and int(target_height) % 2 == 0
+        )
+        same_fps = bool(src_fps and abs(float(src_fps) - float(fps_int)) <= 0.15)
+        parts = ["setpts=PTS-STARTPTS"]
+        if not same_size:
+            parts.append(
+                f"scale={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
+                f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:black"
+            )
+        if not same_fps:
+            parts.append(f"fps={fps_int}")
+        parts.append("setsar=1")
+        return ",".join(parts)
 
     @classmethod
     def trim_single_clip(
@@ -328,69 +440,107 @@ class VideoSpliceService:
         fps: float = 30.0,
         has_audio: bool = True,
         is_cancelled_cb=None,
+        src_width: int = 0,
+        src_height: int = 0,
+        src_fps: float = 0.0,
+        encoder: str = None,
+        ffmpeg_threads: int = 0,
+        used_encoder_out: list = None,
     ) -> bool:
         """Trims a single clip to [cut_in, cut_out] and normalizes video/audio streams for seamless concat.
 
-        The clip is first rendered into a unique temporary file and then atomically moved to
-        `out_clip_path`, so a cancelled / killed FFmpeg run never leaves a half-written file that
-        would later be mistaken for a valid SHA-256 cache entry (and parallel workers never collide).
+        Uses auto-detected hardware H.264 encoder (Intel QSV / Windows MF / NVENC / AMF) with
+        automatic CPU `libx264 -preset veryfast` fallback, skips redundant scale/pad/fps filters
+        when source already matches target dimensions/fps, and atomically moves temp files into place.
         """
         ffmpeg_bin = FFmpegHelper.get_ffmpeg_path()
         out_clip_path = Path(out_clip_path)
         out_clip_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_clip_path = out_clip_path.with_name(
-            f"{out_clip_path.stem}.part{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}{out_clip_path.suffix}"
+            f"{out_clip_path.stem[:16]}.p{uuid.uuid4().hex[:6]}{out_clip_path.suffix}"
         )
 
         cut_in = max(0.0, float(cut_in))
         cut_out = max(cut_in + 0.1, float(cut_out))
         fps_int = int(round(fps)) if fps > 0 else 30
+        target_width = max(2, int(target_width) - (int(target_width) % 2))
+        target_height = max(2, int(target_height) - (int(target_height) % 2))
 
-        # Scale & pad filter to guarantee uniform resolution across all segments
-        vf_scale = (
-            f"scale={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
-            f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:black,"
-            f"fps={fps_int},setsar=1"
+        vf_chain = cls._build_clip_vf_filter(
+            target_width=target_width,
+            target_height=target_height,
+            fps_int=fps_int,
+            src_width=src_width,
+            src_height=src_height,
+            src_fps=src_fps,
         )
 
-        cmd = [
-            ffmpeg_bin,
-            "-y", "-v", "error",
-            "-ss", f"{cut_in:.3f}",
-            "-to", f"{cut_out:.3f}",
-            "-i", str(video_path),
-        ]
-
-        if has_audio:
-            filter_complex = (
-                f"[0:v]setpts=PTS-STARTPTS,{vf_scale}[v];"
-                f"[0:a]asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a]"
+        def _build_cmd(enc_name: str, force_cpu: bool = False) -> tuple[str, list[str]]:
+            resolved_enc, enc_args = FFmpegHelper.build_h264_encode_args(
+                enc_name,
+                threads=ffmpeg_threads,
+                force_cpu=force_cpu,
+                cpu_preset="veryfast",
+                crf=18,
             )
-        else:
-            cmd.extend(["-f", "lavfi", "-i", "anullsrc=cl=stereo:r=48000"])
-            filter_complex = (
-                f"[0:v]setpts=PTS-STARTPTS,{vf_scale}[v];"
-                f"[1:a]asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a]"
-            )
+            cmd = [
+                ffmpeg_bin,
+                "-y", "-v", "error",
+                "-ss", f"{cut_in:.3f}",
+                "-to", f"{cut_out:.3f}",
+                "-i", str(video_path),
+            ]
+            if has_audio:
+                filter_complex = (
+                    f"[0:v]{vf_chain}[v];"
+                    f"[0:a]asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a]"
+                )
+            else:
+                cmd.extend(["-f", "lavfi", "-i", "anullsrc=cl=stereo:r=48000"])
+                filter_complex = (
+                    f"[0:v]{vf_chain}[v];"
+                    f"[1:a]asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a]"
+                )
 
-        cmd.extend([
-            "-filter_complex", filter_complex,
-            "-map", "[v]", "-map", "[a]",
-            "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
-            "-avoid_negative_ts", "make_zero",
-            "-shortest",
-            str(tmp_clip_path),
-        ])
+            cmd.extend([
+                "-filter_complex", filter_complex,
+                "-map", "[v]", "-map", "[a]",
+                *enc_args,
+                "-video_track_timescale", "90000",
+                "-c:a", "aac", "-b:a", "192k",
+                "-avoid_negative_ts", "make_zero",
+                "-shortest",
+                str(tmp_clip_path),
+            ])
+            return resolved_enc, cmd
+
+        preferred_enc = str(encoder or "").strip().lower() or FFmpegHelper.get_preferred_h264_encoder()
+        attempts = [(preferred_enc, preferred_enc == "libx264")]
+        if preferred_enc != "libx264":
+            attempts.append(("libx264", True))
 
         try:
-            returncode, _out, _err, _cancelled = FFmpegHelper.run_cancellable(
-                cmd, timeout=300, is_cancelled_cb=is_cancelled_cb,
-            )
-            if returncode == 0 and tmp_clip_path.exists() and tmp_clip_path.stat().st_size > 512:
-                os.replace(str(tmp_clip_path), str(out_clip_path))
-            return out_clip_path.exists() and out_clip_path.stat().st_size > 512 and returncode == 0
+            for attempt_enc, is_cpu in attempts:
+                if tmp_clip_path.exists():
+                    try:
+                        tmp_clip_path.unlink()
+                    except Exception:
+                        pass
+                resolved_enc, cmd = _build_cmd(attempt_enc, force_cpu=is_cpu)
+                returncode, _out, _err, was_cancelled = FFmpegHelper.run_cancellable(
+                    cmd, timeout=300, is_cancelled_cb=is_cancelled_cb,
+                )
+                if was_cancelled:
+                    return False
+                if returncode == 0 and tmp_clip_path.exists() and tmp_clip_path.stat().st_size > 512:
+                    os.replace(str(tmp_clip_path), str(out_clip_path))
+                    if isinstance(used_encoder_out, list):
+                        used_encoder_out.append(resolved_enc)
+                    return out_clip_path.exists() and out_clip_path.stat().st_size > 512
+                if not is_cpu and FFmpegHelper.is_hardware_encoder(resolved_enc):
+                    # Hardware encoder hiccuped on this clip -> seamlessly fall back to CPU libx264 veryfast
+                    continue
+            return False
         except Exception:
             return False
         finally:
@@ -401,6 +551,20 @@ class VideoSpliceService:
                 pass
 
     @classmethod
+    def _compute_clip_parallelism(cls, total_clips: int, encoder: str, requested_workers: int = 0) -> tuple[int, int]:
+        """Chooses optimal (clip_workers, ffmpeg_threads_per_proc) for mini-PC / desktop CPUs & iGPUs."""
+        cpu_cnt = max(2, int(os.cpu_count() or 8))
+        if requested_workers and int(requested_workers) > 0:
+            w = max(1, min(int(requested_workers), max(1, total_clips)))
+        elif FFmpegHelper.is_hardware_encoder(encoder):
+            # Intel 12th-Gen QSV / Windows MF dual media engines thrive at 3 parallel encodes without CPU throttling
+            w = min(3, max(1, total_clips))
+        else:
+            w = min(4, max(1, cpu_cnt // 4), max(1, total_clips))
+        threads_per_proc = max(2, min(6, cpu_cnt // max(1, w)))
+        return w, threads_per_proc
+
+    @classmethod
     def splice_single_project_plan(
         cls,
         segments_plan: list,
@@ -408,8 +572,10 @@ class VideoSpliceService:
         project_path: Path = None,
         progress_cb=None,
         is_cancelled_cb=None,
+        clip_workers: int = 0,
+        ffmpeg_threads: int = 0,
     ) -> tuple[bool, dict]:
-        """Executes the full clip trim + SHA-256 cache reuse + FFmpeg concat + SRT & manifest export."""
+        """Executes parallel clip trim + SHA-256 cache reuse + hardlink staging + FFmpeg concat + SRT & manifest export."""
         def _emit_prog(pct: int, msg: str):
             if callable(progress_cb):
                 progress_cb(pct, msg)
@@ -423,38 +589,46 @@ class VideoSpliceService:
             if total == 0:
                 return False, {"error": "没有可合并的视频片段"}
 
-            _emit_prog(2, "正在检测首个视频分辨率与帧率...")
+            _emit_prog(2, "正在检测首个视频分辨率、帧率与硬件编码器...")
             first_path = Path(segments_plan[0]["video_path"])
             first_info = FFmpegHelper.get_media_info(first_path)
             target_w = first_info.get("width", 1080) or 1080
             target_h = first_info.get("height", 1920) or 1920
+            target_w = max(2, int(target_w) - (int(target_w) % 2))
+            target_h = max(2, int(target_h) - (int(target_h) % 2))
             fps = first_info.get("fps", 30.0) or 30.0
 
-            output_base = output_video_path.stem
-            eng_dir = output_video_path.parent / f"{output_base}-工程"
+            preferred_enc = FFmpegHelper.get_preferred_h264_encoder()
+            eff_workers, auto_threads = cls._compute_clip_parallelism(total, preferred_enc, requested_workers=clip_workers)
+            eff_threads = int(ffmpeg_threads) if int(ffmpeg_threads or 0) > 0 else auto_threads
+            enc_desc = FFmpegHelper.describe_encoder(preferred_enc)
+            _emit_prog(4, f"⚡ 编码引擎: {enc_desc}（{eff_workers} 路并行裁切）")
+
+            eng_dir = output_video_path.parent / "_工程"
             processed_clips_dir = eng_dir / "处理片段"
             cut_cache_dir = eng_dir / "裁切缓存"
             processed_clips_dir.mkdir(parents=True, exist_ok=True)
             cut_cache_dir.mkdir(parents=True, exist_ok=True)
 
-            trimmed_files = []
-            processed_manifest_clips = []
-            srt_items = []
-            merged_words = []
-            alignment_words = []
-            timeline_cursor_ms = 0
-            cache_hits = 0
-
+            # Validate all source paths upfront before launching parallel workers
             for idx, item in enumerate(segments_plan):
-                if _cancelled():
-                    return False, {"error": "用户已取消合并任务"}
-
                 seq_num = item.get("seq_num", idx + 1)
+                seg_label = str(item.get("seg_label") or f"{int(seq_num):02d}")
                 vp = Path(item["video_path"])
                 if not vp.exists():
-                    return False, {"error": f"第 {seq_num:02d} 段视频不存在: {vp.name}"}
+                    return False, {"error": f"第 {seg_label} 段视频不存在: {vp.name}"}
 
-                media_info = FFmpegHelper.get_media_info(vp)
+            prog_lock = threading.Lock()
+            completed_clips = [0]
+
+            def _process_one_clip(idx: int, item: dict) -> dict:
+                if _cancelled():
+                    return {"ok": False, "cancelled": True, "error": "用户已取消合并任务"}
+
+                seq_num = item.get("seq_num", idx + 1)
+                seg_label = str(item.get("seg_label") or f"{int(seq_num):02d}")
+                vp = Path(item["video_path"])
+                media_info = first_info if (idx == 0 and vp == first_path) else FFmpegHelper.get_media_info(vp)
                 vid_dur = float(item.get("video_duration", 0.0) or media_info.get("duration", 0.0) or 5.0)
                 cut_in = max(0.0, float(item.get("cut_in", 0.0) or 0.0))
                 cut_out = float(item.get("cut_out", 0.0) or 0.0)
@@ -464,24 +638,16 @@ class VideoSpliceService:
                     cut_out = min(vid_dur, cut_out)
 
                 sig = cls.compute_clip_cache_signature(
-                    vp, cut_in, cut_out, target_w, target_h, fps
+                    vp, cut_in, cut_out, target_w, target_h, fps, encoder=preferred_enc
                 )
                 cached_clip_path = cut_cache_dir / f"{sig}.mp4"
                 reused_cache = False
+                used_enc_holder = []
 
-                pct = 5 + int((idx / total) * 75)
                 if cached_clip_path.exists() and cached_clip_path.stat().st_size > 512:
                     reused_cache = True
-                    cache_hits += 1
-                    _emit_prog(
-                        pct,
-                        f"⚡ 复用裁切缓存 ({idx + 1}/{total}): 第 {seq_num:02d} 段 [{cut_in:.2f}s ~ {cut_out:.2f}s]",
-                    )
+                    used_enc_holder.append(preferred_enc)
                 else:
-                    _emit_prog(
-                        pct,
-                        f"✂️ 正在裁切气口 ({idx + 1}/{total}): 第 {seq_num:02d} 段 [{cut_in:.2f}s ~ {cut_out:.2f}s]",
-                    )
                     ok = cls.trim_single_clip(
                         video_path=vp,
                         cut_in=cut_in,
@@ -492,20 +658,113 @@ class VideoSpliceService:
                         fps=fps,
                         has_audio=media_info.get("has_audio", True),
                         is_cancelled_cb=is_cancelled_cb,
+                        src_width=media_info.get("width", 0),
+                        src_height=media_info.get("height", 0),
+                        src_fps=media_info.get("fps", 0.0),
+                        encoder=preferred_enc,
+                        ffmpeg_threads=eff_threads,
+                        used_encoder_out=used_enc_holder,
                     )
                     if not ok:
                         if _cancelled():
-                            return False, {"error": "用户已取消合并任务"}
-                        return False, {"error": f"第 {seq_num:02d} 段视频 FFmpeg 裁切失败: {vp.name}"}
+                            return {"ok": False, "cancelled": True, "error": "用户已取消合并任务"}
+                        return {"ok": False, "cancelled": False, "error": f"第 {seg_label} 段视频 FFmpeg 裁切失败: {vp.name}"}
 
                 proc_name = f"{idx + 1:03d}_{vp.stem}_{cut_in:.2f}-{cut_out:.2f}.mp4"
                 proc_path = processed_clips_dir / proc_name
-                shutil.copy2(cached_clip_path, proc_path)
-                trimmed_files.append(proc_path)
+                cls._link_or_copy_clip(cached_clip_path, proc_path)
 
                 actual_cut_dur = FFmpegHelper.get_media_duration(proc_path)
                 if actual_cut_dur <= 0:
                     actual_cut_dur = max(0.1, cut_out - cut_in)
+
+                with prog_lock:
+                    completed_clips[0] += 1
+                    done_n = completed_clips[0]
+                    pct = 5 + int((done_n / total) * 75)
+                    tag = "⚡ 复用裁切缓存" if reused_cache else "✂️ 已完成裁切"
+                    _emit_prog(pct, f"{tag} ({done_n}/{total}): 第 {seg_label} 段 [{cut_in:.2f}s ~ {cut_out:.2f}s]")
+
+                return {
+                    "ok": True,
+                    "idx": idx,
+                    "seq_num": seq_num,
+                    "vp": vp,
+                    "cut_in": cut_in,
+                    "cut_out": cut_out,
+                    "sig": sig,
+                    "reused_cache": reused_cache,
+                    "proc_path": proc_path,
+                    "actual_cut_dur": actual_cut_dur,
+                    "used_encoder": used_enc_holder[0] if used_enc_holder else preferred_enc,
+                    "item": item,
+                }
+
+            clip_results_by_idx = {}
+            if eff_workers <= 1 or total <= 1:
+                for idx, item in enumerate(segments_plan):
+                    res_clip = _process_one_clip(idx, item)
+                    if not res_clip.get("ok"):
+                        return False, {"error": res_clip.get("error") or "裁切失败"}
+                    clip_results_by_idx[idx] = res_clip
+            else:
+                clip_exec = ThreadPoolExecutor(max_workers=eff_workers)
+                first_error = None
+                try:
+                    fut_map = {
+                        clip_exec.submit(_process_one_clip, idx, item): idx
+                        for idx, item in enumerate(segments_plan)
+                    }
+                    for fut in as_completed(fut_map):
+                        if fut.cancelled():
+                            continue
+                        idx_k = fut_map[fut]
+                        try:
+                            res_clip = fut.result()
+                        except Exception as exc:
+                            res_clip = {"ok": False, "error": f"第 {idx_k + 1} 段裁切异常: {exc}"}
+                        if not res_clip.get("ok"):
+                            if first_error is None:
+                                first_error = res_clip.get("error") or "裁切失败"
+                            for other_f in fut_map:
+                                other_f.cancel()
+                        else:
+                            clip_results_by_idx[idx_k] = res_clip
+                finally:
+                    try:
+                        clip_exec.shutdown(wait=True, cancel_futures=True)
+                    except TypeError:
+                        clip_exec.shutdown(wait=True)
+                if first_error is not None:
+                    return False, {"error": first_error}
+
+            trimmed_files = []
+            processed_manifest_clips = []
+            srt_items = []
+            merged_words = []
+            alignment_words = []
+            timeline_cursor_ms = 0
+            cache_hits = 0
+            used_encoders = set()
+
+            for idx in range(total):
+                if _cancelled():
+                    return False, {"error": "用户已取消合并任务"}
+                cr = clip_results_by_idx[idx]
+                item = cr["item"]
+                seq_num = cr["seq_num"]
+                vp = cr["vp"]
+                cut_in = cr["cut_in"]
+                cut_out = cr["cut_out"]
+                sig = cr["sig"]
+                reused_cache = cr["reused_cache"]
+                proc_path = cr["proc_path"]
+                actual_cut_dur = cr["actual_cut_dur"]
+                used_encoders.add(cr.get("used_encoder") or preferred_enc)
+                if reused_cache:
+                    cache_hits += 1
+                trimmed_files.append(proc_path)
+
                 cut_dur_ms = max(50, int(round(actual_cut_dur * 1000)))
 
                 seg_start_ms = timeline_cursor_ms
@@ -598,43 +857,60 @@ class VideoSpliceService:
                         tf.write(f"file '{escaped_path}'\n")
 
                 tmp_output_path = output_video_path.with_name(
-                    f"{output_video_path.stem}.part{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}"
-                    f"{output_video_path.suffix}"
+                    f"_tmp_{uuid.uuid4().hex[:8]}{output_video_path.suffix}"
                 )
                 try:
-                    cmd_concat = [
-                        ffmpeg_bin,
-                        "-y", "-v", "error",
-                        "-f", "concat",
-                        "-safe", "0",
-                        "-i", str(concat_list_path),
-                        "-c", "copy",
-                        "-movflags", "+faststart",
-                        str(tmp_output_path),
-                    ]
-                    rc_concat, _o, _e, was_cancelled = FFmpegHelper.run_cancellable(
-                        cmd_concat, timeout=600, is_cancelled_cb=is_cancelled_cb,
-                    )
-                    if was_cancelled or _cancelled():
-                        return False, {"error": "用户已取消合并任务"}
-                    if rc_concat != 0 or not tmp_output_path.exists():
-                        cmd_reenc = [
+                    rc_concat = -1
+                    if len(used_encoders) <= 1:
+                        cmd_concat = [
                             ffmpeg_bin,
                             "-y", "-v", "error",
                             "-f", "concat",
                             "-safe", "0",
                             "-i", str(concat_list_path),
-                            "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-                            "-c:a", "aac", "-b:a", "192k",
+                            "-c", "copy",
                             "-movflags", "+faststart",
                             str(tmp_output_path),
                         ]
-                        rc_reenc, _o2, err_reenc, was_cancelled = FFmpegHelper.run_cancellable(
-                            cmd_reenc, timeout=900, is_cancelled_cb=is_cancelled_cb,
+                        rc_concat, _o, _e, was_cancelled = FFmpegHelper.run_cancellable(
+                            cmd_concat, timeout=600, is_cancelled_cb=is_cancelled_cb,
                         )
                         if was_cancelled or _cancelled():
                             return False, {"error": "用户已取消合并任务"}
-                        if rc_reenc != 0:
+                    if rc_concat != 0 or not tmp_output_path.exists():
+                        reenc_attempts = [(preferred_enc, preferred_enc == "libx264")]
+                        if preferred_enc != "libx264":
+                            reenc_attempts.append(("libx264", True))
+                        rc_reenc = -1
+                        err_reenc = b""
+                        for r_enc, r_cpu in reenc_attempts:
+                            if tmp_output_path.exists():
+                                try:
+                                    tmp_output_path.unlink()
+                                except Exception:
+                                    pass
+                            _, enc_args = FFmpegHelper.build_h264_encode_args(
+                                r_enc, threads=eff_threads, force_cpu=r_cpu, cpu_preset="veryfast", crf=18,
+                            )
+                            cmd_reenc = [
+                                ffmpeg_bin,
+                                "-y", "-v", "error",
+                                "-f", "concat",
+                                "-safe", "0",
+                                "-i", str(concat_list_path),
+                                *enc_args,
+                                "-c:a", "aac", "-b:a", "192k",
+                                "-movflags", "+faststart",
+                                str(tmp_output_path),
+                            ]
+                            rc_reenc, _o2, err_reenc, was_cancelled = FFmpegHelper.run_cancellable(
+                                cmd_reenc, timeout=900, is_cancelled_cb=is_cancelled_cb,
+                            )
+                            if was_cancelled or _cancelled():
+                                return False, {"error": "用户已取消合并任务"}
+                            if rc_reenc == 0 and tmp_output_path.exists():
+                                break
+                        if rc_reenc != 0 or not tmp_output_path.exists():
                             err_txt = (err_reenc or b"").decode("utf-8", errors="replace")[:300]
                             return False, {"error": f"FFmpeg 合并拼接失败: {err_txt}"}
                     try:
@@ -707,6 +983,8 @@ class VideoSpliceService:
                 "engineering_dir": str(eng_dir),
                 "total_clips": len(trimmed_files),
                 "cache_hits": cache_hits,
+                "encoder": preferred_enc,
+                "clip_workers": eff_workers,
                 "total_duration": round(timeline_cursor_ms / 1000.0, 2),
                 "merged_words": merged_words,
                 "clips": processed_manifest_clips,
@@ -850,6 +1128,7 @@ class BatchMultiProjectSpliceWorker(QThread):
             plan.append({
                 "segment_index": i,
                 "seq_num": detail.get("index", i + 1),
+                "seg_label": str(detail.get("label") or f"{detail.get('index', i + 1):02d}"),
                 "video_path": str(vp),
                 "text": seg.get("text", ""),
                 "cut_in": cut_in,
@@ -867,7 +1146,8 @@ class BatchMultiProjectSpliceWorker(QThread):
         output_dir = proj_path / "merged_output"
         output_dir.mkdir(parents=True, exist_ok=True)
         proj_name = model.project_id or proj_id or proj_path.name
-        output_video_path = output_dir / f"{proj_name}_成片.mp4"
+        safe_stem = VideoSpliceService.make_safe_output_stem(proj_name, max_chars=60)
+        output_video_path = output_dir / f"{safe_stem}.mp4"
 
         return {
             "project_id": proj_id or proj_name,
@@ -910,8 +1190,10 @@ class BatchMultiProjectSpliceWorker(QThread):
 
         # Check fast reuse if requested
         out_srt = out_video.with_suffix(".srt")
-        manifest_path = out_video.parent / f"{out_video.stem}-工程" / "处理片段" / "处理片段清单.json"
-        if self.reuse_existing_merged and out_video.exists() and out_srt.exists() and manifest_path.exists():
+        manifest_path = VideoSpliceService.resolve_manifest_path(
+            out_video.parent, output_video_path=out_video, proj_name=proj_id
+        )
+        if self.reuse_existing_merged and out_video.exists() and out_srt.exists() and manifest_path is not None and manifest_path.exists():
             try:
                 with open(manifest_path, "r", encoding="utf-8") as f:
                     m_data = json.load(f)
@@ -978,12 +1260,20 @@ class BatchMultiProjectSpliceWorker(QThread):
             self.task_finished.emit(proj_id, False, {"error": "用户已取消合并任务"})
             return False, None
 
+        active_task_workers = max(1, min(self.max_parallel_tasks, total))
+        cpu_cnt = max(2, int(os.cpu_count() or 8))
+        # Dynamically budget per-project clip workers & FFmpeg threads so multi-task splicing stays in the sweet spot (no CPU/QSV thrashing)
+        per_proj_clip_workers = max(1, min(4, 6 // active_task_workers))
+        per_proc_threads = max(2, min(6, cpu_cnt // max(1, active_task_workers * per_proj_clip_workers)))
+
         ok, res = VideoSpliceService.splice_single_project_plan(
             segments_plan=plan,
             output_video_path=out_video,
             project_path=proj_path,
             progress_cb=lambda pct, msg, pid=proj_id: self.task_progress.emit(pid, pct, msg),
             is_cancelled_cb=self._is_cancelled,
+            clip_workers=per_proj_clip_workers,
+            ffmpeg_threads=per_proc_threads,
         )
 
         if ok:

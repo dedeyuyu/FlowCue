@@ -8,9 +8,10 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox,
                              QDoubleSpinBox, QTableWidget, QTableWidgetItem, QHeaderView, QMessageBox,
-                             QAbstractItemView, QTextEdit, QGroupBox, QSplitter)
+                             QAbstractItemView, QTextEdit, QGroupBox, QSplitter, QComboBox, QCheckBox,
+                             QDialog, QMenu, QScrollArea, QGridLayout, QFrame)
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QColor
+from PyQt6.QtGui import QColor, QGuiApplication
 
 logger = logging.getLogger(__name__)
 

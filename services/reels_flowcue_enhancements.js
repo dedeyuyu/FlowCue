@@ -14,7 +14,17 @@
     if (window.__FLOWCUE_ENHANCEMENTS_LOADED__) return;
     window.__FLOWCUE_ENHANCEMENTS_LOADED__ = true;
 
+    const VITE_PORT = Number(window.__FLOWCUE_VITE_PORT__) || 5179;
     const CTRL_PORT = window.__FLOWCUE_CTRL_PORT__ || 0;
+    const CTRL_TOKEN = String(window.__FLOWCUE_CTRL_TOKEN__ || '');
+
+    function buildCtrlHeaders() {
+        const hdrs = { 'Content-Type': 'application/json' };
+        if (CTRL_TOKEN) {
+            hdrs['X-FlowCue-Ctrl-Token'] = CTRL_TOKEN;
+        }
+        return hdrs;
+    }
 
     // ═══════════════════════════════════════════════════════════════════════
     // 1. 嵌入式窗口 Win32 键盘焦点激活 + 输入框复制/粘贴/快捷键/右键菜单增强
@@ -27,7 +37,7 @@
         if (CTRL_PORT > 0) {
             fetch(`http://127.0.0.1:${CTRL_PORT}/focus-hwnd`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: buildCtrlHeaders(),
                 body: '{}',
             }).catch(() => {});
         }
@@ -65,7 +75,8 @@
             #rbt-table thead th .rbt-th-paste,
             #rbt-table thead th .rbt-th-clear,
             #rbt-table thead th .flowcue-col-preset-paste,
-            #rbt-table thead th .flowcue-col-preset-clear {
+            #rbt-table thead th .flowcue-col-preset-clear,
+            #rbt-table thead th .flowcue-col-sub-random {
                 opacity: 1 !important;
                 pointer-events: auto !important;
             }
@@ -1107,11 +1118,40 @@
     function getAllSubtitlePresetNames() {
         const names = new Set();
         try {
+            // 1. 优先读取批量Reels「T 字幕 → 全样式预设」真实引擎（reels_subtitle_presets + 内置预设）
+            if (window.ReelsStyleEngine && typeof window.ReelsStyleEngine.loadSubtitlePresets === 'function') {
+                const data = window.ReelsStyleEngine.loadSubtitlePresets();
+                const presetsObj = data && data.presets && typeof data.presets === 'object' ? data.presets : {};
+                Object.keys(presetsObj).forEach(k => {
+                    const clean = String(k || '').trim();
+                    if (clean) names.add(clean);
+                });
+            }
+        } catch (_) {}
+        try {
+            // 2. 直接读取 localStorage 中的 reels_subtitle_presets（兜底）
+            const raw = JSON.parse(localStorage.getItem('reels_subtitle_presets') || '{}');
+            const presetsObj = raw && raw.presets && typeof raw.presets === 'object' ? raw.presets : {};
+            Object.keys(presetsObj).forEach(k => {
+                const clean = String(k || '').trim();
+                if (clean) names.add(clean);
+            });
+        } catch (_) {}
+        try {
+            // 3. 兼容内置预设与旧版 reels_style_presets 键
             if (window.REELS_BUILTIN_PRESETS) {
-                Object.keys(window.REELS_BUILTIN_PRESETS).forEach(k => names.add(k));
+                Object.keys(window.REELS_BUILTIN_PRESETS).forEach(k => {
+                    const clean = String(k || '').trim();
+                    if (clean) names.add(clean);
+                });
             }
             const custom = JSON.parse(localStorage.getItem('reels_style_presets') || '{}');
-            Object.keys(custom).forEach(k => names.add(k));
+            if (custom && typeof custom === 'object') {
+                Object.keys(custom).forEach(k => {
+                    const clean = String(k || '').trim();
+                    if (clean) names.add(clean);
+                });
+            }
         } catch (_) {}
         return Array.from(names);
     }
@@ -1139,6 +1179,56 @@
         return partial || clean;
     }
 
+    function resolveSubtitlePresetStyleObject(presetName) {
+        const name = String(presetName || '').trim();
+        if (!name) return null;
+        try {
+            if (window.ReelsStyleEngine && typeof window.ReelsStyleEngine.loadSubtitlePresets === 'function') {
+                const data = window.ReelsStyleEngine.loadSubtitlePresets();
+                if (data && data.presets && Object.prototype.hasOwnProperty.call(data.presets, name)) {
+                    if (typeof window.ReelsStyleEngine.applySubtitlePreset === 'function') {
+                        return cloneJsonSafe(window.ReelsStyleEngine.applySubtitlePreset(name));
+                    }
+                    return cloneJsonSafe(data.presets[name]);
+                }
+            }
+        } catch (_) {}
+        try {
+            const raw = JSON.parse(localStorage.getItem('reels_subtitle_presets') || '{}');
+            if (raw && raw.presets && Object.prototype.hasOwnProperty.call(raw.presets, name)) {
+                return cloneJsonSafe(raw.presets[name]);
+            }
+        } catch (_) {}
+        return null;
+    }
+
+    function syncSelectedTaskSubtitlePresetUI(task) {
+        if (!task) return;
+        const presetName = String(task._subtitlePreset || '').trim();
+        try {
+            const hiddenInput = document.getElementById('reels-preset-select');
+            if (hiddenInput) hiddenInput.value = presetName;
+            const span = document.querySelector('#reels-preset-select-trigger span');
+            if (span) span.textContent = presetName || '-- 改全部样式 --';
+        } catch (_) {}
+        try {
+            const styleObj = (typeof _resolveSubtitleStyleForTask === 'function' ? _resolveSubtitleStyleForTask(task) : null)
+                || (typeof window._resolveSubtitleStyleForTask === 'function' ? window._resolveSubtitleStyleForTask(task) : null)
+                || resolveSubtitlePresetStyleObject(presetName)
+                || task.subtitleStyle;
+            if (styleObj && typeof styleObj === 'object') {
+                if (window._reelsState) {
+                    window._reelsState.style = Object.assign({}, window._reelsState.style || {}, styleObj);
+                }
+                if (typeof _writeStyleToUI === 'function') {
+                    _writeStyleToUI(styleObj);
+                } else if (typeof window._writeStyleToUI === 'function') {
+                    window._writeStyleToUI(styleObj);
+                }
+            }
+        } catch (_) {}
+    }
+
     function applySubtitlePresetToTaskRow(idx, presetNameRaw) {
         const tasks = window._reelsState?.tasks || [];
         const task = tasks[idx];
@@ -1146,6 +1236,15 @@
         const candidates = getAllSubtitlePresetNames();
         const matched = matchPresetNameFuzzy(presetNameRaw, candidates);
         task._subtitlePreset = matched;
+        if (matched) {
+            const styleObj = resolveSubtitlePresetStyleObject(matched);
+            if (styleObj && typeof styleObj === 'object') {
+                task.subtitleStyle = cloneJsonSafe(styleObj) || styleObj;
+            }
+        }
+        if (window._reelsState && window._reelsState.selectedIdx === idx) {
+            syncSelectedTaskSubtitlePresetUI(task);
+        }
         return true;
     }
 
@@ -1270,6 +1369,21 @@
         handleBatchPresetPaste(kind, pastedText, Number.isFinite(idx) ? idx : null);
     }
 
+    function populateDatalistSafely(listEl, names) {
+        const list = Array.isArray(names) ? names.map((n) => String(n)) : [];
+        const sig = JSON.stringify(list);
+        if (listEl.dataset.lastSig === sig) return;
+        listEl.dataset.lastSig = sig;
+        listEl.replaceChildren();
+        const frag = document.createDocumentFragment();
+        for (const name of list) {
+            const opt = document.createElement('option');
+            opt.value = name;
+            frag.appendChild(opt);
+        }
+        listEl.appendChild(frag);
+    }
+
     function ensurePresetDatalists() {
         let subList = document.getElementById('flowcue-sub-presets-datalist');
         if (!subList) {
@@ -1277,13 +1391,7 @@
             subList.id = 'flowcue-sub-presets-datalist';
             document.body.appendChild(subList);
         }
-        const nextSubHtml = getAllSubtitlePresetNames()
-            .map(n => `<option value="${String(n).replace(/"/g, '&quot;')}"></option>`)
-            .join('');
-        if (subList.dataset.lastHtml !== nextSubHtml) {
-            subList.dataset.lastHtml = nextSubHtml;
-            subList.innerHTML = nextSubHtml;
-        }
+        populateDatalistSafely(subList, getAllSubtitlePresetNames());
 
         let ovList = document.getElementById('flowcue-ov-presets-datalist');
         if (!ovList) {
@@ -1291,13 +1399,7 @@
             ovList.id = 'flowcue-ov-presets-datalist';
             document.body.appendChild(ovList);
         }
-        const nextOvHtml = getAllOverlayPresetNames()
-            .map(n => `<option value="${String(n).replace(/"/g, '&quot;')}"></option>`)
-            .join('');
-        if (ovList.dataset.lastHtml !== nextOvHtml) {
-            ovList.dataset.lastHtml = nextOvHtml;
-            ovList.innerHTML = nextOvHtml;
-        }
+        populateDatalistSafely(ovList, getAllOverlayPresetNames());
     }
 
     function getBatchTableContainerEl() {
@@ -1324,14 +1426,22 @@
             const kind = isSub ? 'subtitle' : 'overlay';
             const titleLabel = isSub ? '动态字幕模版' : '覆层预设';
             th.dataset.flowcueEnhanced = '1';
-            th.style.minWidth = isSub ? '168px' : '168px';
+            th.style.minWidth = isSub ? '186px' : '168px';
             th.innerHTML = `
                 <div class="rbt-th-wrap">
                     <span>${titleLabel}</span>
+                    ${isSub ? '<button type="button" class="rbt-th-paste flowcue-col-sub-random" title="打开字幕样式组合，平均随机分配到已勾选任务" style="opacity:1 !important;pointer-events:auto !important;">🎲</button>' : ''}
                     <button type="button" class="rbt-th-paste flowcue-col-preset-paste" data-kind="${kind}" title="从剪贴板粘贴整列【${titleLabel}】名称（支持从Excel粘贴多行或单个预设名填充整列）" style="opacity:1 !important;pointer-events:auto !important;">📋</button>
                     <button type="button" class="rbt-th-clear flowcue-col-preset-clear" data-kind="${kind}" title="清空该列【${titleLabel}】" style="opacity:1 !important;pointer-events:auto !important;">清</button>
                 </div>
             `;
+            const randomBtn = th.querySelector('.flowcue-col-sub-random');
+            randomBtn?.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                openRandomSubtitleAssignModal();
+            }, true);
             const pasteBtn = th.querySelector('.flowcue-col-preset-paste');
             const clearBtn = th.querySelector('.flowcue-col-preset-clear');
             pasteBtn?.addEventListener('click', async (e) => {
@@ -1556,10 +1666,12 @@
             const rbtLangList = document.getElementById('rbt-lang-list');
             const mainLangSelect = document.getElementById('reels-align-lang');
 
-            // 确保批量Reels语言列表和下拉框包含罗马尼亚语 (ro) 和希腊语 (el)
+            // 确保批量Reels语言列表和下拉框包含罗马尼亚语 (ro)、希腊语 (el)、乌克兰语 (uk) 和俄语 (ru)
             const extraLangs = [
                 { code: 'ro', label: '罗马尼亚语 (ro)', shortLabel: '罗马尼亚语 (Romanian)' },
                 { code: 'el', label: '希腊语 (el)', shortLabel: '希腊语 (Greek)' },
+                { code: 'uk', label: '乌克兰语 (uk)', shortLabel: '乌克兰语 (Ukrainian)' },
+                { code: 'ru', label: '俄语 (ru)', shortLabel: '俄语 (Russian)' },
             ];
             if (rbtLangList) {
                 extraLangs.forEach(({ code, label }) => {
@@ -1652,8 +1764,11 @@
                 const res = origRender.apply(this, args);
                 try {
                     enhanceBatchTablePresetColumns();
+                    ensureRandomSubtitleAssignButtons();
                     ensureAllRangeSlidersHaveNumberInput(getBatchTableContainerEl() || document);
                     syncSavedAlignLanguageUI();
+                    applyReelsSlimMode();
+                    bindBatchTableAlignGuard();
                 } catch (e) {
                     console.warn('[FlowCue] enhanceBatchTablePresetColumns error:', e);
                 }
@@ -1671,6 +1786,8 @@
     // 5. 字幕预设、覆层预设、对齐语言与批量任务队列实时双保险自动备份（防止重启或更新丢失）
     // ═══════════════════════════════════════════════════════════════════════
     const PRESET_STORAGE_KEYS = [
+        'reels_subtitle_presets',
+        'reels_default_subtitle_preset',
         'reels_style_presets',
         'reels_overlay_presets',
         'reels_overlay_group_presets',
@@ -1686,6 +1803,11 @@
         'reels_batch_config_autosave',
         'reels_autosave',
         'flowcue_dismissed_archive_paths',
+        'flowcue_reels_pref_subs',
+        'flowcue_reels_pref_loop',
+        'flowcue_reels_pref_overlays',
+        'flowcue_subtitle_preset_combos',
+        'flowcue_subtitle_preset_active_combo',
     ];
 
     let _backupTimer = null;
@@ -1707,7 +1829,7 @@
                 if (CTRL_PORT > 0) {
                     fetch(`http://127.0.0.1:${CTRL_PORT}/backup-presets`, {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: buildCtrlHeaders(),
                         body: JSON.stringify({ entries: snapshot }),
                     }).catch(() => {});
                 }
@@ -1725,9 +1847,13 @@
                     snapshot[k] = v;
                 }
             });
-            if (Object.keys(snapshot).length > 0 && CTRL_PORT > 0 && navigator.sendBeacon) {
-                const blob = new Blob([JSON.stringify({ entries: snapshot })], { type: 'application/json' });
-                navigator.sendBeacon(`http://127.0.0.1:${CTRL_PORT}/backup-presets`, blob);
+            if (Object.keys(snapshot).length > 0 && CTRL_PORT > 0) {
+                fetch(`http://127.0.0.1:${CTRL_PORT}/backup-presets`, {
+                    method: 'POST',
+                    headers: buildCtrlHeaders(),
+                    body: JSON.stringify({ entries: snapshot }),
+                    keepalive: true,
+                }).catch(() => {});
             }
         } catch (_) {}
     });
@@ -1918,6 +2044,21 @@
                             panel?._refreshOverlayGroupPresetSelect?.();
                         }
                         select.value = presetName;
+                    }
+                    // 当 V2 独立预览开启时，立即释放隐藏的旧预览 <video>/<audio>，防止双重解码器与 local-media:// 争抢句柄导致 bg-video 报错黑屏
+                    if (window.ReelsPreviewV2 && typeof window.ReelsPreviewV2.isOpen === 'function' && window.ReelsPreviewV2.isOpen()) {
+                        for (const legId of ['reels-preview-video', 'reels-preview-audio', 'reels-preview-fade-video']) {
+                            try {
+                                const el = document.getElementById(legId);
+                                if (el) {
+                                    if (typeof el.pause === 'function') el.pause();
+                                    if (el.getAttribute && el.getAttribute('src')) {
+                                        el.removeAttribute('src');
+                                        if (typeof el.load === 'function') el.load();
+                                    }
+                                }
+                            } catch (_) {}
+                        }
                     }
                 } catch (_) {}
                 return res;
@@ -2156,6 +2297,281 @@
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    // 5C. 修复字幕预设导出/导入：保留全部同名外预设（禁止跨名指纹去重）+ 保留分组 + 原生保存对话框
+    // ═══════════════════════════════════════════════════════════════════════
+    function _loadRawSubtitlePresetStore() {
+        try {
+            const raw = localStorage.getItem('reels_subtitle_presets');
+            if (!raw) return { default: {}, presets: {}, presetGroups: {} };
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                return { default: {}, presets: {}, presetGroups: {} };
+            }
+            return {
+                default: (parsed.default && typeof parsed.default === 'object' && !Array.isArray(parsed.default)) ? { ...parsed.default } : {},
+                presets: (parsed.presets && typeof parsed.presets === 'object' && !Array.isArray(parsed.presets)) ? { ...parsed.presets } : {},
+                presetGroups: (parsed.presetGroups && typeof parsed.presetGroups === 'object' && !Array.isArray(parsed.presetGroups)) ? { ...parsed.presetGroups } : {},
+            };
+        } catch (_) {
+            return { default: {}, presets: {}, presetGroups: {} };
+        }
+    }
+
+    function _saveRawSubtitlePresetStore(data) {
+        const json = JSON.stringify(data);
+        localStorage.setItem('reels_subtitle_presets', json);
+        try { window.dispatchEvent(new Event('videokit-presets-updated')); } catch (_) {}
+        schedulePresetBackupToDisk(30);
+        return true;
+    }
+
+    function _fallbackStableStyleString(obj) {
+        const sortVal = (v) => {
+            if (Array.isArray(v)) return v.map(sortVal);
+            if (!v || typeof v !== 'object') return v;
+            const out = {};
+            for (const k of Object.keys(v).sort()) out[k] = sortVal(v[k]);
+            return out;
+        };
+        return JSON.stringify(sortVal(obj || {}));
+    }
+
+    function _buildTimestampedSubtitlePresetFilename() {
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        return `subtitle_presets_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.json`;
+    }
+
+    function installSubtitlePresetExportImportFix() {
+        const engine = window.ReelsStyleEngine;
+        if (engine) {
+            const safeExtract = (style) => (typeof engine.extractStyleKeys === 'function' ? engine.extractStyleKeys(style) : (style && typeof style === 'object' ? JSON.parse(JSON.stringify(style)) : {}));
+            const safeFingerprint = (style) => (typeof engine.subtitleStyleFingerprint === 'function' ? engine.subtitleStyleFingerprint(style) : _fallbackStableStyleString(style));
+            const maxPresets = Number(engine.MAX_PRESETS) > 0 ? Number(engine.MAX_PRESETS) : 500;
+
+            if (typeof engine.exportSubtitlePresets !== 'function' || !engine.exportSubtitlePresets._flowcuePatched) {
+                const patchedExport = function () {
+                    const data = _loadRawSubtitlePresetStore();
+                    const userPresets = data.presets || {};
+                    return JSON.stringify({
+                        default: data.default || {},
+                        presets: userPresets,
+                        presetGroups: data.presetGroups || {},
+                        exportedAt: new Date().toISOString(),
+                        presetCount: Object.keys(userPresets).length,
+                    }, null, 2);
+                };
+                patchedExport._flowcuePatched = true;
+                engine.exportSubtitlePresets = patchedExport;
+            }
+
+            if (typeof engine.prepareSubtitlePresetBatchImport !== 'function' || !engine.prepareSubtitlePresetBatchImport._flowcuePatched) {
+                const patchedPrepare = function (bundles, existingPresets = {}) {
+                    const result = {
+                        payload: { presets: {}, presetGroups: {} },
+                        duplicates: [],
+                        batchConflicts: [],
+                        conflicts: [],
+                        invalid: [],
+                    };
+                    const selectedNames = new Map();
+                    const safeExisting = (existingPresets && typeof existingPresets === 'object') ? existingPresets : {};
+
+                    for (const bundle of Array.isArray(bundles) ? bundles : []) {
+                        const source = String(bundle?.source || '未命名文件');
+                        const incoming = bundle?.data;
+                        if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)
+                            || !incoming.presets || typeof incoming.presets !== 'object' || Array.isArray(incoming.presets)) {
+                            result.invalid.push(source);
+                            continue;
+                        }
+                        if (!result.payload.default && incoming.default && typeof incoming.default === 'object' && !Array.isArray(incoming.default)) {
+                            result.payload.default = safeExtract(incoming.default);
+                        }
+                        const incomingGroups = (incoming.presetGroups && typeof incoming.presetGroups === 'object' && !Array.isArray(incoming.presetGroups))
+                            ? incoming.presetGroups
+                            : {};
+                        for (const [rawName, style] of Object.entries(incoming.presets)) {
+                            const name = String(rawName || '').trim();
+                            if (!name || !style || typeof style !== 'object' || Array.isArray(style)) {
+                                result.invalid.push(`${source}: ${name || '空名称'}`);
+                                continue;
+                            }
+                            const normalized = safeExtract(style);
+                            const fingerprint = safeFingerprint(normalized);
+                            // 仅按预设名称去重，禁止跨名称按样式指纹吞掉不同人物的预设
+                            if (selectedNames.has(name)) {
+                                if (selectedNames.get(name) === fingerprint) result.duplicates.push(name);
+                                else result.batchConflicts.push(name);
+                                continue;
+                            }
+                            selectedNames.set(name, fingerprint);
+                            result.payload.presets[name] = normalized;
+                            const grp = String(incomingGroups[rawName] ?? incomingGroups[name] ?? '').trim();
+                            if (grp) result.payload.presetGroups[name] = grp;
+                        }
+                    }
+
+                    for (const [name, style] of Object.entries({ ...result.payload.presets })) {
+                        const fingerprint = safeFingerprint(style);
+                        if (Object.prototype.hasOwnProperty.call(safeExisting, name)) {
+                            if (safeFingerprint(safeExisting[name]) === fingerprint) {
+                                delete result.payload.presets[name];
+                                delete result.payload.presetGroups[name];
+                                result.duplicates.push(name);
+                            } else {
+                                result.conflicts.push(name);
+                            }
+                        }
+                    }
+                    return result;
+                };
+                patchedPrepare._flowcuePatched = true;
+                engine.prepareSubtitlePresetBatchImport = patchedPrepare;
+            }
+
+            if (typeof engine.importSubtitlePresets !== 'function' || !engine.importSubtitlePresets._flowcuePatched) {
+                const patchedImport = function (jsonString, overwriteConflicts = false) {
+                    const result = { added: [], conflicts: [], skipped: [], duplicates: [] };
+                    try {
+                        const incoming = typeof jsonString === 'string' ? JSON.parse(jsonString) : jsonString;
+                        if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return result;
+                        const data = _loadRawSubtitlePresetStore();
+                        if (incoming.default && typeof incoming.default === 'object' && !Array.isArray(incoming.default)) {
+                            data.default = safeExtract(incoming.default);
+                        }
+                        const presets = data.presets || {};
+                        const presetGroups = data.presetGroups || {};
+                        const incomingGroups = (incoming.presetGroups && typeof incoming.presetGroups === 'object' && !Array.isArray(incoming.presetGroups))
+                            ? incoming.presetGroups
+                            : {};
+
+                        for (const [rawName, style] of Object.entries(incoming.presets || {})) {
+                            const name = String(rawName || '').trim();
+                            if (!name || !style || typeof style !== 'object' || Array.isArray(style)) {
+                                result.skipped.push(name || String(rawName || ''));
+                                continue;
+                            }
+                            const normalizedStyle = safeExtract(style);
+                            const fingerprint = safeFingerprint(normalizedStyle);
+                            const incomingGroup = String(incomingGroups[rawName] ?? incomingGroups[name] ?? '').trim();
+
+                            if (Object.prototype.hasOwnProperty.call(presets, name)) {
+                                if (safeFingerprint(presets[name]) === fingerprint) {
+                                    if (incomingGroup && !presetGroups[name]) {
+                                        presetGroups[name] = incomingGroup;
+                                    }
+                                    result.duplicates.push(name);
+                                } else if (overwriteConflicts) {
+                                    presets[name] = normalizedStyle;
+                                    if (incomingGroup) presetGroups[name] = incomingGroup;
+                                    else if (!presetGroups[name]) presetGroups[name] = '我的预设';
+                                    result.conflicts.push(name);
+                                } else {
+                                    result.skipped.push(name);
+                                }
+                                continue;
+                            }
+
+                            if (Object.keys(presets).length >= maxPresets) {
+                                result.skipped.push(name);
+                                continue;
+                            }
+                            presets[name] = normalizedStyle;
+                            presetGroups[name] = incomingGroup || '我的预设';
+                            result.added.push(name);
+                        }
+
+                        data.presets = presets;
+                        data.presetGroups = presetGroups;
+                        _saveRawSubtitlePresetStore(data);
+                    } catch (e) {
+                        console.error('[FlowCue] 导入字幕预设失败:', e);
+                    }
+                    return result;
+                };
+                patchedImport._flowcuePatched = true;
+                engine.importSubtitlePresets = patchedImport;
+            }
+        }
+
+        if (typeof window.reelsExportPresets !== 'function' || !window.reelsExportPresets._flowcuePatched) {
+            const patchedReelsExportPresets = async function () {
+                if (!window.ReelsStyleEngine || typeof window.ReelsStyleEngine.exportSubtitlePresets !== 'function') return;
+                try { schedulePresetBackupToDisk(10); } catch (_) {}
+                const json = window.ReelsStyleEngine.exportSubtitlePresets();
+                let presetCount = 0;
+                try {
+                    const parsed = JSON.parse(json);
+                    presetCount = Object.keys(parsed?.presets || {}).length;
+                } catch (_) {}
+                const filename = _buildTimestampedSubtitlePresetFilename();
+
+                // 优先走 Electron 原生保存对话框，避免固定文件名静默写入下载目录导致发错旧文件
+                if (window.electronAPI && typeof window.electronAPI.saveFile === 'function') {
+                    try {
+                        const res = await window.electronAPI.saveFile({
+                            title: '导出最新字幕预设 (JSON)',
+                            defaultPath: filename,
+                            filters: [{ name: '字幕预设 JSON (*.json)', extensions: ['json'] }],
+                            content: json,
+                        });
+                        if (res && res.canceled) return;
+                        if (res && (res.success || res.ok) && res.filePath) {
+                            const msg = `✅ 已导出最新字幕预设 ${presetCount} 套：\n${res.filePath}`;
+                            if (typeof showToast === 'function') showToast(`已导出最新字幕预设 ${presetCount} 套`, 'success', 4500);
+                            else if (typeof alert === 'function') alert(msg);
+                            return;
+                        }
+                    } catch (err) {
+                        console.warn('[FlowCue] electronAPI.saveFile 导出字幕预设失败，尝试回退:', err);
+                    }
+                }
+
+                // 其次走 FlowCue 本地控制端口保存对话框
+                if (CTRL_PORT > 0 && typeof fetch === 'function') {
+                    try {
+                        const resp = await fetch(`http://127.0.0.1:${CTRL_PORT}/save-export-subtitle-presets`, {
+                            method: 'POST',
+                            headers: buildCtrlHeaders(),
+                            body: JSON.stringify({ content: json, defaultName: filename }),
+                        });
+                        const data = await resp.json().catch(() => null);
+                        if (data && data.canceled) return;
+                        if (data && data.ok && data.filePath) {
+                            const msg = `✅ 已导出最新字幕预设 ${presetCount} 套：\n${data.filePath}`;
+                            if (typeof showToast === 'function') showToast(`已导出最新字幕预设 ${presetCount} 套`, 'success', 4500);
+                            else if (typeof alert === 'function') alert(msg);
+                            return;
+                        }
+                    } catch (err) {
+                        console.warn('[FlowCue] CTRL_PORT 保存字幕预设失败，尝试 Blob 下载:', err);
+                    }
+                }
+
+                // 最后兜底：浏览器 Blob 下载，延迟释放 URL，严禁同步 revokeObjectURL
+                const blob = new Blob([json], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = filename;
+                a.style.display = 'none';
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(() => {
+                    try { a.remove(); } catch (_) {}
+                }, 100);
+                setTimeout(() => {
+                    try { URL.revokeObjectURL(url); } catch (_) {}
+                }, 60000);
+            };
+            patchedReelsExportPresets._flowcuePatched = true;
+            window.reelsExportPresets = patchedReelsExportPresets;
+            try { reelsExportPresets = patchedReelsExportPresets; } catch (_) {}
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     // 6. 批量Reels 批量导出标题和覆层预设名称 (支持复制两列 TSV / 单独整列 / 保存文件)
     // ═══════════════════════════════════════════════════════════════════════
     function extractTaskExportRow(task, idx) {
@@ -2376,7 +2792,7 @@
                 try {
                     const resp = await fetch(`http://127.0.0.1:${CTRL_PORT}/save-export-titles-presets`, {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: buildCtrlHeaders(),
                         body: JSON.stringify({
                             content,
                             defaultName: '批量Reels_标题与覆层预设导出.tsv',
@@ -2449,6 +2865,1127 @@
                 openExportTitlesAndPresetsModal();
             });
             openTableBtn.insertAdjacentElement('afterend', btn);
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // 6B. 字幕样式组合 · 平均随机分配到已勾选任务（仅修改字幕样式，不动覆层/卡片/SRT）
+    // ═══════════════════════════════════════════════════════════════════════
+    const SUBTITLE_COMBOS_STORAGE_KEY = 'flowcue_subtitle_preset_combos';
+    const SUBTITLE_ACTIVE_COMBO_STORAGE_KEY = 'flowcue_subtitle_preset_active_combo';
+
+    function escapeHtmlText(str) {
+        return String(str ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function _normalizeComboPresetList(list) {
+        const seen = new Set();
+        const out = [];
+        for (const item of (Array.isArray(list) ? list : [])) {
+            const clean = String(item ?? '').trim();
+            if (!clean || seen.has(clean)) continue;
+            seen.add(clean);
+            out.push(clean);
+        }
+        return out;
+    }
+
+    function _shuffleArrayInPlace(arr, rng) {
+        const rand = typeof rng === 'function' ? rng : Math.random;
+        for (let i = arr.length - 1; i > 0; i--) {
+            const j = Math.floor(rand() * (i + 1));
+            const tmp = arr[i];
+            arr[i] = arr[j];
+            arr[j] = tmp;
+        }
+        return arr;
+    }
+
+    /**
+     * 平均随机分配算法：
+     * - 每轮完整打乱全部候选样式 pool 后再取用，确保每个样式出现次数严格为 floor(N/K) 或 ceil(N/K)（差值 ≤ 1）；
+     * - 当 N <= K 时保证零重复；
+     * - 当 avoidAdjacentDuplicate !== false 且 K >= 2 时，自动消除轮次边界及尾项的相邻重复。
+     */
+    function buildBalancedRandomSubtitleAssignments(presets, targetCount, options = {}) {
+        const pool = _normalizeComboPresetList(presets);
+        const K = pool.length;
+        const N = Math.max(0, Math.floor(Number(targetCount) || 0));
+        if (K === 0 || N <= 0) return [];
+
+        const avoidAdjacent = options && options.avoidAdjacentDuplicate !== false;
+        const rng = (options && typeof options.rng === 'function') ? options.rng : Math.random;
+
+        const out = [];
+        const fullRounds = Math.floor(N / K);
+        const remainder = N % K;
+
+        const appendRound = (slice) => {
+            if (!slice.length) return;
+            if (avoidAdjacent && K >= 2 && out.length > 0 && slice[0] === out[out.length - 1]) {
+                if (slice.length >= 2) {
+                    let swapIdx = -1;
+                    for (let j = 1; j < slice.length; j++) {
+                        if (slice[j] !== out[out.length - 1]) {
+                            swapIdx = j;
+                            break;
+                        }
+                    }
+                    if (swapIdx > 0) {
+                        const tmp = slice[0];
+                        slice[0] = slice[swapIdx];
+                        slice[swapIdx] = tmp;
+                    }
+                } else {
+                    const lastItem = slice[0];
+                    out.push(lastItem);
+                    const lastPos = out.length - 1;
+                    const prevVal = out[lastPos - 1];
+                    for (let j = 0; j < lastPos - 1; j++) {
+                        const cand = out[j];
+                        if (cand === prevVal || cand === lastItem) continue;
+                        if (j > 0 && out[j - 1] === lastItem) continue;
+                        if (out[j + 1] === lastItem) continue;
+                        out[j] = lastItem;
+                        out[lastPos] = cand;
+                        break;
+                    }
+                    return;
+                }
+            }
+            for (const item of slice) out.push(item);
+        };
+
+        for (let r = 0; r < fullRounds; r++) {
+            const round = _shuffleArrayInPlace(pool.slice(), rng);
+            appendRound(round);
+        }
+        if (remainder > 0) {
+            const tailRound = _shuffleArrayInPlace(pool.slice(), rng).slice(0, remainder);
+            appendRound(tailRound);
+        }
+        return out;
+    }
+
+    function loadSubtitlePresetCombos() {
+        const result = {};
+        try {
+            const raw = localStorage.getItem(SUBTITLE_COMBOS_STORAGE_KEY);
+            if (!raw || !raw.trim()) return result;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return result;
+            for (const [rawName, val] of Object.entries(parsed)) {
+                const name = String(rawName || '').trim();
+                if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+                if (Array.isArray(val)) {
+                    result[name] = {
+                        presets: _normalizeComboPresetList(val),
+                        avoidAdjacentDuplicate: true,
+                        updatedAt: '',
+                    };
+                } else if (val && typeof val === 'object') {
+                    result[name] = {
+                        presets: _normalizeComboPresetList(val.presets),
+                        avoidAdjacentDuplicate: val.avoidAdjacentDuplicate !== false,
+                        updatedAt: String(val.updatedAt || ''),
+                    };
+                }
+            }
+        } catch (_) {}
+        return result;
+    }
+
+    function saveSubtitlePresetCombos(combosObj) {
+        const clean = {};
+        if (combosObj && typeof combosObj === 'object' && !Array.isArray(combosObj)) {
+            for (const [rawName, val] of Object.entries(combosObj)) {
+                const name = String(rawName || '').trim();
+                if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+                if (val && typeof val === 'object') {
+                    clean[name] = {
+                        presets: _normalizeComboPresetList(Array.isArray(val) ? val : val.presets),
+                        avoidAdjacentDuplicate: Array.isArray(val) ? true : (val.avoidAdjacentDuplicate !== false),
+                        updatedAt: String(Array.isArray(val) ? new Date().toISOString() : (val.updatedAt || new Date().toISOString())),
+                    };
+                }
+            }
+        }
+        try {
+            localStorage.setItem(SUBTITLE_COMBOS_STORAGE_KEY, JSON.stringify(clean));
+            schedulePresetBackupToDisk(60);
+        } catch (_) {}
+        return clean;
+    }
+
+    function getActiveSubtitlePresetCombo(combosObj) {
+        const combos = (combosObj && typeof combosObj === 'object') ? combosObj : loadSubtitlePresetCombos();
+        const names = Object.keys(combos);
+        if (names.length === 0) return '';
+        try {
+            const saved = String(localStorage.getItem(SUBTITLE_ACTIVE_COMBO_STORAGE_KEY) || '').trim();
+            if (saved && Object.prototype.hasOwnProperty.call(combos, saved)) return saved;
+        } catch (_) {}
+        return names[0];
+    }
+
+    function setActiveSubtitlePresetCombo(name) {
+        const clean = String(name || '').trim();
+        try {
+            localStorage.setItem(SUBTITLE_ACTIVE_COMBO_STORAGE_KEY, clean);
+            schedulePresetBackupToDisk(60);
+        } catch (_) {}
+        return clean;
+    }
+
+    function saveSubtitlePresetCombo(name, presets, options = {}) {
+        const cleanName = String(name || '').trim();
+        if (!cleanName) return { ok: false, error: '请输入组合名称' };
+        const combos = loadSubtitlePresetCombos();
+        const avoidAdjacent = options && typeof options.avoidAdjacentDuplicate === 'boolean'
+            ? options.avoidAdjacentDuplicate
+            : (combos[cleanName] ? combos[cleanName].avoidAdjacentDuplicate !== false : true);
+        combos[cleanName] = {
+            presets: _normalizeComboPresetList(presets),
+            avoidAdjacentDuplicate: avoidAdjacent,
+            updatedAt: new Date().toISOString(),
+        };
+        saveSubtitlePresetCombos(combos);
+        setActiveSubtitlePresetCombo(cleanName);
+        return { ok: true, name: cleanName, combo: combos[cleanName], combos };
+    }
+
+    function renameSubtitlePresetCombo(oldName, newName) {
+        const from = String(oldName || '').trim();
+        const to = String(newName || '').trim();
+        if (!from || !to) return { ok: false, error: '组合名称不能为空' };
+        const combos = loadSubtitlePresetCombos();
+        if (!Object.prototype.hasOwnProperty.call(combos, from)) {
+            return { ok: false, error: '原组合不存在' };
+        }
+        if (from === to) return { ok: true, name: to, combos };
+        if (Object.prototype.hasOwnProperty.call(combos, to)) {
+            return { ok: false, error: `组合「${to}」已存在` };
+        }
+        const nextCombos = {};
+        for (const [k, v] of Object.entries(combos)) {
+            if (k === from) {
+                nextCombos[to] = { ...v, updatedAt: new Date().toISOString() };
+            } else {
+                nextCombos[k] = v;
+            }
+        }
+        saveSubtitlePresetCombos(nextCombos);
+        if (getActiveSubtitlePresetCombo(combos) === from) {
+            setActiveSubtitlePresetCombo(to);
+        }
+        return { ok: true, name: to, combos: nextCombos };
+    }
+
+    function deleteSubtitlePresetCombo(name) {
+        const clean = String(name || '').trim();
+        const combos = loadSubtitlePresetCombos();
+        if (!Object.prototype.hasOwnProperty.call(combos, clean)) {
+            return { ok: false, error: '组合不存在' };
+        }
+        const wasActive = (function () {
+            try { return String(localStorage.getItem(SUBTITLE_ACTIVE_COMBO_STORAGE_KEY) || '').trim() === clean; } catch (_) { return false; }
+        })();
+        delete combos[clean];
+        saveSubtitlePresetCombos(combos);
+        const remaining = Object.keys(combos);
+        const nextActive = wasActive ? (remaining[0] || '') : getActiveSubtitlePresetCombo(combos);
+        setActiveSubtitlePresetCombo(nextActive);
+        return { ok: true, deleted: clean, activeCombo: nextActive, combos };
+    }
+
+    function _isElementVisibleChain(el) {
+        if (!el) return false;
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+            if (typeof window.getComputedStyle === 'function') {
+                const cs = window.getComputedStyle(cur);
+                if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+            } else if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) {
+                return false;
+            }
+            if (cur.hidden) return false;
+            if (cur === document.body) break;
+            cur = cur.parentElement;
+        }
+        return true;
+    }
+
+    function _normalizeValidTaskIndices(rawIndices, totalTasks) {
+        const seen = new Set();
+        const out = [];
+        for (const v of (Array.isArray(rawIndices) ? rawIndices : Array.from(rawIndices || []))) {
+            const idx = parseInt(v, 10);
+            if (!Number.isFinite(idx) || idx < 0 || idx >= totalTasks || seen.has(idx)) continue;
+            seen.add(idx);
+            out.push(idx);
+        }
+        out.sort((a, b) => a - b);
+        return out;
+    }
+
+    /**
+     * 读取当前勾选来源说明与任务下标（严格不兜底成全部任务或 selectedIdx）：
+     * - 批量表格可见打开时：优先读取表格首列行勾选框
+     * - 主工作台（批量表格未打开）时：优先读取 VideoKit 左侧「任务列表」的导出勾选字段 `_exportSelected`
+     */
+    function _resolveCheckedReelsTaskState() {
+        const tasks = Array.isArray(window._reelsState?.tasks) ? window._reelsState.tasks : [];
+        const total = tasks.length;
+        if (total === 0) return { indices: [], sourceLabel: '左侧任务列表' };
+
+        // Path A: 批量表格当前处于可见打开状态
+        const rbtTable = document.getElementById('rbt-table');
+        if (rbtTable && _isElementVisibleChain(rbtTable)) {
+            const rows = rbtTable.querySelectorAll('tbody tr.rbt-row');
+            let sawRowCheckbox = false;
+            const checkedInTable = [];
+            rows.forEach((tr) => {
+                const cb = tr.querySelector('.rbt-row-check, .rbt-row-cb, .rbt-select-row, td:first-child input[type="checkbox"]');
+                if (!cb) return;
+                sawRowCheckbox = true;
+                if (cb.checked) {
+                    const idx = parseInt(tr.dataset.idx, 10);
+                    if (Number.isFinite(idx)) checkedInTable.push(idx);
+                }
+            });
+            if (sawRowCheckbox) {
+                return { indices: _normalizeValidTaskIndices(checkedInTable, total), sourceLabel: '批量表格' };
+            }
+            if (window._batchTableState?.selectedRows) {
+                return { indices: _normalizeValidTaskIndices(window._batchTableState.selectedRows, total), sourceLabel: '批量表格' };
+            }
+            try {
+                const getter = (typeof window._getSelectedIndices === 'function')
+                    ? window._getSelectedIndices
+                    : ((typeof _getSelectedIndices === 'function') ? _getSelectedIndices : null);
+                if (getter) {
+                    return { indices: _normalizeValidTaskIndices(getter(), total), sourceLabel: '批量表格' };
+                }
+            } catch (_) {}
+        }
+
+        // Path B1: 主工作台优先读取 VideoKit 左侧「任务列表」真实导出勾选状态 (_exportSelected)
+        const hasExportFlags = tasks.some(t => t && typeof t._exportSelected === 'boolean');
+        if (hasExportFlags) {
+            const exportChecked = [];
+            for (let i = 0; i < total; i++) {
+                if (tasks[i] && tasks[i]._exportSelected === true) {
+                    exportChecked.push(i);
+                }
+            }
+            return { indices: _normalizeValidTaskIndices(exportChecked, total), sourceLabel: '左侧任务列表' };
+        }
+
+        // Path B2: 兼容无 _exportSelected 字段的旧版/测试场景，依次读取 _getSelectedIndices 与 DOM
+        try {
+            const getter = (typeof window._getSelectedIndices === 'function')
+                ? window._getSelectedIndices
+                : ((typeof _getSelectedIndices === 'function') ? _getSelectedIndices : null);
+            if (getter) {
+                return { indices: _normalizeValidTaskIndices(getter(), total), sourceLabel: '批量表格' };
+            }
+        } catch (_) {}
+
+        // 兜底 1: 扫描任务列表 DOM 勾选框（仅匹配任务行，排除分组全选框）
+        const taskListEl = document.getElementById('reels-task-list') || document.querySelector('.reels-task-list');
+        if (taskListEl) {
+            const cbs = taskListEl.querySelectorAll('.reels-task-item input[type="checkbox"], [data-idx] input[type="checkbox"]');
+            if (cbs && cbs.length > 0) {
+                const domChecked = [];
+                cbs.forEach((cb, pos) => {
+                    if (!cb.checked) return;
+                    const holder = cb.closest('[data-idx], [data-task-idx], [data-index]');
+                    const rawIdx = holder
+                        ? (holder.dataset.idx ?? holder.dataset.taskIdx ?? holder.dataset.index)
+                        : (cb.dataset.idx ?? pos);
+                    const idx = parseInt(rawIdx, 10);
+                    if (Number.isFinite(idx)) domChecked.push(idx);
+                });
+                return { indices: _normalizeValidTaskIndices(domChecked, total), sourceLabel: '左侧任务列表' };
+            }
+        }
+
+        // 兜底 2: _batchTableState.selectedRows
+        if (window._batchTableState?.selectedRows) {
+            return { indices: _normalizeValidTaskIndices(window._batchTableState.selectedRows, total), sourceLabel: '批量表格' };
+        }
+
+        // 兜底 3: task 对象自身勾选标记
+        const flagged = [];
+        for (let i = 0; i < total; i++) {
+            const t = tasks[i];
+            if (t && (t.checked === true || t._checked === true || t.selected === true)) {
+                flagged.push(i);
+            }
+        }
+        return { indices: _normalizeValidTaskIndices(flagged, total), sourceLabel: '左侧任务列表' };
+    }
+
+    function getCheckedReelsTaskIndices() {
+        return _resolveCheckedReelsTaskState().indices;
+    }
+
+    function getCheckedReelsTaskSource() {
+        return _resolveCheckedReelsTaskState().sourceLabel;
+    }
+
+    /**
+     * 仅将选定组合中的字幕样式平均随机分配到「已勾选任务」，
+     * 绝不修改未勾选任务，也不修改 overlays / _overlayPresetName / segments / duration。
+     */
+    function applyRandomSubtitleComboToCheckedTasks(comboNameOrSpec, options = {}) {
+        try {
+            if (typeof window._applyBatchTableChanges === 'function') {
+                window._applyBatchTableChanges();
+            }
+        } catch (_) {}
+
+        const state = window._reelsState;
+        const tasks = Array.isArray(state?.tasks) ? state.tasks : [];
+        const checkedIndices = getCheckedReelsTaskIndices();
+        if (checkedIndices.length === 0) {
+            return {
+                ok: false,
+                reason: 'no_checked_tasks',
+                updatedCount: 0,
+                totalTasks: tasks.length,
+                uncheckedCount: tasks.length,
+                assignments: [],
+                distribution: {},
+                missingPresets: [],
+            };
+        }
+
+        let requestedPresets = [];
+        let avoidAdjacentDuplicate = true;
+        let resolvedComboName = '';
+
+        if (typeof comboNameOrSpec === 'string') {
+            resolvedComboName = comboNameOrSpec.trim();
+            const combos = loadSubtitlePresetCombos();
+            const combo = combos[resolvedComboName];
+            if (!combo) {
+                return {
+                    ok: false,
+                    reason: 'combo_not_found',
+                    updatedCount: 0,
+                    totalTasks: tasks.length,
+                    uncheckedCount: tasks.length - checkedIndices.length,
+                    assignments: [],
+                    distribution: {},
+                    missingPresets: [],
+                };
+            }
+            requestedPresets = _normalizeComboPresetList(combo.presets);
+            avoidAdjacentDuplicate = combo.avoidAdjacentDuplicate !== false;
+        } else if (Array.isArray(comboNameOrSpec)) {
+            requestedPresets = _normalizeComboPresetList(comboNameOrSpec);
+        } else if (comboNameOrSpec && typeof comboNameOrSpec === 'object') {
+            resolvedComboName = String(comboNameOrSpec.name || '').trim();
+            requestedPresets = _normalizeComboPresetList(comboNameOrSpec.presets);
+            if (typeof comboNameOrSpec.avoidAdjacentDuplicate === 'boolean') {
+                avoidAdjacentDuplicate = comboNameOrSpec.avoidAdjacentDuplicate;
+            }
+        }
+        if (options && typeof options.avoidAdjacentDuplicate === 'boolean') {
+            avoidAdjacentDuplicate = options.avoidAdjacentDuplicate;
+        }
+
+        const available = getAllSubtitlePresetNames();
+        const availableSet = new Set(available);
+        const validPresets = [];
+        const missingPresets = [];
+        for (const pName of requestedPresets) {
+            if (availableSet.has(pName)) validPresets.push(pName);
+            else missingPresets.push(pName);
+        }
+
+        if (validPresets.length === 0) {
+            return {
+                ok: false,
+                reason: 'no_valid_presets',
+                updatedCount: 0,
+                totalTasks: tasks.length,
+                uncheckedCount: tasks.length - checkedIndices.length,
+                assignments: [],
+                distribution: {},
+                missingPresets,
+            };
+        }
+
+        const assigned = buildBalancedRandomSubtitleAssignments(validPresets, checkedIndices.length, {
+            avoidAdjacentDuplicate,
+            rng: options && options.rng,
+        });
+
+        const assignments = [];
+        const distribution = {};
+        let updatedCount = 0;
+        const checkedSet = new Set(checkedIndices);
+
+        for (let i = 0; i < checkedIndices.length; i++) {
+            const taskIdx = checkedIndices[i];
+            const presetName = assigned[i];
+            const task = tasks[taskIdx];
+            if (!task || !presetName) continue;
+
+            if (applySubtitlePresetToTaskRow(taskIdx, presetName)) {
+                const finalPreset = String(task._subtitlePreset || presetName);
+                if (typeof window._applySubtitlePresetToTask === 'function') {
+                    try { window._applySubtitlePresetToTask(task, finalPreset); } catch (_) {}
+                }
+                distribution[finalPreset] = (distribution[finalPreset] || 0) + 1;
+                assignments.push({
+                    taskIndex: taskIdx,
+                    taskId: String(task.id || ''),
+                    fileName: String(task.fileName || task.baseName || `任务_${taskIdx + 1}`),
+                    presetName: finalPreset,
+                });
+                updatedCount++;
+            }
+        }
+
+        if (updatedCount > 0) {
+            try {
+                const selIdx = state?.selectedIdx ?? -1;
+                if (selIdx >= 0 && selIdx < tasks.length && checkedSet.has(selIdx)) {
+                    syncSelectedTaskSubtitlePresetUI(tasks[selIdx]);
+                }
+                if (typeof _renderTaskList === 'function') _renderTaskList();
+                else if (typeof window._renderTaskList === 'function') window._renderTaskList();
+                if (typeof _renderBatchTable === 'function') _renderBatchTable();
+                else if (typeof window._renderBatchTable === 'function') window._renderBatchTable();
+                if (window.ReelsPreviewV2 && typeof window.ReelsPreviewV2.render === 'function') {
+                    window.ReelsPreviewV2.render();
+                }
+                if (typeof window.reelsUpdatePreview === 'function') window.reelsUpdatePreview(true);
+                if (typeof window.reelsSaveHistory === 'function') window.reelsSaveHistory();
+                if (typeof _batchAutoSave === 'function') _batchAutoSave({ skipSync: true });
+                else if (typeof window._batchAutoSave === 'function') window._batchAutoSave({ skipSync: true });
+                if (typeof window.__flowcueBackupStorageNow === 'function') window.__flowcueBackupStorageNow();
+            } catch (err) {
+                console.warn('[FlowCue] post applyRandomSubtitleComboToCheckedTasks refresh warning:', err);
+            }
+        }
+
+        return {
+            ok: true,
+            comboName: resolvedComboName,
+            updatedCount,
+            totalTasks: tasks.length,
+            uncheckedCount: Math.max(0, tasks.length - updatedCount),
+            assignments,
+            distribution,
+            missingPresets,
+        };
+    }
+
+    function _extractPresetSwatchStyle(styleObj) {
+        const s = (styleObj && typeof styleObj === 'object') ? styleObj : {};
+        const textColor = String(s.color || s.textColor || s.fillColor || s.fontColor || '#f8fafc').trim() || '#f8fafc';
+        const strokeColor = String(s.strokeColor || s.outlineColor || s.borderColor || '#000000').trim() || '#000000';
+        const rawBg = String(s.backgroundColor || s.bgColor || s.boxColor || '').trim();
+        const bgColor = (rawBg && rawBg !== 'transparent' && rawBg !== 'none') ? rawBg : 'rgba(15,23,42,0.88)';
+        const textShadow = `-1px -1px 0 ${strokeColor}, 1px -1px 0 ${strokeColor}, -1px 1px 0 ${strokeColor}, 1px 1px 0 ${strokeColor}`;
+        return { textColor, bgColor, textShadow };
+    }
+
+    function openRandomSubtitleAssignModal() {
+        try {
+            if (typeof window._applyBatchTableChanges === 'function') {
+                window._applyBatchTableChanges();
+            }
+        } catch (_) {}
+
+        const existing = document.getElementById('flowcue-random-subtitle-modal');
+        if (existing) existing.remove();
+
+        const overlay = document.createElement('div');
+        overlay.id = 'flowcue-random-subtitle-modal';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:100025;background:rgba(0,0,0,0.74);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:18px;';
+
+        const modal = document.createElement('div');
+        modal.style.cssText = 'width:860px;max-width:95vw;max-height:88vh;background:#16192b;border:1px solid rgba(167,139,250,0.52);border-radius:12px;box-shadow:0 22px 64px rgba(0,0,0,0.78);display:flex;flex-direction:column;color:#e2e8f0;font-family:"Microsoft YaHei",system-ui,sans-serif;overflow:hidden;';
+
+        modal.innerHTML = `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 18px;background:linear-gradient(90deg,rgba(124,58,237,0.34),rgba(30,41,59,0.72));border-bottom:1px solid rgba(255,255,255,0.1);">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <span style="font-size:15px;font-weight:800;color:#ede9fe;">🎲 字幕样式组合 · 平均随机分配</span>
+                    <span id="fc-rsub-checked-pill" style="font-size:12px;font-weight:700;padding:3px 10px;border-radius:12px;"></span>
+                </div>
+                <button type="button" id="fc-rsub-close-top" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;padding:2px 6px;">✕</button>
+            </div>
+            <div style="display:flex;flex:1;min-height:0;overflow:hidden;">
+                <div style="width:240px;flex-shrink:0;border-right:1px solid rgba(255,255,255,0.09);background:rgba(15,23,42,0.55);display:flex;flex-direction:column;min-height:0;padding:12px;gap:10px;">
+                    <div style="font-size:12px;font-weight:700;color:#c4b5fd;">📁 我的样式组合</div>
+                    <div style="display:flex;gap:6px;">
+                        <input type="text" id="fc-rsub-new-name" placeholder="输入组合名称，如：常用爆款" style="flex:1;min-width:0;height:28px;padding:0 8px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#f8fafc;font-size:12px;box-sizing:border-box;" />
+                        <button type="button" id="fc-rsub-create-btn" style="height:28px;padding:0 9px;border-radius:6px;border:none;background:#7c3aed;color:#fff;font-size:12px;font-weight:700;cursor:pointer;flex-shrink:0;">➕ 新建</button>
+                    </div>
+                    <div id="fc-rsub-create-hint" style="font-size:11px;color:#fda4af;min-height:0;display:none;"></div>
+                    <div id="fc-rsub-combo-list" style="flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding-right:2px;"></div>
+                </div>
+                <div style="flex:1;min-width:0;display:flex;flex-direction:column;min-height:0;padding:12px 16px;gap:10px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                            <span id="fc-rsub-active-title" style="font-size:14px;font-weight:800;color:#f8fafc;"></span>
+                            <span id="fc-rsub-selected-count" style="font-size:11px;font-weight:700;padding:2px 8px;border-radius:10px;background:rgba(124,58,237,0.28);color:#ddd6fe;"></span>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                            <input type="text" id="fc-rsub-search" placeholder="搜索字幕样式..." style="width:140px;height:26px;padding:0 8px;border-radius:5px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:11px;box-sizing:border-box;" />
+                            <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#cbd5e1;cursor:pointer;user-select:none;">
+                                <input type="checkbox" id="fc-rsub-only-checked" style="accent-color:#7c3aed;cursor:pointer;" />
+                                <span>仅看已选</span>
+                            </label>
+                            <button type="button" id="fc-rsub-sel-all" style="height:26px;padding:0 7px;border-radius:5px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;font-size:11px;cursor:pointer;">全选当前</button>
+                            <button type="button" id="fc-rsub-sel-inv" style="height:26px;padding:0 7px;border-radius:5px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;font-size:11px;cursor:pointer;">反选</button>
+                            <button type="button" id="fc-rsub-sel-clear" style="height:26px;padding:0 7px;border-radius:5px;border:1px solid #475569;background:#1e293b;color:#fca5a5;font-size:11px;cursor:pointer;">清空</button>
+                        </div>
+                    </div>
+                    <div id="fc-rsub-missing-banner" style="display:none;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:6px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.45);font-size:11px;color:#fde68a;"></div>
+                    <div id="fc-rsub-preset-grid" style="flex:1;min-height:180px;overflow-y:auto;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;align-content:start;padding:4px 2px;"></div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:9px 11px;border-radius:8px;background:rgba(15,23,42,0.72);border:1px solid rgba(255,255,255,0.08);font-size:12px;">
+                        <div id="fc-rsub-preview-text" style="color:#cbd5e1;flex:1;min-width:200px;"></div>
+                        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:#ddd6fe;font-weight:600;user-select:none;flex-shrink:0;">
+                            <input type="checkbox" id="fc-rsub-avoid-adj" checked style="accent-color:#7c3aed;cursor:pointer;" />
+                            <span>尽量避免相邻勾选任务样式重复</span>
+                        </label>
+                    </div>
+                </div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;background:#0f172a;border-top:1px solid rgba(255,255,255,0.08);flex-wrap:wrap;">
+                <div id="fc-rsub-result-summary" style="font-size:11px;color:#94a3b8;flex:1;min-width:200px;">💡 仅修改勾选任务的「动态字幕模版」，不会改动覆层卡片、电话卡、SRT 字幕或未勾选任务。</div>
+                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                    <button type="button" id="fc-rsub-apply-btn" style="padding:8px 16px;border-radius:7px;border:none;background:linear-gradient(135deg,#7c3aed,#6d28d9);color:#fff;font-weight:800;font-size:12px;cursor:pointer;">🎲 平均随机分配到已勾选任务</button>
+                    <button type="button" id="fc-rsub-close-btn" style="padding:8px 16px;border-radius:7px;border:1px solid #475569;background:#1e293b;color:#cbd5e1;font-size:12px;cursor:pointer;">关闭</button>
+                </div>
+            </div>
+        `;
+
+        overlay.appendChild(modal);
+        document.body.appendChild(overlay);
+
+        const checkedPill = modal.querySelector('#fc-rsub-checked-pill');
+        const newNameInput = modal.querySelector('#fc-rsub-new-name');
+        const createBtn = modal.querySelector('#fc-rsub-create-btn');
+        const createHint = modal.querySelector('#fc-rsub-create-hint');
+        const comboListEl = modal.querySelector('#fc-rsub-combo-list');
+        const activeTitleEl = modal.querySelector('#fc-rsub-active-title');
+        const selectedCountEl = modal.querySelector('#fc-rsub-selected-count');
+        const searchInput = modal.querySelector('#fc-rsub-search');
+        const onlyCheckedCb = modal.querySelector('#fc-rsub-only-checked');
+        const selAllBtn = modal.querySelector('#fc-rsub-sel-all');
+        const selInvBtn = modal.querySelector('#fc-rsub-sel-inv');
+        const selClearBtn = modal.querySelector('#fc-rsub-sel-clear');
+        const missingBannerEl = modal.querySelector('#fc-rsub-missing-banner');
+        const presetGridEl = modal.querySelector('#fc-rsub-preset-grid');
+        const previewTextEl = modal.querySelector('#fc-rsub-preview-text');
+        const avoidAdjCb = modal.querySelector('#fc-rsub-avoid-adj');
+        const resultSummaryEl = modal.querySelector('#fc-rsub-result-summary');
+        const applyBtn = modal.querySelector('#fc-rsub-apply-btn');
+
+        const allAvailablePresets = getAllSubtitlePresetNames();
+        const availableSet = new Set(allAvailablePresets);
+        const swatchCache = new Map();
+        const getSwatch = (presetName) => {
+            if (swatchCache.has(presetName)) return swatchCache.get(presetName);
+            const sw = _extractPresetSwatchStyle(resolveSubtitlePresetStyleObject(presetName));
+            swatchCache.set(presetName, sw);
+            return sw;
+        };
+
+        let combos = loadSubtitlePresetCombos();
+        let activeComboName = getActiveSubtitlePresetCombo(combos);
+        let editingComboName = '';
+        let pendingDeleteName = '';
+        let pendingDeleteTimer = null;
+
+        const showCreateHint = (msg) => {
+            if (!createHint) return;
+            if (!msg) {
+                createHint.style.display = 'none';
+                createHint.textContent = '';
+            } else {
+                createHint.style.display = 'block';
+                createHint.textContent = msg;
+            }
+        };
+
+        const getCurrentComboObj = () => (activeComboName && combos[activeComboName]) ? combos[activeComboName] : null;
+        const getValidAndMissing = (comboObj) => {
+            const rawList = comboObj ? _normalizeComboPresetList(comboObj.presets) : [];
+            const valid = [];
+            const missing = [];
+            for (const p of rawList) {
+                if (availableSet.has(p)) valid.push(p);
+                else missing.push(p);
+            }
+            return { valid, missing };
+        };
+
+        const refreshCheckedStatusAndFooter = () => {
+            const totalTasks = Array.isArray(window._reelsState?.tasks) ? window._reelsState.tasks.length : 0;
+            const checkedState = _resolveCheckedReelsTaskState();
+            const checkedIndices = checkedState.indices;
+            const sourceLabel = checkedState.sourceLabel;
+            const checkedCount = checkedIndices.length;
+            const comboObj = getCurrentComboObj();
+            const { valid } = getValidAndMissing(comboObj);
+            const K = valid.length;
+
+            if (checkedPill) {
+                if (checkedCount > 0) {
+                    checkedPill.textContent = `✅ 已勾选 ${checkedCount} / ${totalTasks} 个任务（${sourceLabel} · 仅分配勾选任务）`;
+                    checkedPill.style.background = 'rgba(16,185,129,0.22)';
+                    checkedPill.style.border = '1px solid rgba(16,185,129,0.5)';
+                    checkedPill.style.color = '#6ee7b7';
+                } else {
+                    checkedPill.textContent = `⚠️ 当前未勾选任务 (0 / ${totalTasks})（${sourceLabel}）— 不勾选不分配`;
+                    checkedPill.style.background = 'rgba(245,158,11,0.2)';
+                    checkedPill.style.border = '1px solid rgba(245,158,11,0.5)';
+                    checkedPill.style.color = '#fde68a';
+                }
+            }
+
+            if (previewTextEl) {
+                if (!comboObj) {
+                    previewTextEl.textContent = '请先在左侧输入名称并创建一个字幕样式组合（可选 7 / 8 / 9 / 10+ 个常用样式）。';
+                } else if (K === 0) {
+                    previewTextEl.textContent = '请在上方勾选至少 1 个字幕样式加入当前组合。';
+                } else if (checkedCount === 0) {
+                    previewTextEl.textContent = `组合已选 ${K} 个有效样式；当前未勾选任何任务（不勾选不分配，请先在批量Reels列表勾选任务）。`;
+                } else {
+                    const lo = Math.floor(checkedCount / K);
+                    const hi = Math.ceil(checkedCount / K);
+                    const unchecked = Math.max(0, totalTasks - checkedCount);
+                    const distDesc = lo === hi
+                        ? `每个样式正好分配 ${lo} 条`
+                        : `每个样式分配 ${lo}～${hi} 条（最大差值 ≤ 1）`;
+                    const extra = checkedCount <= K ? '，且本次零重复' : '';
+                    previewTextEl.textContent = `预览：${K} 个样式 → ${checkedCount} 条已勾选任务，${distDesc}${extra}；其余 ${unchecked} 个未勾选任务保持不变。`;
+                }
+            }
+
+            if (applyBtn) {
+                const canApply = Boolean(comboObj && K > 0 && checkedCount > 0);
+                applyBtn.disabled = !canApply;
+                applyBtn.textContent = checkedCount > 0
+                    ? `🎲 平均随机分配到已勾选任务 (${checkedCount} 条)`
+                    : '🎲 平均随机分配到已勾选任务 (0 条)';
+                applyBtn.style.opacity = canApply ? '1' : '0.45';
+                applyBtn.style.cursor = canApply ? 'pointer' : 'not-allowed';
+            }
+        };
+
+        const renderComboList = () => {
+            if (!comboListEl) return;
+            comboListEl.replaceChildren();
+            const names = Object.keys(combos);
+            if (names.length === 0) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'padding:14px 10px;border:1px dashed rgba(255,255,255,0.16);border-radius:8px;font-size:11px;color:#94a3b8;text-align:center;line-height:1.6;';
+                empty.textContent = '暂无组合。在上方输入组合名并点击「➕ 新建」即可保存常用字幕样式组合。';
+                comboListEl.appendChild(empty);
+                return;
+            }
+
+            for (const name of names) {
+                const comboObj = combos[name];
+                const { valid } = getValidAndMissing(comboObj);
+                const isActive = name === activeComboName;
+
+                const row = document.createElement('div');
+                row.style.cssText = `display:flex;align-items:center;gap:6px;padding:7px 8px;border-radius:7px;cursor:pointer;border:1px solid ${isActive ? 'rgba(167,139,250,0.75)' : 'rgba(255,255,255,0.08)'};background:${isActive ? 'rgba(124,58,237,0.28)' : 'rgba(30,41,59,0.55)'};`;
+
+                if (editingComboName === name) {
+                    const inp = document.createElement('input');
+                    inp.type = 'text';
+                    inp.value = name;
+                    inp.style.cssText = 'flex:1;min-width:0;height:24px;padding:0 6px;border-radius:4px;border:1px solid #a78bfa;background:#0f172a;color:#fff;font-size:12px;';
+                    let finished = false;
+                    const commitRename = () => {
+                        if (finished) return;
+                        finished = true;
+                        const nextName = inp.value.trim();
+                        editingComboName = '';
+                        if (nextName && nextName !== name) {
+                            const res = renameSubtitlePresetCombo(name, nextName);
+                            if (res.ok) {
+                                combos = res.combos;
+                                activeComboName = res.name;
+                                showCreateHint('');
+                            } else {
+                                showCreateHint(res.error || '重命名失败');
+                            }
+                        }
+                        renderAll();
+                    };
+                    inp.addEventListener('keydown', (ev) => {
+                        if (ev.key === 'Enter') { ev.preventDefault(); commitRename(); }
+                        else if (ev.key === 'Escape') { ev.preventDefault(); finished = true; editingComboName = ''; renderAll(); }
+                    });
+                    inp.addEventListener('blur', commitRename);
+                    row.appendChild(inp);
+                    comboListEl.appendChild(row);
+                    setTimeout(() => { try { inp.focus(); inp.select(); } catch (_) {} }, 0);
+                    continue;
+                }
+
+                const titleSpan = document.createElement('span');
+                titleSpan.textContent = name;
+                titleSpan.title = name;
+                titleSpan.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:700;color:' + (isActive ? '#f5f3ff' : '#cbd5e1') + ';';
+
+                const cntBadge = document.createElement('span');
+                cntBadge.textContent = `${valid.length} 个`;
+                cntBadge.style.cssText = 'font-size:10px;font-weight:700;padding:1px 6px;border-radius:8px;background:rgba(15,23,42,0.7);color:#c4b5fd;flex-shrink:0;';
+
+                const renBtn = document.createElement('button');
+                renBtn.type = 'button';
+                renBtn.textContent = '✏️';
+                renBtn.title = '重命名组合';
+                renBtn.style.cssText = 'background:none;border:none;color:#cbd5e1;font-size:11px;cursor:pointer;padding:1px 3px;flex-shrink:0;';
+                renBtn.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    editingComboName = name;
+                    pendingDeleteName = '';
+                    renderComboList();
+                });
+
+                const isPendingDel = pendingDeleteName === name;
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.textContent = isPendingDel ? '确认删?' : '🗑️';
+                delBtn.title = isPendingDel ? '再次点击确认删除此组合' : '删除此组合';
+                delBtn.style.cssText = isPendingDel
+                    ? 'background:#dc2626;border:none;border-radius:4px;color:#fff;font-size:10px;font-weight:700;cursor:pointer;padding:2px 5px;flex-shrink:0;'
+                    : 'background:none;border:none;color:#fca5a5;font-size:11px;cursor:pointer;padding:1px 3px;flex-shrink:0;';
+                delBtn.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    if (pendingDeleteName === name) {
+                        if (pendingDeleteTimer) { clearTimeout(pendingDeleteTimer); pendingDeleteTimer = null; }
+                        pendingDeleteName = '';
+                        const res = deleteSubtitlePresetCombo(name);
+                        if (res.ok) {
+                            combos = res.combos;
+                            activeComboName = res.activeCombo;
+                        }
+                        renderAll();
+                    } else {
+                        pendingDeleteName = name;
+                        if (pendingDeleteTimer) clearTimeout(pendingDeleteTimer);
+                        pendingDeleteTimer = setTimeout(() => {
+                            pendingDeleteName = '';
+                            if (overlay.isConnected) renderComboList();
+                        }, 3000);
+                        renderComboList();
+                    }
+                });
+
+                row.addEventListener('click', () => {
+                    activeComboName = name;
+                    setActiveSubtitlePresetCombo(name);
+                    pendingDeleteName = '';
+                    showCreateHint('');
+                    renderAll();
+                });
+
+                row.appendChild(titleSpan);
+                row.appendChild(cntBadge);
+                row.appendChild(renBtn);
+                row.appendChild(delBtn);
+                comboListEl.appendChild(row);
+            }
+        };
+
+        const getVisiblePresetNames = (selectedSet) => {
+            const q = String(searchInput?.value || '').trim().toLowerCase();
+            const onlySel = Boolean(onlyCheckedCb?.checked);
+            return allAvailablePresets.filter((p) => {
+                if (onlySel && !selectedSet.has(p)) return false;
+                if (q && !p.toLowerCase().includes(q)) return false;
+                return true;
+            });
+        };
+
+        const persistActiveComboPresets = (nextPresets, nextAvoidAdj) => {
+            if (!activeComboName || !combos[activeComboName]) return;
+            const res = saveSubtitlePresetCombo(activeComboName, nextPresets, {
+                avoidAdjacentDuplicate: typeof nextAvoidAdj === 'boolean'
+                    ? nextAvoidAdj
+                    : (combos[activeComboName].avoidAdjacentDuplicate !== false),
+            });
+            if (res.ok) combos = res.combos;
+        };
+
+        const renderPresetGrid = () => {
+            if (!presetGridEl) return;
+            presetGridEl.replaceChildren();
+            const comboObj = getCurrentComboObj();
+            const { valid, missing } = getValidAndMissing(comboObj);
+            const selectedSet = new Set(comboObj ? comboObj.presets : []);
+
+            if (activeTitleEl) activeTitleEl.textContent = comboObj ? `组合：${activeComboName}` : '未选择组合';
+            if (selectedCountEl) selectedCountEl.textContent = `已选 ${valid.length} 个有效样式`;
+            if (avoidAdjCb) {
+                avoidAdjCb.disabled = !comboObj;
+                avoidAdjCb.checked = comboObj ? (comboObj.avoidAdjacentDuplicate !== false) : true;
+            }
+
+            if (missingBannerEl) {
+                if (comboObj && missing.length > 0) {
+                    missingBannerEl.style.display = 'flex';
+                    missingBannerEl.replaceChildren();
+                    const msgSpan = document.createElement('span');
+                    msgSpan.textContent = `⚠️ 有 ${missing.length} 个已保存样式在当前预设库中找不到：${missing.slice(0, 4).join('、')}${missing.length > 4 ? ' 等' : ''}`;
+                    const cleanBtn = document.createElement('button');
+                    cleanBtn.type = 'button';
+                    cleanBtn.textContent = '清理失效项';
+                    cleanBtn.style.cssText = 'padding:3px 8px;border-radius:4px;border:1px solid rgba(245,158,11,0.6);background:rgba(245,158,11,0.22);color:#fef3c7;font-size:11px;font-weight:700;cursor:pointer;flex-shrink:0;';
+                    cleanBtn.addEventListener('click', () => {
+                        persistActiveComboPresets(valid);
+                        renderAll();
+                    });
+                    missingBannerEl.appendChild(msgSpan);
+                    missingBannerEl.appendChild(cleanBtn);
+                } else {
+                    missingBannerEl.style.display = 'none';
+                }
+            }
+
+            if (allAvailablePresets.length === 0) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'grid-column:1 / -1;padding:28px 16px;text-align:center;color:#94a3b8;font-size:12px;';
+                empty.textContent = '当前尚未检测到任何字幕样式预设，请先在右侧「T 字幕 → 全样式预设」中保存预设。';
+                presetGridEl.appendChild(empty);
+                return;
+            }
+
+            const visibleNames = getVisiblePresetNames(selectedSet);
+            if (visibleNames.length === 0) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'grid-column:1 / -1;padding:24px 16px;text-align:center;color:#94a3b8;font-size:12px;';
+                empty.textContent = '没有匹配筛选条件的字幕样式。';
+                presetGridEl.appendChild(empty);
+                return;
+            }
+
+            for (const presetName of visibleNames) {
+                const isChecked = selectedSet.has(presetName);
+                const sw = getSwatch(presetName);
+
+                const item = document.createElement('label');
+                item.style.cssText = `display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:7px;cursor:${comboObj ? 'pointer' : 'default'};user-select:none;border:1px solid ${isChecked ? 'rgba(167,139,250,0.72)' : 'rgba(255,255,255,0.08)'};background:${isChecked ? 'rgba(124,58,237,0.22)' : 'rgba(30,41,59,0.52)'};opacity:${comboObj ? '1' : '0.6'};`;
+
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = isChecked;
+                cb.disabled = !comboObj;
+                cb.style.cssText = 'width:15px;height:15px;accent-color:#7c3aed;cursor:pointer;flex-shrink:0;';
+
+                const swatch = document.createElement('span');
+                swatch.textContent = 'Aa';
+                swatch.style.cssText = `display:inline-flex;align-items:center;justify-content:center;width:30px;height:22px;border-radius:4px;font-size:12px;font-weight:800;flex-shrink:0;color:${sw.textColor};background:${sw.bgColor};text-shadow:${sw.textShadow};border:1px solid rgba(255,255,255,0.16);`;
+
+                const nameEl = document.createElement('span');
+                nameEl.textContent = presetName;
+                nameEl.title = presetName;
+                nameEl.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:' + (isChecked ? '#f8fafc' : '#cbd5e1') + ';';
+
+                cb.addEventListener('change', () => {
+                    if (!comboObj) return;
+                    const curSet = new Set(comboObj.presets);
+                    if (cb.checked) curSet.add(presetName);
+                    else curSet.delete(presetName);
+                    persistActiveComboPresets(Array.from(curSet));
+                    renderAll();
+                });
+
+                item.appendChild(cb);
+                item.appendChild(swatch);
+                item.appendChild(nameEl);
+                presetGridEl.appendChild(item);
+            }
+        };
+
+        const renderAll = () => {
+            renderComboList();
+            renderPresetGrid();
+            refreshCheckedStatusAndFooter();
+        };
+
+        const handleCreateCombo = () => {
+            const rawName = String(newNameInput?.value || '').trim();
+            if (!rawName) {
+                showCreateHint('请先输入组合名称');
+                try { newNameInput?.focus(); } catch (_) {}
+                return;
+            }
+            if (Object.prototype.hasOwnProperty.call(combos, rawName)) {
+                activeComboName = rawName;
+                setActiveSubtitlePresetCombo(rawName);
+                showCreateHint(`已切换到已有组合「${rawName}」`);
+                if (newNameInput) newNameInput.value = '';
+                renderAll();
+                return;
+            }
+            const res = saveSubtitlePresetCombo(rawName, [], { avoidAdjacentDuplicate: true });
+            if (res.ok) {
+                combos = res.combos;
+                activeComboName = res.name;
+                if (newNameInput) newNameInput.value = '';
+                showCreateHint('');
+                renderAll();
+            } else {
+                showCreateHint(res.error || '新建组合失败');
+            }
+        };
+
+        createBtn?.addEventListener('click', handleCreateCombo);
+        newNameInput?.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') {
+                ev.preventDefault();
+                handleCreateCombo();
+            }
+        });
+        searchInput?.addEventListener('input', renderPresetGrid);
+        onlyCheckedCb?.addEventListener('change', renderPresetGrid);
+
+        selAllBtn?.addEventListener('click', () => {
+            const comboObj = getCurrentComboObj();
+            if (!comboObj) return;
+            const curSet = new Set(comboObj.presets);
+            getVisiblePresetNames(curSet).forEach(p => curSet.add(p));
+            persistActiveComboPresets(Array.from(curSet));
+            renderAll();
+        });
+        selInvBtn?.addEventListener('click', () => {
+            const comboObj = getCurrentComboObj();
+            if (!comboObj) return;
+            const curSet = new Set(comboObj.presets);
+            getVisiblePresetNames(curSet).forEach((p) => {
+                if (curSet.has(p)) curSet.delete(p);
+                else curSet.add(p);
+            });
+            persistActiveComboPresets(Array.from(curSet));
+            renderAll();
+        });
+        selClearBtn?.addEventListener('click', () => {
+            const comboObj = getCurrentComboObj();
+            if (!comboObj) return;
+            persistActiveComboPresets([]);
+            renderAll();
+        });
+        avoidAdjCb?.addEventListener('change', () => {
+            const comboObj = getCurrentComboObj();
+            if (!comboObj) return;
+            persistActiveComboPresets(comboObj.presets, !!avoidAdjCb.checked);
+            refreshCheckedStatusAndFooter();
+        });
+
+        applyBtn?.addEventListener('click', () => {
+            const comboObj = getCurrentComboObj();
+            if (!comboObj) return;
+            const res = applyRandomSubtitleComboToCheckedTasks(activeComboName, {
+                avoidAdjacentDuplicate: !!avoidAdjCb?.checked,
+            });
+            if (!res.ok) {
+                const errText = res.reason === 'no_checked_tasks'
+                    ? '当前未勾选任何任务（不勾选不分配，请先在批量Reels列表勾选任务）。'
+                    : (res.reason === 'no_valid_presets' ? '当前组合中没有可用字幕样式，请先勾选样式。' : '分配失败');
+                if (resultSummaryEl) {
+                    resultSummaryEl.textContent = `⚠️ ${errText}`;
+                    resultSummaryEl.style.color = '#fde68a';
+                }
+                if (typeof showToast === 'function') showToast(errText, 'warning', 2800);
+                refreshCheckedStatusAndFooter();
+                return;
+            }
+            const distText = Object.entries(res.distribution || {})
+                .map(([k, v]) => `${k}×${v}`)
+                .join(' · ');
+            const okText = `✅ 已为 ${res.updatedCount} 个已勾选任务平均随机分配（${res.uncheckedCount} 个未勾选未动）：${distText}`;
+            if (resultSummaryEl) {
+                resultSummaryEl.textContent = okText;
+                resultSummaryEl.title = okText;
+                resultSummaryEl.style.color = '#6ee7b7';
+            }
+            if (typeof showToast === 'function') {
+                showToast(`🎲 已平均随机分配字幕样式到 ${res.updatedCount} 个已勾选任务！`, 'success', 3200);
+            }
+            refreshCheckedStatusAndFooter();
+        });
+
+        const closeModal = () => {
+            if (pendingDeleteTimer) { clearTimeout(pendingDeleteTimer); pendingDeleteTimer = null; }
+            overlay.remove();
+        };
+        modal.querySelector('#fc-rsub-close-top')?.addEventListener('click', closeModal);
+        modal.querySelector('#fc-rsub-close-btn')?.addEventListener('click', closeModal);
+        overlay.addEventListener('click', (ev) => {
+            if (ev.target === overlay) closeModal();
+        });
+
+        renderAll();
+    }
+
+    window.flowcueOpenRandomSubtitleAssignModal = openRandomSubtitleAssignModal;
+
+    function ensureRandomSubtitleAssignButtons() {
+        // 1. 批量表格底部栏按钮（紧邻「批量导出标题与预设」左侧或应用按钮左侧）
+        const rbtFooter = document.querySelector('#reels-batch-table-overlay .rbt-footer');
+        if (rbtFooter && !document.getElementById('flowcue-rbt-random-subtitle-btn')) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.id = 'flowcue-rbt-random-subtitle-btn';
+            btn.className = 'rbt-btn';
+            btn.textContent = '🎲 随机字幕';
+            btn.title = '创建/管理字幕样式组合，一键平均随机分配到已勾选任务（不勾选不分配，仅修改字幕样式）';
+            btn.style.cssText = 'padding:0 12px;height:28px;border-radius:6px;background:rgba(124,58,237,0.3);border:1px solid rgba(167,139,250,0.65);color:#ede9fe;font-size:12px;font-weight:700;cursor:pointer;flex-shrink:0;';
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openRandomSubtitleAssignModal();
+            });
+            const exportBtn = rbtFooter.querySelector('#flowcue-rbt-export-titles-presets-btn');
+            const applyBtn = rbtFooter.querySelector('#rbt-apply-btn');
+            if (exportBtn) {
+                rbtFooter.insertBefore(btn, exportBtn);
+            } else if (applyBtn) {
+                rbtFooter.insertBefore(btn, applyBtn);
+            } else {
+                rbtFooter.appendChild(btn);
+            }
+        }
+
+        // 2. 批量Reels 主界面顶部工具栏按钮（紧邻「导出标题与预设」右侧）
+        const exportTopBtn = document.getElementById('flowcue-top-export-titles-presets-btn');
+        const openTableBtn = document.getElementById('reels-open-batch-table-btn');
+        const anchorBtn = exportTopBtn || openTableBtn;
+        if (anchorBtn && anchorBtn.parentElement && !document.getElementById('flowcue-top-random-subtitle-btn')) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.id = 'flowcue-top-random-subtitle-btn';
+            btn.className = 'btn btn-secondary btn-sm';
+            btn.textContent = '🎲 随机字幕';
+            btn.title = '打开字幕样式组合，平均随机分配到已勾选任务（不勾选不分配，仅修改字幕样式）';
+            btn.style.cssText = 'padding:3px 9px;font-size:11px;font-weight:700;border-radius:5px;background:rgba(124,58,237,0.28);border:1px solid rgba(167,139,250,0.58);color:#ede9fe;cursor:pointer;white-space:nowrap;';
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openRandomSubtitleAssignModal();
+            });
+            anchorBtn.insertAdjacentElement('afterend', btn);
         }
     }
 
@@ -2555,7 +4092,7 @@
             if (CTRL_PORT > 0) {
                 const resp = await fetch(`http://127.0.0.1:${CTRL_PORT}/visual-review-delete-file`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: buildCtrlHeaders(),
                     body: JSON.stringify({ filePath }),
                 });
                 const data = await resp.json();
@@ -2597,7 +4134,7 @@
             if (CTRL_PORT > 0) {
                 const resp = await fetch(`http://127.0.0.1:${CTRL_PORT}/visual-review-defer-file`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: buildCtrlHeaders(),
                     body: JSON.stringify({ filePath }),
                 });
                 const data = await resp.json();
@@ -2633,13 +4170,106 @@
     window.flowcueVisualReviewDelete = flowcueVisualReviewDelete;
     window.flowcueVisualReviewDefer = flowcueVisualReviewDefer;
 
+    function escapeHtmlAttr(raw) {
+        return String(raw == null ? '' : raw)
+            .replace(/&/g, '&amp;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+    }
+
+    function ensureVisualReviewCardStyleAndDelegation() {
+        if (!document.getElementById('flowcue-vr-btn-style')) {
+            const style = document.createElement('style');
+            style.id = 'flowcue-vr-btn-style';
+            style.textContent = [
+                'button[data-flowcue-vr-btn="delete"][data-flowcue-encoded]{min-height:40px;border:0;border-right:1px solid var(--border-color);cursor:pointer;font-size:13px;font-weight:800;letter-spacing:0.5px;transition:all .15s;background:rgba(185,28,28,0.26);color:#fca5a5;}',
+                'button[data-flowcue-vr-btn="delete"][data-flowcue-encoded]:hover{background:linear-gradient(180deg,#dc2626,#b91c1c);color:#fff;}',
+                'button[data-flowcue-vr-btn="defer"][data-flowcue-encoded]{min-height:40px;border:0;cursor:pointer;font-size:13px;font-weight:800;letter-spacing:0.5px;transition:all .15s;background:rgba(217,119,6,0.26);color:#fde68a;}',
+                'button[data-flowcue-vr-btn="defer"][data-flowcue-encoded]:hover{background:linear-gradient(180deg,#d97706,#b45309);color:#fff;}',
+            ].join('');
+            (document.head || document.documentElement).appendChild(style);
+        }
+        if (!window.__flowcueVrDelegatedClickInstalled) {
+            window.__flowcueVrDelegatedClickInstalled = true;
+            document.addEventListener('click', (e) => {
+                const target = e.target && typeof e.target.closest === 'function'
+                    ? e.target.closest('button[data-flowcue-vr-btn][data-flowcue-encoded]')
+                    : null;
+                if (!target) return;
+                e.stopPropagation();
+                const action = target.dataset?.flowcueVrBtn || target.getAttribute?.('data-flowcue-vr-btn') || '';
+                const encoded = target.dataset?.flowcueEncoded || target.getAttribute?.('data-flowcue-encoded') || '';
+                if (!encoded) return;
+                if (action === 'delete') {
+                    window.flowcueVisualReviewDelete(encoded);
+                } else if (action === 'defer') {
+                    window.flowcueVisualReviewDefer(encoded);
+                }
+            }, true);
+        }
+    }
+
     function buildDeleteDeferButtonsHtml(encoded) {
-        const delStyle = 'min-height:40px;border:0;border-right:1px solid var(--border-color);cursor:pointer;font-size:13px;font-weight:800;letter-spacing:0.5px;transition:all .15s;background:rgba(185,28,28,0.26);color:#fca5a5;';
-        const deferStyle = 'min-height:40px;border:0;cursor:pointer;font-size:13px;font-weight:800;letter-spacing:0.5px;transition:all .15s;background:rgba(217,119,6,0.26);color:#fde68a;';
-        return `
-            <button type="button" data-flowcue-vr-btn="delete" onclick="event.stopPropagation();window.flowcueVisualReviewDelete('${encoded}')" onmouseenter="this.style.background='linear-gradient(180deg,#dc2626,#b91c1c)';this.style.color='#fff';" onmouseleave="this.style.background='rgba(185,28,28,0.26)';this.style.color='#fca5a5';" style="${delStyle}" title="直接从磁盘删除该素材文件">🗑️ 删除</button>
-            <button type="button" data-flowcue-vr-btn="defer" onclick="event.stopPropagation();window.flowcueVisualReviewDefer('${encoded}')" onmouseenter="this.style.background='linear-gradient(180deg,#d97706,#b45309)';this.style.color='#fff';" onmouseleave="this.style.background='rgba(217,119,6,0.26)';this.style.color='#fde68a';" style="${deferStyle}" title="在当前目录下创建「暂缓」文件夹并将素材挪进去">⏸️ 暂缓</button>
-        `;
+        const safeEnc = escapeHtmlAttr(encoded);
+        return (
+            `<button type="button" data-flowcue-vr-btn="delete" data-flowcue-encoded="${safeEnc}" title="直接从磁盘删除该素材文件">🗑️ 删除</button>` +
+            `<button type="button" data-flowcue-vr-btn="defer" data-flowcue-encoded="${safeEnc}" title="在当前目录下创建「暂缓」文件夹并将素材挪进去">⏸️ 暂缓</button>`
+        );
+    }
+
+    function mountDeleteDeferButtons(container, encoded, modalMode = false) {
+        if (!container) return;
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.dataset.flowcueVrBtn = 'delete';
+        delBtn.textContent = '🗑️ 删除';
+        delBtn.title = modalMode ? '直接删除该素材文件' : '直接从磁盘删除该素材文件';
+        if (modalMode) {
+            delBtn.className = 'btn';
+            delBtn.style.cssText = 'background:linear-gradient(180deg,#dc2626,#b91c1c);color:#ffffff;font-weight:800;border-radius:20px;padding:7px 22px;border:1px solid #f87171;cursor:pointer;';
+        } else {
+            delBtn.style.cssText = 'min-height:40px;border:0;border-right:1px solid var(--border-color);cursor:pointer;font-size:13px;font-weight:800;letter-spacing:0.5px;transition:all .15s;background:rgba(185,28,28,0.26);color:#fca5a5;';
+            delBtn.addEventListener('mouseenter', () => {
+                delBtn.style.background = 'linear-gradient(180deg,#dc2626,#b91c1c)';
+                delBtn.style.color = '#fff';
+            });
+            delBtn.addEventListener('mouseleave', () => {
+                delBtn.style.background = 'rgba(185,28,28,0.26)';
+                delBtn.style.color = '#fca5a5';
+            });
+        }
+        delBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            window.flowcueVisualReviewDelete(encoded);
+        });
+
+        const deferBtn = document.createElement('button');
+        deferBtn.type = 'button';
+        deferBtn.dataset.flowcueVrBtn = 'defer';
+        deferBtn.textContent = '⏸️ 暂缓';
+        deferBtn.title = modalMode ? '移入当前目录下的「暂缓」文件夹' : '在当前目录下创建「暂缓」文件夹并将素材挪进去';
+        if (modalMode) {
+            deferBtn.className = 'btn';
+            deferBtn.style.cssText = 'background:linear-gradient(180deg,#d97706,#b45309);color:#ffffff;font-weight:800;border-radius:20px;padding:7px 22px;border:1px solid #fbbf24;cursor:pointer;';
+        } else {
+            deferBtn.style.cssText = 'min-height:40px;border:0;cursor:pointer;font-size:13px;font-weight:800;letter-spacing:0.5px;transition:all .15s;background:rgba(217,119,6,0.26);color:#fde68a;';
+            deferBtn.addEventListener('mouseenter', () => {
+                deferBtn.style.background = 'linear-gradient(180deg,#d97706,#b45309)';
+                deferBtn.style.color = '#fff';
+            });
+            deferBtn.addEventListener('mouseleave', () => {
+                deferBtn.style.background = 'rgba(217,119,6,0.26)';
+                deferBtn.style.color = '#fde68a';
+            });
+        }
+        deferBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            window.flowcueVisualReviewDefer(encoded);
+        });
+
+        container.replaceChildren(delBtn, deferBtn);
     }
 
     function patchVisualReviewDom() {
@@ -2652,7 +4282,7 @@
                 const btnContainer = passBtn ? passBtn.parentElement : null;
                 const encoded = card.getAttribute('data-review-card') || '';
                 if (btnContainer && encoded) {
-                    btnContainer.innerHTML = buildDeleteDeferButtonsHtml(encoded);
+                    mountDeleteDeferButtons(btnContainer, encoded, false);
                     card.dataset.flowcueVrPatched = '1';
                 }
             });
@@ -2689,10 +4319,7 @@
             const encoded = m ? m[1] : '';
             if (bar && encoded) {
                 imgModal.dataset.flowcueVrModalPatched = '1';
-                bar.innerHTML = `
-                    <button type="button" class="btn" onclick="window.flowcueVisualReviewDelete('${encoded}')" style="background:linear-gradient(180deg,#dc2626,#b91c1c);color:#ffffff;font-weight:800;border-radius:20px;padding:7px 22px;border:1px solid #f87171;cursor:pointer;" title="直接删除该素材文件">🗑️ 删除</button>
-                    <button type="button" class="btn" onclick="window.flowcueVisualReviewDefer('${encoded}')" style="background:linear-gradient(180deg,#d97706,#b45309);color:#ffffff;font-weight:800;border-radius:20px;padding:7px 22px;border:1px solid #fbbf24;cursor:pointer;" title="移入当前目录下的「暂缓」文件夹">⏸️ 暂缓</button>
-                `;
+                mountDeleteDeferButtons(bar, encoded, true);
             }
         }
 
@@ -2739,6 +4366,8 @@
     }
 
     function installVisualReviewHooks() {
+        ensureVisualReviewCardStyleAndDelegation();
+
         // 扫描文件夹时自动排除「暂缓」子文件夹中的素材
         if (typeof window.visualReviewIsSupportedMedia === 'function' && !window.visualReviewIsSupportedMedia._flowcueWrapped) {
             const origSupported = window.visualReviewIsSupportedMedia;
@@ -2785,29 +4414,1937 @@
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    // 8. 字幕 & 覆层「样式作用域」默认设为「仅当前任务」，并在覆层面板补齐三档作用域切换
+    // ═══════════════════════════════════════════════════════════════════════
+    const FLOWCUE_SUB_SCOPE_KEY = 'flowcue_subtitle_style_scope';
+    const FLOWCUE_OV_SCOPE_KEY = 'flowcue_overlay_style_scope';
+    const VALID_STYLE_SCOPES = new Set(['task', 'folder', 'all']);
+
+    function getSavedScopeOrDefault(storageKey) {
+        try {
+            const raw = localStorage.getItem(storageKey);
+            if (raw && VALID_STYLE_SCOPES.has(raw)) return raw;
+        } catch (_) {}
+        return null;
+    }
+
+    function getOverlayStyleScope() {
+        const el = document.getElementById('flowcue-overlay-style-scope');
+        if (el && VALID_STYLE_SCOPES.has(el.value)) return el.value;
+        return getSavedScopeOrDefault(FLOWCUE_OV_SCOPE_KEY) || 'task';
+    }
+
+    function getOverlayScopeTargetTasks(panel) {
+        if (panel?.videoCanvas?.scopedTask) return [panel.videoCanvas.scopedTask];
+        const state = window._reelsState;
+        const allTasks = Array.isArray(state?.tasks) ? state.tasks : [];
+        const selectedTask = (state && state.selectedIdx >= 0 && state.selectedIdx < allTasks.length)
+            ? allTasks[state.selectedIdx]
+            : (typeof window._getSelectedTask === 'function' ? window._getSelectedTask() : null);
+
+        const scope = getOverlayStyleScope();
+        if (scope === 'all') {
+            return allTasks;
+        }
+        if (scope === 'folder') {
+            const groupFromCanvas = panel?.videoCanvas?.getTaskGroupTasks?.();
+            if (Array.isArray(groupFromCanvas) && groupFromCanvas.length > 0) return groupFromCanvas;
+            if (typeof window._getCurrentReelsGroupTasks === 'function') {
+                const groupFromHelper = window._getCurrentReelsGroupTasks();
+                if (Array.isArray(groupFromHelper) && groupFromHelper.length > 0) return groupFromHelper;
+            }
+        }
+        return selectedTask ? [selectedTask] : [];
+    }
+
+    function syncOverlayApplyAllCheckboxes(panel, scope) {
+        const enableGroupSync = scope === 'folder' || scope === 'all';
+        const root = panel?.container || document;
+        ['#rop-card-apply-all', '#rop-scroll-apply-all'].forEach((sel) => {
+            const cb = root.querySelector(sel) || document.querySelector(sel);
+            if (cb) {
+                cb.checked = enableGroupSync;
+                const span = cb.nextElementSibling;
+                if (span && span.tagName === 'SPAN') {
+                    span.textContent = scope === 'all' ? '应用到全部任务' : (scope === 'folder' ? '应用到当前分组' : '应用到当前任务组');
+                }
+            }
+        });
+    }
+
+    function propagateOverlayPresetToScopedTasks(panel, presetName, mode = 'replace') {
+        if (!presetName || panel?.videoCanvas?.scopedTask) return;
+        const scope = getOverlayStyleScope();
+        if (scope !== 'folder' && scope !== 'all') return;
+        const state = window._reelsState;
+        const allTasks = Array.isArray(state?.tasks) ? state.tasks : [];
+        const activeTask = (state && state.selectedIdx >= 0 && state.selectedIdx < allTasks.length) ? allTasks[state.selectedIdx] : null;
+        const targets = getOverlayScopeTargetTasks(panel);
+        let changed = 0;
+        for (const t of targets) {
+            if (!t || t === activeTask) continue;
+            try {
+                if (typeof window._applyAndVerifyOverlayGroupPresetToTask === 'function') {
+                    window._applyAndVerifyOverlayGroupPresetToTask(t, presetName, { addScroll: false, clearText: false, mode });
+                } else if (typeof window._applyOverlayGroupPresetToTask === 'function') {
+                    window._applyOverlayGroupPresetToTask(t, presetName, { addScroll: false, clearText: false, mode });
+                } else if (activeTask && Array.isArray(activeTask.overlays)) {
+                    t.overlays = JSON.parse(JSON.stringify(activeTask.overlays));
+                }
+                t._overlayPresetName = presetName;
+                changed++;
+            } catch (_) {}
+        }
+        if (changed > 0) {
+            try { if (typeof window._renderBatchTable === 'function') window._renderBatchTable(); } catch (_) {}
+            try { if (typeof window._batchAutoSave === 'function') window._batchAutoSave(); } catch (_) {}
+        }
+    }
+
+    let _isPropagatingOverlayScope = false;
+    function propagateGenericOverlayStyleToScopedTasks(panel, ov) {
+        if (_isPropagatingOverlayScope || !ov || panel?.videoCanvas?.scopedTask) return;
+        const scope = getOverlayStyleScope();
+        if (scope !== 'folder' && scope !== 'all') return;
+
+        _isPropagatingOverlayScope = true;
+        try {
+            if (ov.type === 'textcard' && typeof panel?._applyTextcardStyleToAllTasks === 'function') {
+                panel._applyTextcardStyleToAllTasks(ov);
+                return;
+            }
+            if (ov.type === 'scroll' && typeof panel?._applyScrollStyleToAllTasks === 'function') {
+                panel._applyScrollStyleToAllTasks(ov);
+                return;
+            }
+            const srcMgrOverlays = panel?.videoCanvas?.overlayMgr?.overlays || [];
+            const sameTypeIndex = srcMgrOverlays.filter(x => x && x.type === ov.type).indexOf(ov);
+            if (sameTypeIndex < 0) return;
+
+            const EXCLUDED_KEYS = new Set([
+                'id', 'text', 'title', 'title_text', 'body', 'body_text', 'content',
+                'scroll_title', 'scroll_body', 'subtitle_time_slices', 'src', 'path', 'filePath'
+            ]);
+            const stylePatch = {};
+            for (const [k, v] of Object.entries(ov)) {
+                if (!EXCLUDED_KEYS.has(k) && v !== undefined) {
+                    stylePatch[k] = (v && typeof v === 'object') ? JSON.parse(JSON.stringify(v)) : v;
+                }
+            }
+
+            const state = window._reelsState;
+            const activeTask = (state && state.selectedIdx >= 0) ? state.tasks?.[state.selectedIdx] : null;
+            for (const t of getOverlayScopeTargetTasks(panel)) {
+                if (!t || t === activeTask || !Array.isArray(t.overlays)) continue;
+                const matches = t.overlays.filter(x => x && x.type === ov.type);
+                const targetOv = matches[sameTypeIndex];
+                if (targetOv && targetOv !== ov) {
+                    Object.assign(targetOv, JSON.parse(JSON.stringify(stylePatch)));
+                }
+            }
+        } finally {
+            _isPropagatingOverlayScope = false;
+        }
+    }
+
+    function applySubtitleScopeDefaultUI(forceIfUnset = true) {
+        const sel = document.getElementById('reels-style-scope');
+        if (!sel) return;
+        const saved = getSavedScopeOrDefault(FLOWCUE_SUB_SCOPE_KEY);
+        const taskOpt = Array.from(sel.options || []).find(o => o.value === 'task');
+        const folderOpt = Array.from(sel.options || []).find(o => o.value === 'folder');
+        if (taskOpt) taskOpt.defaultSelected = true;
+        if (folderOpt) folderOpt.defaultSelected = false;
+
+        if (saved) {
+            if (sel.value !== saved) sel.value = saved;
+            if (window._reelsState) window._reelsState.lastSubtitleStyleScope = saved;
+        } else if (forceIfUnset && sel.dataset.flowcueDefaultApplied !== '1') {
+            sel.dataset.flowcueDefaultApplied = '1';
+            sel.value = 'task';
+            if (window._reelsState) window._reelsState.lastSubtitleStyleScope = 'task';
+            try {
+                if (typeof window._resolveSubtitleStyleForTask === 'function' && typeof window._getSelectedTask === 'function' && typeof window._writeStyleToUI === 'function') {
+                    const st = window._resolveSubtitleStyleForTask(window._getSelectedTask());
+                    if (st) window._writeStyleToUI(st);
+                }
+            } catch (_) {}
+        }
+
+        const hintSpan = sel.parentElement?.querySelector('span');
+        if (hintSpan) {
+            hintSpan.textContent = '默认：仅当前任务生效（可切换为当前分组或全部任务）';
+        }
+
+        if (sel.dataset.flowcueScopeBound !== '1') {
+            sel.dataset.flowcueScopeBound = '1';
+            sel.addEventListener('change', () => {
+                const chosen = VALID_STYLE_SCOPES.has(sel.value) ? sel.value : 'task';
+                try { localStorage.setItem(FLOWCUE_SUB_SCOPE_KEY, chosen); } catch (_) {}
+                if (window._reelsState) window._reelsState.lastSubtitleStyleScope = chosen;
+            });
+        }
+    }
+
+    function ensureOverlayStyleScopeControl() {
+        const presetSelect = document.getElementById('rop-group-preset-select');
+        if (!presetSelect) return;
+        const groupBox = presetSelect.closest('.rop-group');
+        if (!groupBox) return;
+
+        let row = document.getElementById('flowcue-overlay-scope-row');
+        if (!row) {
+            row = document.createElement('div');
+            row.id = 'flowcue-overlay-scope-row';
+            row.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:6px;padding-top:6px;border-top:1px solid var(--border-color);flex-wrap:wrap;';
+            row.innerHTML = `
+                <label for="flowcue-overlay-style-scope" style="font-size:11px;color:var(--text-secondary);white-space:nowrap;">样式作用域:</label>
+                <select id="flowcue-overlay-style-scope" class="rop-select" style="flex:1;min-width:130px;font-size:11px;">
+                    <option value="task" selected>仅当前任务</option>
+                    <option value="folder">当前分组 / 文件夹队列</option>
+                    <option value="all">全部任务</option>
+                </select>
+                <span id="flowcue-overlay-scope-hint" style="width:100%;font-size:10px;color:var(--text-muted);">默认：仅当前任务生效（不互相串改其他任务覆层）</span>
+            `;
+            const previewBgRow = Array.from(groupBox.children).find(ch => (ch.textContent || '').includes('仅预览背景'));
+            if (previewBgRow) {
+                groupBox.insertBefore(row, previewBgRow);
+            } else {
+                groupBox.appendChild(row);
+            }
+        }
+
+        const ovSel = document.getElementById('flowcue-overlay-style-scope');
+        const ovHint = document.getElementById('flowcue-overlay-scope-hint');
+        const updateHint = (v) => {
+            if (!ovHint) return;
+            if (v === 'all') ovHint.textContent = '同步作用：当前覆层预设/样式调整会应用到全部任务';
+            else if (v === 'folder') ovHint.textContent = '同步作用：仅在同一分组或文件夹队列内保持覆层一致';
+            else ovHint.textContent = '默认：仅当前任务生效（不互相串改其他任务覆层）';
+        };
+
+        if (ovSel) {
+            const desired = getSavedScopeOrDefault(FLOWCUE_OV_SCOPE_KEY) || 'task';
+            if (ovSel.dataset.flowcueInit !== '1') {
+                ovSel.dataset.flowcueInit = '1';
+                ovSel.value = desired;
+                updateHint(desired);
+                syncOverlayApplyAllCheckboxes(window._reelsState?.overlayPanel, desired);
+            }
+            if (ovSel.dataset.flowcueBound !== '1') {
+                ovSel.dataset.flowcueBound = '1';
+                ovSel.addEventListener('change', () => {
+                    const next = VALID_STYLE_SCOPES.has(ovSel.value) ? ovSel.value : 'task';
+                    try { localStorage.setItem(FLOWCUE_OV_SCOPE_KEY, next); } catch (_) {}
+                    updateHint(next);
+                    const panel = window._reelsState?.overlayPanel;
+                    syncOverlayApplyAllCheckboxes(panel, next);
+                    if ((next === 'folder' || next === 'all') && panel?._selectedOv) {
+                        propagateGenericOverlayStyleToScopedTasks(panel, panel._selectedOv);
+                    }
+                    try { if (typeof window._batchAutoSave === 'function') window._batchAutoSave(); } catch (_) {}
+                });
+            }
+        }
+    }
+
+    function installStyleScopeEnhancements() {
+        // 1. 覆写字幕 _getSubtitleStyleScope 默认兜底为 'task'
+        if (!window._getSubtitleStyleScope || !window._getSubtitleStyleScope._flowcueScopeWrapped) {
+            const flowcueGetSubScope = function () {
+                const el = document.getElementById('reels-style-scope');
+                return (el && el.value) ? el.value : (getSavedScopeOrDefault(FLOWCUE_SUB_SCOPE_KEY) || 'task');
+            };
+            flowcueGetSubScope._flowcueScopeWrapped = true;
+            window._getSubtitleStyleScope = flowcueGetSubScope;
+            try { _getSubtitleStyleScope = flowcueGetSubScope; } catch (_) {}
+        }
+
+        // 2. 拦截 applyRestoredProject：恢复工程时若用户从未改过 FlowCue 作用域偏好，则保持默认 'task'
+        if (typeof window.applyRestoredProject === 'function' && !window.applyRestoredProject._flowcueScopeWrapped) {
+            const origApplyRestored = window.applyRestoredProject;
+            const wrappedApplyRestored = function (result) {
+                const res = origApplyRestored.apply(this, arguments);
+                try {
+                    const sel = document.getElementById('reels-style-scope');
+                    if (sel) {
+                        const saved = getSavedScopeOrDefault(FLOWCUE_SUB_SCOPE_KEY);
+                        const finalScope = saved || 'task';
+                        sel.value = finalScope;
+                        if (window._reelsState) window._reelsState.lastSubtitleStyleScope = finalScope;
+                    }
+                } catch (_) {}
+                return res;
+            };
+            wrappedApplyRestored._flowcueScopeWrapped = true;
+            window.applyRestoredProject = wrappedApplyRestored;
+            try { applyRestoredProject = wrappedApplyRestored; } catch (_) {}
+        }
+
+        applySubtitleScopeDefaultUI(true);
+        ensureOverlayStyleScopeControl();
+
+        // 3. 增强 ReelsOverlayPanel 作用域与预设/属性联动
+        const PanelProto = window.ReelsOverlayPanel?.prototype || (window._reelsState?.overlayPanel ? Object.getPrototypeOf(window._reelsState.overlayPanel) : null);
+        if (PanelProto && !PanelProto._flowcueOverlayScopePatched) {
+            PanelProto._flowcueOverlayScopePatched = true;
+            PanelProto._getStyleApplyScopeTasks = function () {
+                return getOverlayScopeTargetTasks(this);
+            };
+
+            const origLoad = PanelProto._loadOverlayGroupPreset;
+            if (typeof origLoad === 'function') {
+                PanelProto._loadOverlayGroupPreset = async function (specificMode = null) {
+                    const res = await origLoad.call(this, specificMode);
+                    const select = this.container?.querySelector('#rop-group-preset-select') || document.querySelector('#rop-group-preset-select');
+                    const chosenName = (select && select.value) || this._activePresetName || '';
+                    if (chosenName) {
+                        propagateOverlayPresetToScopedTasks(this, chosenName, specificMode || 'replace');
+                    }
+                    return res;
+                };
+            }
+
+            const origApplyGallery = PanelProto._applyPresetFromGallery;
+            if (typeof origApplyGallery === 'function') {
+                PanelProto._applyPresetFromGallery = async function (presetData, mode, presetName = '') {
+                    const ok = await origApplyGallery.call(this, presetData, mode, presetName);
+                    const resolvedName = presetName || presetData?.name || this._activePresetName || '';
+                    if (ok && resolvedName) {
+                        propagateOverlayPresetToScopedTasks(this, resolvedName, mode || 'replace');
+                    }
+                    return ok;
+                };
+            }
+        }
+
+        const livePanel = window._reelsState?.overlayPanel;
+        if (livePanel && livePanel.videoCanvas && !livePanel.videoCanvas._flowcueScopeOnChangeChained) {
+            const prevOnChange = livePanel.videoCanvas.onOverlayChange;
+            livePanel.videoCanvas.onOverlayChange = function (ov) {
+                if (typeof prevOnChange === 'function') {
+                    prevOnChange.call(this, ov);
+                }
+                try {
+                    if (ov) propagateGenericOverlayStyleToScopedTasks(livePanel, ov);
+                } catch (_) {}
+            };
+            livePanel.videoCanvas._flowcueScopeOnChangeChained = true;
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // 8. FlowCue 精简纯净模式（基于真实 VideoKit DOM / CSS 类精准隐藏无用模块与冗余列，
+    //    100% 完整保留人声-断行文案、SRT字幕、一键/并发对齐字幕等核对与识别功能）
+    // ═══════════════════════════════════════════════════════════════════════
+    const FLOWCUE_SLIM_MODE_KEY = 'flowcue_reels_slim_mode';
+    const SLIM_HIDDEN_TAB_PATTERNS = [
+        /大批量制作/,
+        /大量制作/,
+        /文本拼接/,
+        /文案拼接/,
+        /模板库/,
+        /加载自动剪辑批量工程/,
+        /^batch[-_]?create$/i,
+        /^text[-_]?concat$/i,
+        /^template[-_]?library$/i,
+        /^templates$/i,
+    ];
+    const SLIM_HIDDEN_COL_CLASSES = [
+        'rbt-col-hook',
+        'rbt-col-clippool',
+        'rbt-col-bgclipsettings',
+        'rbt-col-contentvideo',
+        'rbt-col-cvtrim',
+        'rbt-col-cvcrop',
+        'rbt-col-cvblurbg',
+        'rbt-col-cvscale',
+        'rbt-col-cvpos',
+        'rbt-col-cvvol',
+    ];
+    // 严格保护白名单：人声断行文案、SRT字幕、音频文件、背景基础参数、预设列永不在精简模式被隐藏
+    const SLIM_PROTECTED_COL_CLASSES = new Set([
+        'rbt-col-drag',
+        'rbt-col-chk',
+        'rbt-col-num',
+        'rbt-col-act',
+        'rbt-col-insert',
+        'rbt-col-tpl',
+        'rbt-col-dur',
+        'rbt-col-exportname',
+        'rbt-col-bg',
+        'rbt-col-bgscale',
+        'rbt-col-bgdurscale',
+        'rbt-col-bgvol',
+        'rbt-col-bgm',
+        'rbt-col-ai_script',
+        'rbt-col-tts_text',
+        'rbt-col-txtcontent',
+        'rbt-col-tts_voice',
+        'rbt-col-srt',
+        'rbt-col-audio',
+        'rbt-col-voicevol',
+        'rbt-col-audiodurscale',
+    ]);
+    const SLIM_HIDDEN_COL_PATTERNS = [
+        /前置钩/,
+        /前置hook/i,
+        /前置片头/,
+        /背景片段池/,
+        /背景池剪辑/,
+        /内容视频/,
+    ];
+    const SLIM_HIDDEN_MORE_TOOL_PATTERNS = [
+        /大批量制作/,
+        /大量制作/,
+        /文本拼接/,
+        /文案拼接/,
+        /模板库/,
+        /前置钩/,
+        /前置hook/i,
+    ];
+
+    function getReelsSlimMode() {
+        try {
+            const v = localStorage.getItem(FLOWCUE_SLIM_MODE_KEY);
+            return v === null ? true : (v !== '0' && v !== 'false');
+        } catch (_) {
+            return true;
+        }
+    }
+
+    function ensureReelsSlimModeStyle() {
+        if (document.getElementById('flowcue-slim-mode-style')) return;
+        const style = document.createElement('style');
+        style.id = 'flowcue-slim-mode-style';
+        const colSelectors = SLIM_HIDDEN_COL_CLASSES
+            .map(cls => `body.flowcue-slim-mode #rbt-table .${cls}`)
+            .join(',\n');
+        style.textContent = `
+            body.flowcue-slim-mode .nle-toolbar button[onclick*="_showBulkCreateModal"],
+            body.flowcue-slim-mode .nle-toolbar button[onclick*="openAutoEditFromReels"],
+            body.flowcue-slim-mode .nle-toolbar button[onclick*="openTemplateLibrary"],
+            body.flowcue-slim-mode .nle-toolbar button[onclick*="loadAutoEditBatchReelsProject"],
+            body.flowcue-slim-mode #rbt-bulk-create-btn,
+            body.flowcue-slim-mode #rbt-paste-clip-ab,
+            body.flowcue-slim-mode #rbt-import-material-groups-btn,
+            body.flowcue-slim-mode #rbt-media-sidebar [data-filter="hook"],
+            body.flowcue-slim-mode #reels-bg-clippool-container,
+            body.flowcue-slim-mode #inspector-tab-background button[onclick*="reelsCopyCvToBgUI"],
+            body.flowcue-slim-mode .flowcue-slim-hidden-node {
+                display: none !important;
+            }
+            ${colSelectors} {
+                display: none !important;
+            }
+            @keyframes flowcueAlignPulse {
+                0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.85); }
+                50% { box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.45); }
+                100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+            }
+            .flowcue-align-highlight {
+                outline: 2px solid #34d399 !important;
+                outline-offset: -1px;
+                animation: flowcueAlignPulse 1.2s ease-out 2;
+            }
+        `;
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function setSlimHiddenState(el, hide) {
+        if (!el) return;
+        if (hide) {
+            if (el.dataset) el.dataset.flowcueSlimHidden = '1';
+            if (el.classList && typeof el.classList.add === 'function') el.classList.add('flowcue-slim-hidden-node');
+            if (el.style) el.style.display = 'none';
+        } else if (el.dataset?.flowcueSlimHidden === '1' || el.classList?.contains?.('flowcue-slim-hidden-node')) {
+            if (el.dataset) delete el.dataset.flowcueSlimHidden;
+            if (el.classList && typeof el.classList.remove === 'function') el.classList.remove('flowcue-slim-hidden-node');
+            if (el.style) el.style.display = '';
+        }
+    }
+
+    function hasAnyClass(el, classSetOrList) {
+        if (!el) return false;
+        const clsAttr = String(el.className || el.getAttribute?.('class') || '');
+        if (el.classList && typeof el.classList.contains === 'function') {
+            for (const c of classSetOrList) {
+                if (el.classList.contains(c)) return true;
+            }
+        }
+        if (clsAttr) {
+            const parts = clsAttr.split(/\s+/);
+            for (const c of classSetOrList) {
+                if (parts.includes(c)) return true;
+            }
+        }
+        return false;
+    }
+
+    function applyReelsSlimMode(enabledOverride = null) {
+        const enabled = enabledOverride === null ? getReelsSlimMode() : !!enabledOverride;
+        ensureReelsSlimModeStyle();
+        if (document.body && document.body.classList && typeof document.body.classList.toggle === 'function') {
+            document.body.classList.toggle('flowcue-slim-mode', enabled);
+        }
+
+        // 1) 顶部 VideoKit 主工具栏 (.nle-toolbar) & 导航标签栏：隐藏「大量制作 / 文案拼接 / 模板库 / 加载自动剪辑批量工程」
+        //    完整保留「🧹 清空」「📊 批量表格」「🎙️ 识别/核对字幕」「⚙️ 更多工具」与「字幕对齐 / SRT工具 / 设置」标签
+        try {
+            const toolbarAndTabs = document.querySelectorAll('.nle-toolbar button, button.tab, nav button, header .tab, [data-tab]');
+            for (const btn of toolbarAndTabs) {
+                if (!btn || btn.id === 'flowcue-quick-align-subtitles-btn') continue;
+                const dtab = String(btn.getAttribute?.('data-tab') || '').trim();
+                if (dtab === 'batch-reels' || dtab === 'subtitle' || dtab === 'srt-tools' || dtab === 'settings') continue;
+                const txt = String(btn.textContent || '').replace(/\s+/g, '').trim();
+                const onclickStr = String(btn.getAttribute?.('onclick') || '');
+                const isUnusedOnclick = /_showBulkCreateModal|openAutoEditFromReels|openTemplateLibrary|loadAutoEditBatchReelsProject/.test(onclickStr);
+                const shouldHide = isUnusedOnclick || SLIM_HIDDEN_TAB_PATTERNS.some(re => re.test(txt) || re.test(dtab));
+                if (shouldHide) {
+                    setSlimHiddenState(btn, enabled);
+                }
+            }
+        } catch (_) {}
+
+        // 2) 「更多工具」下拉菜单：仅隐藏无用入口，100% 保留「工作模式 / 素材导入 / SRT工具 / 对齐字幕」
+        try {
+            const menuItems = document.querySelectorAll('#reels-more-tools-dropdown .reels-dropdown-item, .more-tools-menu button, .more-tools-menu a, [class*="more-tool"] button, .dropdown-menu button');
+            for (const item of menuItems) {
+                const txt = String(item.textContent || '').replace(/\s+/g, '').trim();
+                if (SLIM_HIDDEN_MORE_TOOL_PATTERNS.some(re => re.test(txt))) {
+                    setSlimHiddenState(item, enabled);
+                }
+            }
+        } catch (_) {}
+
+        // 3) 批量表格操作面板：隐藏「大量制作 / 剪辑文案A/B / 导入素材组」及「内容视频」批量参数子行
+        //    （严禁触碰「人声工具 / 对齐设定 / 粘贴人声-断行文案 / 一键对齐字幕 / 并发对齐字幕」）
+        try {
+            for (const id of ['rbt-bulk-create-btn', 'rbt-paste-clip-ab', 'rbt-import-material-groups-btn', 'reels-bg-clippool-container']) {
+                const el = document.getElementById(id);
+                if (el) setSlimHiddenState(el, enabled);
+            }
+            const cvSubgroups = document.querySelectorAll('.rbt-group-batch-settings .rbt-batch-subgroup');
+            for (const sg of cvSubgroups) {
+                const label = String(sg.textContent || '').replace(/\s+/g, '').trim();
+                if (label === '内容视频') {
+                    const prev = sg.previousElementSibling;
+                    if (prev && hasAnyClass(prev, ['rbt-batch-rowbreak'])) {
+                        setSlimHiddenState(prev, enabled);
+                    }
+                    let node = sg;
+                    while (node) {
+                        if (node !== sg && hasAnyClass(node, ['rbt-batch-rowbreak'])) break;
+                        setSlimHiddenState(node, enabled);
+                        node = node.nextElementSibling;
+                    }
+                }
+            }
+            // 右侧属性栏：隐藏「2. 内容视频设置」折叠块（保留「1. 背景素材设置」中的缩放/时长/音量）
+            const bgInspector = document.getElementById('inspector-tab-background');
+            if (bgInspector && typeof bgInspector.querySelectorAll === 'function') {
+                const detailsList = bgInspector.querySelectorAll('details');
+                for (const det of detailsList) {
+                    const sumText = String(det.querySelector?.('summary')?.textContent || '');
+                    const hasCvPath = !!(det.querySelector && det.querySelector('#reels-cv-path-ui'));
+                    if (hasCvPath || /内容视频设置/.test(sumText)) {
+                        setSlimHiddenState(det, enabled);
+                    }
+                }
+                const copyCvBtns = bgInspector.querySelectorAll('button[onclick*="reelsCopyCvToBgUI"]');
+                for (const b of copyCvBtns) setSlimHiddenState(b, enabled);
+            }
+        } catch (_) {}
+
+        // 4) 批量表格 (#rbt-table)：优先按 VideoKit 真实语义列类名 + 表头名称双保险隐藏无用列
+        //    （严格保护人声-断行文案 / 人声-SRT字幕 / 人声-音频文件 / 背景时长·音量·缩放 / 预设列）
+        try {
+            const table = document.getElementById('rbt-table');
+            if (table) {
+                const ths = Array.from(table.querySelectorAll('thead tr th'));
+                const hiddenColIndices = new Set();
+                ths.forEach((th, colIdx) => {
+                    if (hasAnyClass(th, SLIM_PROTECTED_COL_CLASSES)) {
+                        setSlimHiddenState(th, false);
+                        return;
+                    }
+                    const label = String(th.textContent || '').replace(/\s+/g, '').trim();
+                    const isUnused = hasAnyClass(th, SLIM_HIDDEN_COL_CLASSES) || SLIM_HIDDEN_COL_PATTERNS.some(re => re.test(label));
+                    if (isUnused) {
+                        hiddenColIndices.add(colIdx);
+                        setSlimHiddenState(th, enabled);
+                    }
+                });
+                const bodyRows = table.querySelectorAll('tbody tr');
+                for (const tr of bodyRows) {
+                    const tds = Array.from(tr.children || []);
+                    tds.forEach((td, colIdx) => {
+                        if (!td) return;
+                        if (hasAnyClass(td, SLIM_PROTECTED_COL_CLASSES)) {
+                            setSlimHiddenState(td, false);
+                            return;
+                        }
+                        if (hiddenColIndices.has(colIdx) || hasAnyClass(td, SLIM_HIDDEN_COL_CLASSES)) {
+                            setSlimHiddenState(td, enabled);
+                        }
+                    });
+                }
+            }
+        } catch (_) {}
+
+        return enabled;
+    }
+
+    window.flowcueSetSlimMode = function (enabled) {
+        const val = !!enabled;
+        try { localStorage.setItem(FLOWCUE_SLIM_MODE_KEY, val ? '1' : '0'); } catch (_) {}
+        return applyReelsSlimMode(val);
+    };
+    window.flowcueGetSlimMode = getReelsSlimMode;
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // 8B. 外部拖入视频「🎙️ 识别/核对字幕」直达入口与智能识别源防错保护
+    //     解决：外部拖入带声视频时，对齐源误停留在「人声-音频文件(MP3)」导致无法对齐，
+    //     以及工具栏缺少直达批量表格「人声-断行文案 + 一键对齐字幕」快捷入口的问题。
+    // ═══════════════════════════════════════════════════════════════════════
+    function autoSelectAlignSourceForExternalVideos(options = {}) {
+        const selectEl = document.getElementById('rbt-align-source');
+        if (!selectEl) return { changed: false, source: '' };
+
+        const tasks = Array.isArray(window._reelsState?.tasks) ? window._reelsState.tasks : [];
+        const targetIndex = Number.isInteger(options.targetIndex) ? options.targetIndex : -1;
+        const forceAll = !!options.forceAll;
+        let candidates = [];
+        if (targetIndex >= 0 && targetIndex < tasks.length) {
+            candidates = [tasks[targetIndex]];
+        } else {
+            const unaligned = tasks.filter(t => t && !t.aligned && !t.srtPath);
+            candidates = (!forceAll && unaligned.length > 0) ? unaligned : tasks.filter(Boolean);
+        }
+        if (candidates.length === 0) {
+            return { changed: false, source: selectEl.value || 'video' };
+        }
+
+        const anyVideo = candidates.some(t => !!(t.bgPath || t.videoPath));
+        const anyAudio = candidates.some(t => !!t.audioPath);
+        const curVal = selectEl.value || 'video';
+        let nextVal = curVal;
+
+        if (curVal === 'audio' && !anyAudio && anyVideo) {
+            nextVal = 'video';
+        } else if (curVal === 'video' && !anyVideo && anyAudio) {
+            nextVal = 'audio';
+        }
+
+        if (nextVal !== curVal) {
+            selectEl.value = nextVal;
+            try { localStorage.setItem('rbt_align_source', nextVal); } catch (_) {}
+            try { selectEl.dispatchEvent(new Event('change', { bubbles: true })); } catch (_) {}
+            if (options.notify && typeof showToast === 'function') {
+                const msg = nextVal === 'video'
+                    ? '🎙️ 检测到外部视频无独立人声轨，已自动切换为「背景视频对齐」'
+                    : '🎙️ 检测到独立人声音频文件，已自动切换为「人声-音频文件对齐」';
+                showToast(msg, 'info', 3200);
+            }
+            return { changed: true, source: nextVal };
+        }
+        return { changed: false, source: curVal };
+    }
+
+    function bindBatchTableAlignGuard() {
+        const container = getBatchTableContainerEl();
+        if (!container || container.dataset.flowcueAlignGuardBound === '1') return;
+        container.dataset.flowcueAlignGuardBound = '1';
+        container.addEventListener('click', (e) => {
+            const target = e.target;
+            if (!target || typeof target.closest !== 'function') return;
+            const batchBtn = target.closest('#rbt-align-all-btn, #rbt-align-multikey-btn');
+            if (batchBtn) {
+                const forceRealign = !!document.getElementById('rbt-force-realign')?.checked;
+                const forceTranscribe = !!document.getElementById('rbt-force-transcribe')?.checked;
+                autoSelectAlignSourceForExternalVideos({ forceAll: forceRealign || forceTranscribe, notify: true });
+                return;
+            }
+            const rowBtn = target.closest('.rbt-row-realign-btn');
+            if (rowBtn) {
+                const idx = parseInt(rowBtn.dataset?.idx ?? rowBtn.getAttribute?.('data-idx') ?? '-1', 10);
+                if (Number.isInteger(idx) && idx >= 0) {
+                    autoSelectAlignSourceForExternalVideos({ targetIndex: idx, notify: true });
+                }
+            }
+        }, true);
+    }
+
+    function openQuickSubtitleAlignWorkflow() {
+        try {
+            const container = document.getElementById('reels-batch-table-container');
+            const isOpen = !!(
+                (typeof _batchTableState === 'object' && _batchTableState && _batchTableState.visible) ||
+                (container && container.style && container.style.display && container.style.display !== 'none')
+            );
+            if (!isOpen && typeof window.reelsToggleBatchTable === 'function') {
+                window.reelsToggleBatchTable();
+            }
+        } catch (_) {}
+
+        setTimeout(() => {
+            try {
+                // 若操作面板处于收起状态，自动展开让「对齐设定 / 一键对齐字幕」立刻可见
+                const actionsPanel = document.querySelector('#reels-batch-table-container .rbt-actions-panel, .rbt-actions-panel');
+                const toggleBtn = document.getElementById('rbt-toggle-actions-btn');
+                if (actionsPanel && actionsPanel.style && actionsPanel.style.display === 'none' && toggleBtn) {
+                    toggleBtn.click();
+                }
+                applyReelsSlimMode();
+                bindBatchTableAlignGuard();
+                autoSelectAlignSourceForExternalVideos({ notify: true });
+
+                // 滚动表格到「人声-断行文案」列并高亮提示
+                const txtTh = document.querySelector('#rbt-table thead th.rbt-col-txtcontent');
+                if (txtTh && typeof txtTh.scrollIntoView === 'function') {
+                    txtTh.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+                    txtTh.classList.add('flowcue-align-highlight');
+                    setTimeout(() => txtTh.classList.remove('flowcue-align-highlight'), 2600);
+                }
+                const alignBtn = document.getElementById('rbt-align-all-btn');
+                if (alignBtn) {
+                    alignBtn.classList.add('flowcue-align-highlight');
+                    setTimeout(() => alignBtn.classList.remove('flowcue-align-highlight'), 2600);
+                }
+                if (typeof showToast === 'function') {
+                    showToast('🎙️ 请在「人声-断行文案」列粘贴文案（或勾选「允许无文案盲转」），再点击「一键对齐字幕」即可识别并核对字幕！', 'info', 4500);
+                }
+            } catch (_) {}
+        }, 120);
+    }
+
+    function ensureQuickSubtitleAlignButton() {
+        try {
+            if (document.getElementById('flowcue-quick-align-subtitles-btn')) return;
+            const toolbar = document.querySelector('.nle-toolbar');
+            if (!toolbar) return;
+            const batchBtn = toolbar.querySelector('button[onclick*="reelsToggleBatchTable"]');
+            const btn = document.createElement('button');
+            btn.id = 'flowcue-quick-align-subtitles-btn';
+            btn.type = 'button';
+            btn.className = 'btn btn-secondary';
+            btn.style.cssText = 'font-size:11px;padding:4px 9px;background:linear-gradient(135deg,#059669,#10b981);color:#fff;font-weight:700;border:none;cursor:pointer;';
+            btn.title = '为外部拖入视频或当前任务识别/核对并添加字幕（直达批量表格「人声-断行文案」与「一键对齐字幕」）';
+            btn.textContent = '🎙️ 识别/核对字幕';
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openQuickSubtitleAlignWorkflow();
+            });
+            if (batchBtn && batchBtn.parentElement) {
+                batchBtn.insertAdjacentElement('afterend', btn);
+            } else {
+                const row = toolbar.firstElementChild || toolbar;
+                row.appendChild(btn);
+            }
+        } catch (_) {}
+    }
+
+    window.flowcueOpenQuickSubtitleAlign = openQuickSubtitleAlignWorkflow;
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // 9. FlowCue 透明 PNG 标题卡片 & 电话卡片自动注入覆层轨
+    // ═══════════════════════════════════════════════════════════════════════
+    function toLocalMediaFileUrl(rawPath) {
+        const s = String(rawPath || '').trim();
+        if (!s) return '';
+        if (/^(?:local-media|https?|blob|data):\/\//i.test(s)) return s;
+        // 若传入已被编码的 file:///...，先还原为真实本地路径再交给 VideoKit 原生 toFileUrl，避免双重编码导致中文路径加载失败
+        let nativePath = s;
+        if (/^file:\/\//i.test(nativePath)) {
+            try {
+                let stripped = nativePath.replace(/^file:\/\//i, '');
+                if (/^\/[A-Za-z]:/.test(stripped)) stripped = stripped.slice(1);
+                nativePath = decodeURIComponent(stripped);
+            } catch (_) {
+                nativePath = nativePath.replace(/^file:\/+/i, '');
+            }
+        }
+        try {
+            // 与 VideoKit「+ 贴图 / + 素材」100% 同一条原生路径转换通道
+            if (window.electronAPI && typeof window.electronAPI.toFileUrl === 'function') {
+                const conv = window.electronAPI.toFileUrl(nativePath);
+                if (conv) return String(conv);
+            }
+        } catch (_) {}
+        try {
+            if (window.electronAPI && typeof window.electronAPI.toLocalMediaUrl === 'function') {
+                const conv = window.electronAPI.toLocalMediaUrl(nativePath);
+                if (conv) return String(conv);
+            }
+        } catch (_) {}
+        let slashPath = nativePath.replace(/\\/g, '/');
+        if (/^[A-Za-z]:/.test(slashPath)) slashPath = '/' + slashPath;
+        return `local-media://${slashPath}`;
+    }
+
+    function syncSelectedTaskLiveOverlayMgr(task, taskIdx = -1) {
+        try {
+            const state = window._reelsState;
+            if (!state || !task) return;
+            const tasks = Array.isArray(state.tasks) ? state.tasks : [];
+            const idx = taskIdx >= 0 ? taskIdx : tasks.indexOf(task);
+            if (idx < 0 || state.selectedIdx !== idx) return;
+
+            const freshList = Array.isArray(task.overlays) ? [...task.overlays] : [];
+            // 关键：PreviewV2 与 ReelsRenderPlan 读取的是 _reelsState.overlayProxy.overlayMgr.overlays
+            if (state.overlayProxy && state.overlayProxy.overlayMgr) {
+                if (!state._coverEditMode) {
+                    state.overlayProxy.overlayMgr.overlays = freshList;
+                }
+            }
+            if (state.overlayPanel?.videoCanvas?.overlayMgr &&
+                state.overlayPanel.videoCanvas.overlayMgr !== state.overlayProxy?.overlayMgr) {
+                if (!state._coverEditMode) {
+                    state.overlayPanel.videoCanvas.overlayMgr.overlays = freshList;
+                }
+            }
+            if (typeof _syncSelectedTaskOverlayMgrIfNeeded === 'function') {
+                try { _syncSelectedTaskOverlayMgrIfNeeded(idx); } catch (_) {}
+            } else if (typeof window._syncSelectedTaskOverlayMgrIfNeeded === 'function') {
+                try { window._syncSelectedTaskOverlayMgrIfNeeded(idx); } catch (_) {}
+            }
+            if (state.overlayPanel && typeof state.overlayPanel._refreshList === 'function') {
+                state.overlayPanel._refreshList();
+            }
+        } catch (err) {
+            console.warn('[FlowCue] syncSelectedTaskLiveOverlayMgr warning:', err);
+        }
+    }
+
+    function preloadCardOverlayImagesAndRefresh(overlays) {
+        if (!Array.isArray(overlays) || overlays.length === 0) return;
+        const triggerRepaint = () => {
+            try {
+                if (window.ReelsPreviewV2 && typeof window.ReelsPreviewV2.render === 'function') {
+                    window.ReelsPreviewV2.render();
+                }
+                if (typeof window.reelsUpdatePreview === 'function') {
+                    window.reelsUpdatePreview(true);
+                }
+            } catch (_) {}
+        };
+        for (const ov of overlays) {
+            const url = String(ov?.content || '').trim();
+            if (!url || ov?.type !== 'image') continue;
+            try {
+                const img = new Image();
+                img.onload = () => triggerRepaint();
+                img.src = url;
+            } catch (_) {}
+        }
+    }
+
+    function buildNativeCardOverlayObject(cardSpec, taskDurationSec) {
+        const kind = String(cardSpec._flowcueCardKind || cardSpec.kind || 'title_card');
+        const label = String(cardSpec.label || (kind === 'phone_card' ? '📞 电话卡片' : '🏷️ 标题卡片'));
+        const filePath = String(cardSpec.filePath || cardSpec.path || '').trim();
+        if (!filePath) return null;
+
+        const mediaUrl = toLocalMediaFileUrl(filePath);
+        const startSec = Math.max(0, Number(cardSpec.startTime ?? cardSpec.start ?? 0) || 0);
+        let endSec = Number(cardSpec.endTime ?? cardSpec.end ?? 0) || 0;
+        if (endSec <= 0) {
+            endSec = (taskDurationSec && taskDurationSec > startSec + 0.1)
+                ? Number(taskDurationSec.toFixed(2))
+                : 9999;
+        }
+        if (endSec <= startSec + 0.05) return null;
+
+        const initOpts = {
+            content: mediaUrl,
+            x: 0,
+            y: 0,
+            w: 1080,
+            h: 1920,
+            opacity: 255,
+            scale: 1.0,
+            rotation: 0,
+            start: startSec,
+            end: endSec,
+            flip_x: false,
+            flip_y: false,
+            keep_aspect: true,
+            blend_mode: 'source-over',
+        };
+
+        let ov = null;
+        // 1. 优先使用 VideoKit 原生工厂 window.ReelsOverlay.createImageOverlay（保证字段与手点「+ 贴图」100% 一致）
+        if (window.ReelsOverlay && typeof window.ReelsOverlay.createImageOverlay === 'function') {
+            try {
+                ov = window.ReelsOverlay.createImageOverlay(initOpts);
+            } catch (_) {
+                ov = null;
+            }
+        }
+        if (!ov || typeof ov !== 'object') {
+            ov = {
+                id: `ov_fc_${kind}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                type: 'image',
+                transition_preset: 'none',
+                transition_duration: 0.35,
+                anim_in_type: 'none',
+                anim_out_type: 'none',
+                anim_in_duration: 0.3,
+                anim_out_duration: 0.3,
+                ...initOpts,
+            };
+        }
+
+        // 严格写入 VideoKit 渲染器与右侧属性栏所读取的规范字段（w/h 为 1080×1920、opacity 为 255、above_subtitle 为 true）
+        ov.type = 'image';
+        ov.content = mediaUrl;
+        ov.filePath = filePath;
+        ov.name = label;
+        ov.label = label;
+        ov.x = 0;
+        ov.y = 0;
+        ov.w = 1080;
+        ov.h = 1920;
+        ov.scale = 1.0;
+        ov.opacity = 255;
+        ov.rotation = 0;
+        ov.keep_aspect = true;
+        ov.blend_mode = 'source-over';
+        ov.start = startSec;
+        ov.end = endSec;
+        ov.disabled = false;
+        ov.fixed_text = true;
+        ov.above_subtitle = true;
+        ov._flowcueCardKind = kind;
+        return ov;
+    }
+
+    function _isFlowcueManagedCardOverlay(ov, kindFilterSet = null) {
+        if (!ov || typeof ov !== 'object' || ov.type !== 'image') return false;
+        let kind = String(ov._flowcueCardKind || '').trim();
+        if (!kind) {
+            const lbl = String(ov.name || ov.label || '').trim();
+            if (/^🏷️\s*标题卡片/.test(lbl)) kind = 'title_card';
+            else if (/^📞\s*电话卡片/.test(lbl)) kind = 'phone_card';
+        }
+        if (!kind) return false;
+        return kindFilterSet ? kindFilterSet.has(kind) : true;
+    }
+
+    function repairLegacyFlowcueCardOverlaysInTasks() {
+        try {
+            const tasks = Array.isArray(window._reelsState?.tasks) ? window._reelsState.tasks : [];
+            let fixed = 0;
+            for (const task of tasks) {
+                if (!task || !Array.isArray(task.overlays)) continue;
+                for (const ov of task.overlays) {
+                    if (!_isFlowcueManagedCardOverlay(ov)) continue;
+                    let changed = false;
+                    const rawSrc = String(ov.filePath || ov.content || '').trim();
+                    if (rawSrc && (!ov.content || /^file:\/\//i.test(String(ov.content)))) {
+                        const fixedUrl = toLocalMediaFileUrl(rawSrc);
+                        if (fixedUrl && fixedUrl !== ov.content) {
+                            ov.content = fixedUrl;
+                            changed = true;
+                        }
+                    }
+                    if (!Number.isFinite(Number(ov.w)) || Number(ov.w) < 200 || !Number.isFinite(Number(ov.h)) || Number(ov.h) < 200) {
+                        ov.x = 0;
+                        ov.y = 0;
+                        ov.w = 1080;
+                        ov.h = 1920;
+                        ov.scale = 1.0;
+                        delete ov.width;
+                        delete ov.height;
+                        changed = true;
+                    }
+                    if (Number(ov.opacity) <= 1.0 && Number(ov.opacity) > 0) {
+                        ov.opacity = 255;
+                        changed = true;
+                    }
+                    if (typeof ov.above_subtitle !== 'boolean') {
+                        ov.above_subtitle = true;
+                        changed = true;
+                    }
+                    if (changed) fixed++;
+                }
+            }
+            if (fixed > 0 && window._reelsState) {
+                const selIdx = window._reelsState.selectedIdx;
+                const selTask = selIdx >= 0 ? tasks[selIdx] : null;
+                if (selTask) {
+                    syncSelectedTaskLiveOverlayMgr(selTask, selIdx);
+                    preloadCardOverlayImagesAndRefresh(selTask.overlays);
+                }
+            }
+        } catch (_) {}
+    }
+
+    function injectReelsCardOverlaysIntoTask(task, cardSpecs) {
+        if (!task || !Array.isArray(cardSpecs) || cardSpecs.length === 0) return 0;
+        if (!Array.isArray(task.overlays)) task.overlays = [];
+
+        const taskDur = Number(task.duration || task.outputDuration || task.autoEditProject?.outputDuration || 0) ||
+            (Array.isArray(task.segments) && task.segments.length > 0
+                ? Math.max(0, ...task.segments.map(s => Number(s?.end || 0)))
+                : 0);
+
+        const incomingKinds = new Set(cardSpecs.map(c => String(c?._flowcueCardKind || c?.kind || '')).filter(Boolean));
+        const removedIds = new Set();
+        // 替换同类 FlowCue 卡片覆层，保留用户自己添加的其他覆层
+        task.overlays = task.overlays.filter(ov => {
+            if (_isFlowcueManagedCardOverlay(ov, incomingKinds)) {
+                if (ov.id) removedIds.add(`overlay:${ov.id}`);
+                return false;
+            }
+            return true;
+        });
+        if (Array.isArray(task.visualOverlayOrder) && removedIds.size > 0) {
+            task.visualOverlayOrder = task.visualOverlayOrder.filter(k => !removedIds.has(k));
+        }
+
+        const newlyAdded = [];
+        for (const spec of cardSpecs) {
+            if (!spec || typeof spec !== 'object') continue;
+            const built = buildNativeCardOverlayObject(spec, taskDur);
+            if (built) {
+                task.overlays.push(built);
+                newlyAdded.push(built);
+            }
+        }
+        const added = newlyAdded.length;
+
+        // 立即预加载透明 PNG 图片并在解码完成后重绘画布
+        preloadCardOverlayImagesAndRefresh(newlyAdded);
+
+        // 若该任务当前正被选中，必须同步写入 _reelsState.overlayProxy.overlayMgr.overlays 并刷新面板/时间线/预览
+        try {
+            const state = window._reelsState;
+            const idx = state && Array.isArray(state.tasks) ? state.tasks.indexOf(task) : -1;
+            if (idx >= 0 && state.selectedIdx === idx) {
+                syncSelectedTaskLiveOverlayMgr(task, idx);
+                if (typeof _updateTimelineForTask === 'function') {
+                    _updateTimelineForTask(task);
+                } else if (typeof window._updateTimelineForTask === 'function') {
+                    window._updateTimelineForTask(task);
+                }
+                if (window.ReelsPreviewV2 && typeof window.ReelsPreviewV2.render === 'function') {
+                    window.ReelsPreviewV2.render();
+                }
+                if (typeof window.reelsUpdatePreview === 'function') {
+                    window.reelsUpdatePreview(true);
+                }
+            }
+        } catch (_) {}
+        return added;
+    }
+
+    window.flowcueInjectReelsCardOverlays = injectReelsCardOverlaysIntoTask;
+    window.flowcueRepairLegacyCardOverlays = repairLegacyFlowcueCardOverlaysInTasks;
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // 9B. 批量Reels 一键自动配装（纯软件原子执行）：
+    //     字幕预设匹配应用 + 标题卡片(0→标题结束秒) + 删/隐开头字幕(0~标题结束秒，无损可还原) + 电话卡片(30s→片尾)
+    // ═══════════════════════════════════════════════════════════════════════
+    function cloneJsonSafe(obj) {
+        try {
+            return JSON.parse(JSON.stringify(obj));
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function trimLeadingSubtitlesForTask(task, cutoffSec) {
+        const cutoff = Number(cutoffSec || 0);
+        if (!task || !Number.isFinite(cutoff) || cutoff <= 0.05) {
+            return {
+                applied: false,
+                removedCount: 0,
+                trimmedCount: 0,
+                remainingCount: Array.isArray(task?.segments) ? task.segments.length : 0,
+                cutoffSec: 0,
+            };
+        }
+
+        const currentSegs = Array.isArray(task.segments) ? task.segments : [];
+        // 首次裁切前完整备份原字幕；若外部重新对齐导致段数增加，也同步刷新备份
+        if (!Array.isArray(task._flowcueOriginalSegments) ||
+            (currentSegs.length > task._flowcueOriginalSegments.length && !task._flowcueSubTrimCutoffSec)) {
+            task._flowcueOriginalSegments = cloneJsonSafe(currentSegs) || [];
+        }
+        const sourceSegs = cloneJsonSafe(task._flowcueOriginalSegments) || [];
+        if (sourceSegs.length === 0) {
+            return { applied: false, removedCount: 0, trimmedCount: 0, remainingCount: 0, cutoffSec: cutoff };
+        }
+
+        const kept = [];
+        let removedCount = 0;
+        let trimmedCount = 0;
+        const EPS_END = 0.08;
+        const EPS_START = 0.05;
+
+        for (const seg of sourceSegs) {
+            if (!seg || typeof seg !== 'object') continue;
+            const s = Number(seg.start ?? 0);
+            const e = Number(seg.end ?? s);
+
+            // 1) 完全落在 0 ~ cutoff 区间内的标题字幕：直接移除
+            if (e <= cutoff + EPS_END) {
+                removedCount++;
+                continue;
+            }
+
+            // 2) 跨越 cutoff 边界的过渡字幕句：优先按逐词时间戳精准截掉前半截标题词
+            if (s < cutoff - EPS_START && e > cutoff + EPS_END) {
+                if (Array.isArray(seg.words) && seg.words.length > 0) {
+                    const keptWords = seg.words.filter((w) => {
+                        const ws = Number(w?.start ?? 0);
+                        const we = Number(w?.end ?? ws);
+                        const mid = (ws + we) * 0.5;
+                        return we > cutoff + EPS_START && mid >= cutoff - 0.04;
+                    });
+                    if (keptWords.length === 0) {
+                        removedCount++;
+                        continue;
+                    }
+                    if (keptWords.length < seg.words.length) {
+                        const nextStart = Math.max(cutoff, Number(keptWords[0]?.start ?? cutoff));
+                        seg.words = keptWords;
+                        seg.start = Number(nextStart.toFixed(3));
+                        const rebuiltText = keptWords
+                            .map((w) => String(w?.word ?? w?.text ?? '').trim())
+                            .filter(Boolean)
+                            .join(' ');
+                        if (rebuiltText) {
+                            seg.text = rebuiltText;
+                            if (typeof seg.edited_text === 'string') {
+                                seg.edited_text = rebuiltText;
+                            }
+                        }
+                        trimmedCount++;
+                        kept.push(seg);
+                        continue;
+                    }
+                    seg.start = Number(Math.max(cutoff, Number(keptWords[0]?.start ?? s)).toFixed(3));
+                    kept.push(seg);
+                    continue;
+                }
+
+                // 无逐词时间戳兜底：超过 55% 落在标题期间则整条移除，否则将起点推后到 cutoff
+                const dur = Math.max(0.001, e - s);
+                if ((cutoff - s) / dur >= 0.55) {
+                    removedCount++;
+                    continue;
+                }
+                seg.start = Number(cutoff.toFixed(3));
+                trimmedCount++;
+                kept.push(seg);
+                continue;
+            }
+
+            // 3) 标题结束之后的正文字幕：完整保留
+            kept.push(seg);
+        }
+
+        kept.forEach((seg, i) => {
+            if (typeof seg.index === 'number') seg.index = i;
+        });
+
+        task.segments = kept;
+        task._flowcueSubTrimCutoffSec = Number(cutoff.toFixed(2));
+        try {
+            if (typeof window.reelsArchiveTaskToActiveBatchTab === 'function') {
+                window.reelsArchiveTaskToActiveBatchTab(task);
+            }
+        } catch (_) {}
+
+        return {
+            applied: removedCount > 0 || trimmedCount > 0,
+            removedCount,
+            trimmedCount,
+            remainingCount: kept.length,
+            cutoffSec: Number(cutoff.toFixed(2)),
+        };
+    }
+
+    function restoreLeadingSubtitlesForTask(task) {
+        if (!task || !Array.isArray(task._flowcueOriginalSegments)) {
+            return { restored: false, segmentCount: Array.isArray(task?.segments) ? task.segments.length : 0 };
+        }
+        task.segments = cloneJsonSafe(task._flowcueOriginalSegments) || [];
+        delete task._flowcueSubTrimCutoffSec;
+        try {
+            if (typeof window.reelsArchiveTaskToActiveBatchTab === 'function') {
+                window.reelsArchiveTaskToActiveBatchTab(task);
+            }
+        } catch (_) {}
+        return { restored: true, segmentCount: task.segments.length };
+    }
+
+    function restoreAllTrimmedSubtitles() {
+        const state = window._reelsState;
+        const tasks = Array.isArray(state?.tasks) ? state.tasks : [];
+        let restoredTasks = 0;
+        for (const t of tasks) {
+            if (t && Array.isArray(t._flowcueOriginalSegments) && t._flowcueSubTrimCutoffSec) {
+                const r = restoreLeadingSubtitlesForTask(t);
+                if (r.restored) restoredTasks++;
+            }
+        }
+        if (restoredTasks > 0) {
+            try {
+                const selTask = state && state.selectedIdx >= 0 ? tasks[state.selectedIdx] : null;
+                if (selTask && typeof window._updateTimelineForTask === 'function') {
+                    window._updateTimelineForTask(selTask);
+                }
+                if (typeof window._renderTaskList === 'function') window._renderTaskList();
+                if (typeof window._renderBatchTable === 'function') window._renderBatchTable();
+                if (typeof window.reelsUpdatePreview === 'function') window.reelsUpdatePreview(true);
+                if (typeof window._batchAutoSave === 'function') window._batchAutoSave({ skipSync: true });
+                if (typeof window.__flowcueBackupStorageNow === 'function') window.__flowcueBackupStorageNow();
+                if (typeof showToast === 'function') {
+                    showToast(`↩️ 已恢复 ${restoredTasks} 个任务的原始开头字幕`, 'info', 3000);
+                }
+            } catch (_) {}
+        }
+        return { ok: true, restoredTasks };
+    }
+
+    function getAutoConfigureContext() {
+        const state = window._reelsState;
+        const tasks = Array.isArray(state?.tasks) ? state.tasks : [];
+        const subtitlePresets = getAllSubtitlePresetNames();
+        const taskInfos = tasks.map((t, index) => {
+            const origOrCurSegs = Array.isArray(t?._flowcueOriginalSegments) && t._flowcueOriginalSegments.length > 0
+                ? t._flowcueOriginalSegments
+                : (Array.isArray(t?.segments) ? t.segments : []);
+            const maxSegEnd = origOrCurSegs.length > 0
+                ? Math.max(0, ...origOrCurSegs.map((s) => Number(s?.end || 0)))
+                : 0;
+            const dur = Number(t?.duration || t?.outputDuration || t?.autoEditProject?.outputDuration || 0) || maxSegEnd || 0;
+            return {
+                index,
+                id: String(t?.id || ''),
+                fileName: String(t?.fileName || ''),
+                baseName: String(t?.baseName || ''),
+                customExportName: String(t?.customExportName || ''),
+                videoPath: String(t?.videoPath || t?.bgPath || t?.autoEditProject?.outputPath || ''),
+                bgPath: String(t?.bgPath || ''),
+                srtPath: String(t?.srtPath || ''),
+                duration: dur,
+                currentSubtitlePreset: String(t?._subtitlePreset || ''),
+                trimmedCutoffSec: Number(t?._flowcueSubTrimCutoffSec || 0) || 0,
+                hasOriginalSegmentsBackup: Array.isArray(t?._flowcueOriginalSegments),
+                segments: origOrCurSegs.slice(0, 35).map((seg) => ({
+                    start: Number(seg?.start || 0),
+                    end: Number(seg?.end || 0),
+                    text: String(seg?.edited_text || seg?.text || ''),
+                    words: Array.isArray(seg?.words)
+                        ? seg.words.slice(0, 40).map((w) => ({
+                            word: String(w?.word ?? w?.text ?? ''),
+                            start: Number(w?.start || 0),
+                            end: Number(w?.end || 0),
+                        })).filter((w) => w.word)
+                        : [],
+                })),
+            };
+        });
+        return {
+            ok: true,
+            subtitlePresets,
+            selectedIdx: state?.selectedIdx ?? -1,
+            tasks: taskInfos,
+        };
+    }
+
+    function applyAutoConfigurePlans(plans) {
+        const state = window._reelsState;
+        const tasks = Array.isArray(state?.tasks) ? state.tasks : [];
+        const normPath = (p) => String(p || '').replace(/\\/g, '/').trim().toLowerCase();
+
+        let updatedTasks = 0;
+        let subtitlePresetsApplied = 0;
+        let totalCardsInjected = 0;
+        let tasksWithSubtitlesTrimmed = 0;
+        let totalSubtitlesRemoved = 0;
+        let totalSubtitlesTrimmed = 0;
+        const details = [];
+
+        for (const plan of (Array.isArray(plans) ? plans : [])) {
+            if (!plan || typeof plan !== 'object') continue;
+            let idx = -1;
+            const pid = String(plan.taskId || '').trim();
+            const pvp = normPath(plan.videoPath || '');
+            if (pid) {
+                idx = tasks.findIndex((t) => String(t?.id || '') === pid);
+            }
+            if (idx < 0 && pvp) {
+                idx = tasks.findIndex((t) => normPath(t?.videoPath || t?.bgPath || t?.autoEditProject?.outputPath || '') === pvp);
+            }
+            if (idx < 0 && Number.isInteger(plan.taskIndex) && plan.taskIndex >= 0 && plan.taskIndex < tasks.length) {
+                idx = plan.taskIndex;
+            }
+            if (idx < 0 || !tasks[idx]) continue;
+
+            const task = tasks[idx];
+            let taskChanged = false;
+            let appliedSub = '';
+            let cardsCnt = 0;
+            let trimInfo = { applied: false, removedCount: 0, trimmedCount: 0, cutoffSec: 0 };
+
+            // 1. 应用字幕预设
+            const wantSub = String(plan.subtitlePreset || '').trim();
+            if (wantSub) {
+                if (applySubtitlePresetToTaskRow(idx, wantSub)) {
+                    appliedSub = String(task._subtitlePreset || wantSub);
+                    if (typeof window._applySubtitlePresetToTask === 'function') {
+                        try { window._applySubtitlePresetToTask(task, appliedSub); } catch (_) {}
+                    }
+                    subtitlePresetsApplied++;
+                    taskChanged = true;
+                }
+            }
+
+            // 2. 注入标题卡片 & 电话卡片覆层
+            if (Array.isArray(plan.overlays) && plan.overlays.length > 0) {
+                cardsCnt = injectReelsCardOverlaysIntoTask(task, plan.overlays);
+                if (cardsCnt > 0) {
+                    totalCardsInjected += cardsCnt;
+                    taskChanged = true;
+                }
+            }
+
+            // 3. 删除/截断 0s ~ 标题结束秒 之间的开头字幕
+            const trimCutoff = Number(plan.trimSubtitleBeforeSec || 0);
+            if (Number.isFinite(trimCutoff) && trimCutoff > 0.05) {
+                trimInfo = trimLeadingSubtitlesForTask(task, trimCutoff);
+                if (trimInfo.applied) {
+                    tasksWithSubtitlesTrimmed++;
+                    totalSubtitlesRemoved += trimInfo.removedCount;
+                    totalSubtitlesTrimmed += trimInfo.trimmedCount;
+                    taskChanged = true;
+                }
+            }
+
+            if (taskChanged) {
+                updatedTasks++;
+            }
+            details.push({
+                taskIndex: idx,
+                taskId: String(task.id || ''),
+                subtitlePresetApplied: appliedSub,
+                cardsInjected: cardsCnt,
+                subtitlesRemoved: trimInfo.removedCount || 0,
+                subtitlesTrimmed: trimInfo.trimmedCount || 0,
+                trimCutoffSec: trimInfo.cutoffSec || 0,
+            });
+        }
+
+        // 同步刷新当前选中任务的右侧属性栏、全样式预设下拉框、画布覆层管理器、时间线、批量表格与持久化备份
+        if (updatedTasks > 0) {
+            try {
+                const selIdx = state?.selectedIdx ?? -1;
+                const selTask = (selIdx >= 0 && selIdx < tasks.length) ? tasks[selIdx] : null;
+                if (selTask) {
+                    syncSelectedTaskLiveOverlayMgr(selTask, selIdx);
+                    syncSelectedTaskSubtitlePresetUI(selTask);
+                    if (typeof _updateTimelineForTask === 'function') {
+                        _updateTimelineForTask(selTask);
+                    } else if (typeof window._updateTimelineForTask === 'function') {
+                        window._updateTimelineForTask(selTask);
+                    }
+                    preloadCardOverlayImagesAndRefresh(selTask.overlays);
+                }
+                if (typeof _renderTaskList === 'function') _renderTaskList();
+                else if (typeof window._renderTaskList === 'function') window._renderTaskList();
+                if (typeof _renderBatchTable === 'function') _renderBatchTable();
+                else if (typeof window._renderBatchTable === 'function') window._renderBatchTable();
+                if (window.ReelsPreviewV2 && typeof window.ReelsPreviewV2.render === 'function') {
+                    window.ReelsPreviewV2.render();
+                }
+                if (typeof window.reelsUpdatePreview === 'function') window.reelsUpdatePreview(true);
+                setTimeout(() => {
+                    try {
+                        if (window.ReelsPreviewV2 && typeof window.ReelsPreviewV2.render === 'function') {
+                            window.ReelsPreviewV2.render();
+                        }
+                        if (typeof window.reelsUpdatePreview === 'function') window.reelsUpdatePreview(true);
+                    } catch (_) {}
+                }, 180);
+                if (typeof _batchAutoSave === 'function') _batchAutoSave({ skipSync: true });
+                else if (typeof window._batchAutoSave === 'function') window._batchAutoSave({ skipSync: true });
+                if (typeof window.__flowcueBackupStorageNow === 'function') window.__flowcueBackupStorageNow();
+                if (typeof showToast === 'function') {
+                    showToast(
+                        `⚡ 一键自动配装完成：更新 ${updatedTasks} 个任务（字幕预设 ${subtitlePresetsApplied} · 卡片 ${totalCardsInjected} 张 · 清理开头字幕 ${totalSubtitlesRemoved + totalSubtitlesTrimmed} 处）`,
+                        'success',
+                        4800
+                    );
+                }
+            } catch (err) {
+                console.warn('[FlowCue] post applyAutoConfigurePlans refresh warning:', err);
+            }
+        }
+
+        return {
+            ok: true,
+            updatedTasks,
+            subtitlePresetsApplied,
+            totalCardsInjected,
+            tasksWithSubtitlesTrimmed,
+            totalSubtitlesRemoved,
+            totalSubtitlesTrimmed,
+            details,
+        };
+    }
+
+    window.flowcueGetAutoConfigureContext = getAutoConfigureContext;
+    window.flowcueApplyAutoConfigurePlans = applyAutoConfigurePlans;
+    window.flowcueTrimLeadingSubtitlesForTask = trimLeadingSubtitlesForTask;
+    window.flowcueRestoreLeadingSubtitlesForTask = restoreLeadingSubtitlesForTask;
+    window.flowcueRestoreAllTrimmedSubtitles = restoreAllTrimmedSubtitles;
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // 10. 批量Reels 核显/GPU 硬件加速默认策略与一键极速推荐（兼容 Intel QSV / NVENC / AMF / MF）
+    // ═══════════════════════════════════════════════════════════════════════
+    const HW_PROFILE_STORAGE_KEY = 'flowcue_reels_hw_profile_applied_v1';
+    let _hwProfileInitStarted = false;
+    let _lastHwExportProfile = null;
+
+    function computeRecommendedReelsExportProfile(gpuInfo, logicalCores) {
+        const cores = Math.max(2, Number(logicalCores) || Number(gpuInfo?.cpuCores) || Number(navigator?.hardwareConcurrency) || 8);
+        const hasHw = Boolean(gpuInfo && gpuInfo.available);
+        const engine = hasHw ? 'hardware' : 'pipeline';
+        // Intel 12 代 i9 核显 QSV 实测 2 路并发总吞吐达 76.6 fps（接近 3 路 80.9 fps 峰值但内存与发热更稳）
+        const concurrency = (hasHw && cores >= 8) ? 2 : (cores >= 12 ? 2 : 1);
+        return {
+            hasHw,
+            engine,
+            concurrency,
+            useGPU: hasHw,
+            encoderName: String(gpuInfo?.name || (hasHw ? '硬件编码' : 'CPU')),
+            codec: String(gpuInfo?.codec || (hasHw ? 'gpu' : 'libx264')),
+            cores,
+        };
+    }
+
+    function _syncReelsExportDefaultBaselines(profile) {
+        if (!profile) return;
+        try {
+            if (typeof REELS_EXPORT_SETTING_DEFAULTS === 'object' && REELS_EXPORT_SETTING_DEFAULTS) {
+                REELS_EXPORT_SETTING_DEFAULTS['reels-export-engine'] = profile.engine;
+                REELS_EXPORT_SETTING_DEFAULTS['reels-export-concurrency'] = String(profile.concurrency);
+            }
+        } catch (_) {}
+    }
+
+    function applyRecommendedReelsExportProfile(profile, options = {}) {
+        if (!profile) return { applied: false };
+        const force = Boolean(options.force);
+        const persist = options.persist !== false;
+
+        _syncReelsExportDefaultBaselines(profile);
+
+        let alreadyApplied = false;
+        try {
+            alreadyApplied = Boolean(localStorage.getItem(HW_PROFILE_STORAGE_KEY));
+        } catch (_) {}
+
+        let changedEngine = false;
+        let changedConcurrency = false;
+        let changedGpu = false;
+
+        const engineEl = document.getElementById('reels-export-engine');
+        const concurrencyEl = document.getElementById('reels-export-concurrency');
+        const concurrencyRangeEl = document.getElementById('reels-export-concurrency-range');
+        const gpuCheckboxEl = document.getElementById('reels-use-gpu');
+
+        if (force || !alreadyApplied) {
+            if (engineEl && (force || engineEl.value === 'precise' || !engineEl.value)) {
+                engineEl.value = profile.engine;
+                changedEngine = true;
+            }
+            if (concurrencyEl && (force || String(concurrencyEl.value || '1') === '1') && profile.concurrency > 1) {
+                concurrencyEl.value = String(profile.concurrency);
+                if (concurrencyRangeEl) concurrencyRangeEl.value = String(profile.concurrency);
+                changedConcurrency = true;
+            }
+            if (gpuCheckboxEl && profile.hasHw && !gpuCheckboxEl.checked) {
+                gpuCheckboxEl.checked = true;
+                changedGpu = true;
+            }
+
+            if (changedEngine || changedConcurrency || changedGpu) {
+                try {
+                    if (typeof window.reelsUpdateExportEngineUI === 'function') {
+                        window.reelsUpdateExportEngineUI();
+                    }
+                } catch (_) {}
+                try {
+                    if (typeof _saveReelsExportSettings === 'function') {
+                        _saveReelsExportSettings();
+                    }
+                } catch (_) {}
+            }
+
+            if (persist) {
+                try {
+                    localStorage.setItem(HW_PROFILE_STORAGE_KEY, JSON.stringify({
+                        engine: profile.engine,
+                        concurrency: profile.concurrency,
+                        encoderName: profile.encoderName,
+                        codec: profile.codec,
+                        appliedAt: Date.now(),
+                    }));
+                } catch (_) {}
+            }
+        }
+
+        renderHardwareAccelBadge(profile);
+        return {
+            applied: changedEngine || changedConcurrency || changedGpu,
+            changedEngine,
+            changedConcurrency,
+            changedGpu,
+            profile,
+        };
+    }
+
+    function renderHardwareAccelBadge(profile) {
+        if (!profile) return;
+        try {
+            const descEl = document.getElementById('reels-export-engine-desc');
+            const engineEl = document.getElementById('reels-export-engine');
+            const anchor = descEl || engineEl;
+            if (!anchor || !anchor.parentElement) return;
+
+            let badge = document.getElementById('flowcue-hw-accel-badge');
+            if (!badge) {
+                badge = document.createElement('button');
+                badge.id = 'flowcue-hw-accel-badge';
+                badge.type = 'button';
+                badge.style.cssText = [
+                    'display:inline-flex',
+                    'align-items:center',
+                    'gap:4px',
+                    'padding:2px 7px',
+                    'margin-left:4px',
+                    'border-radius:10px',
+                    'font-size:10px',
+                    'font-weight:700',
+                    'cursor:pointer',
+                    'white-space:nowrap',
+                    'border:1px solid rgba(56,189,248,0.45)',
+                    'background:rgba(14,165,233,0.14)',
+                    'color:#7dd3fc',
+                ].join(';');
+                badge.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!_lastHwExportProfile) return;
+                    applyRecommendedReelsExportProfile(_lastHwExportProfile, { force: true, persist: true });
+                    if (typeof showToast === 'function') {
+                        const modeText = _lastHwExportProfile.hasHw ? '极速硬件' : '极速流水线';
+                        showToast(
+                            `⚡ 已一键应用加速方案：${modeText}（${_lastHwExportProfile.encoderName}）+ 并发 ${_lastHwExportProfile.concurrency}`,
+                            'success',
+                            3800
+                        );
+                    }
+                });
+                anchor.insertAdjacentElement('afterend', badge);
+            }
+
+            if (profile.hasHw) {
+                badge.style.borderColor = 'rgba(56,189,248,0.5)';
+                badge.style.background = 'rgba(14,165,233,0.16)';
+                badge.style.color = '#7dd3fc';
+                badge.textContent = `⚡ ${profile.encoderName} · 推荐并发 ${profile.concurrency}`;
+                badge.title = `已启用 FlowCue 硬件编码与多核优化（点击一键恢复推荐极速配置：极速硬件 + 并发 ${profile.concurrency}）`;
+            } else {
+                badge.style.borderColor = 'rgba(250,204,21,0.45)';
+                badge.style.background = 'rgba(234,179,8,0.14)';
+                badge.style.color = '#fde047';
+                badge.textContent = `⚡ 多核切片加速 · 推荐并发 ${profile.concurrency}`;
+                badge.title = `未检测到硬件编码器，已启用多核切片 CPU 优化（点击一键恢复推荐配置：极速流水线 + 并发 ${profile.concurrency}）`;
+            }
+        } catch (_) {}
+    }
+
+    function ensureHardwareExportOptimization() {
+        if (_lastHwExportProfile) {
+            renderHardwareAccelBadge(_lastHwExportProfile);
+            return;
+        }
+        if (_hwProfileInitStarted) return;
+        const engineEl = document.getElementById('reels-export-engine');
+        if (!engineEl || !window.electronAPI || typeof window.electronAPI.reelsComposeWysiwyg !== 'function') return;
+
+        _hwProfileInitStarted = true;
+        window.electronAPI.reelsComposeWysiwyg('probe-gpu', {})
+            .then((gpuInfo) => {
+                const profile = computeRecommendedReelsExportProfile(gpuInfo, navigator?.hardwareConcurrency);
+                _lastHwExportProfile = profile;
+                const res = applyRecommendedReelsExportProfile(profile, { force: false, persist: true });
+                if (res.applied) {
+                    console.log('[FlowCue-Reels] ⚡ 已自动启用硬件加速推荐导出配置:', JSON.stringify(profile));
+                }
+            })
+            .catch((err) => {
+                _hwProfileInitStarted = false;
+                console.warn('[FlowCue-Reels] probe-gpu optimization warning:', err && err.message ? err.message : err);
+            });
+    }
+
+    window.__flowcueTestHooks = window.__flowcueTestHooks || {};
+    window.__flowcueTestHooks.installOverlayPresetUpdateFix = installOverlayPresetUpdateFix;
+    window.__flowcueTestHooks.installSubtitlePresetExportImportFix = installSubtitlePresetExportImportFix;
+    window.__flowcueTestHooks.installStyleScopeEnhancements = installStyleScopeEnhancements;
+    window.__flowcueTestHooks.getOverlayStyleScope = getOverlayStyleScope;
+    window.__flowcueTestHooks.getOverlayScopeTargetTasks = getOverlayScopeTargetTasks;
+    window.__flowcueTestHooks.installVisualReviewHooks = installVisualReviewHooks;
+    window.__flowcueTestHooks.buildDeleteDeferButtonsHtml = buildDeleteDeferButtonsHtml;
+    window.__flowcueTestHooks.applyReelsSlimMode = applyReelsSlimMode;
+    window.__flowcueTestHooks.autoSelectAlignSourceForExternalVideos = autoSelectAlignSourceForExternalVideos;
+    window.__flowcueTestHooks.openQuickSubtitleAlignWorkflow = openQuickSubtitleAlignWorkflow;
+    window.__flowcueTestHooks.injectReelsCardOverlaysIntoTask = injectReelsCardOverlaysIntoTask;
+    window.__flowcueTestHooks.buildNativeCardOverlayObject = buildNativeCardOverlayObject;
+    window.__flowcueTestHooks.repairLegacyFlowcueCardOverlaysInTasks = repairLegacyFlowcueCardOverlaysInTasks;
+    window.__flowcueTestHooks.getAllSubtitlePresetNames = getAllSubtitlePresetNames;
+    window.__flowcueTestHooks.applySubtitlePresetToTaskRow = applySubtitlePresetToTaskRow;
+    window.__flowcueTestHooks.buildBalancedRandomSubtitleAssignments = buildBalancedRandomSubtitleAssignments;
+    window.__flowcueTestHooks.loadSubtitlePresetCombos = loadSubtitlePresetCombos;
+    window.__flowcueTestHooks.saveSubtitlePresetCombo = saveSubtitlePresetCombo;
+    window.__flowcueTestHooks.renameSubtitlePresetCombo = renameSubtitlePresetCombo;
+    window.__flowcueTestHooks.deleteSubtitlePresetCombo = deleteSubtitlePresetCombo;
+    window.__flowcueTestHooks.getActiveSubtitlePresetCombo = getActiveSubtitlePresetCombo;
+    window.__flowcueTestHooks.setActiveSubtitlePresetCombo = setActiveSubtitlePresetCombo;
+    window.__flowcueTestHooks.getCheckedReelsTaskIndices = getCheckedReelsTaskIndices;
+    window.__flowcueTestHooks.getCheckedReelsTaskSource = getCheckedReelsTaskSource;
+    window.__flowcueTestHooks.applyRandomSubtitleComboToCheckedTasks = applyRandomSubtitleComboToCheckedTasks;
+    window.__flowcueTestHooks.openRandomSubtitleAssignModal = openRandomSubtitleAssignModal;
+    window.__flowcueTestHooks.trimLeadingSubtitlesForTask = trimLeadingSubtitlesForTask;
+    window.__flowcueTestHooks.restoreLeadingSubtitlesForTask = restoreLeadingSubtitlesForTask;
+    window.__flowcueTestHooks.restoreAllTrimmedSubtitles = restoreAllTrimmedSubtitles;
+    window.__flowcueTestHooks.getAutoConfigureContext = getAutoConfigureContext;
+    window.__flowcueTestHooks.applyAutoConfigurePlans = applyAutoConfigurePlans;
+    window.__flowcueTestHooks.computeRecommendedReelsExportProfile = computeRecommendedReelsExportProfile;
+    window.__flowcueTestHooks.applyRecommendedReelsExportProfile = applyRecommendedReelsExportProfile;
+    window.__flowcueTestHooks.ensureHardwareExportOptimization = ensureHardwareExportOptimization;
+
+    // ═══════════════════════════════════════════════════════════════════════
     // 初始化与 DOM 动态监听
     // ═══════════════════════════════════════════════════════════════════════
     let _isRunningEnhancements = false;
     function initAllEnhancements() {
         if (_isRunningEnhancements) return;
         _isRunningEnhancements = true;
+        const steps = [
+            ['ensureAllRangeSlidersHaveNumberInput', () => ensureAllRangeSlidersHaveNumberInput(document)],
+            ['updateUnder3MinCheckboxUI', () => updateUnder3MinCheckboxUI()],
+            ['installUnder3MinSpeedScalingOverride', () => installUnder3MinSpeedScalingOverride()],
+            ['installOverlayPresetUpdateFix', () => installOverlayPresetUpdateFix()],
+            ['installSubtitlePresetExportImportFix', () => installSubtitlePresetExportImportFix()],
+            ['installStyleScopeEnhancements', () => installStyleScopeEnhancements()],
+            ['hookBatchTableRender', () => hookBatchTableRender()],
+            ['enhanceBatchTablePresetColumns', () => enhanceBatchTablePresetColumns()],
+            ['ensureQuickSubtitleAlignButton', () => ensureQuickSubtitleAlignButton()],
+            ['bindBatchTableAlignGuard', () => bindBatchTableAlignGuard()],
+            ['applyReelsSlimMode', () => applyReelsSlimMode()],
+            ['syncSavedAlignLanguageUI', () => syncSavedAlignLanguageUI()],
+            ['ensureExportTitlesAndPresetsButtons', () => ensureExportTitlesAndPresetsButtons()],
+            ['ensureRandomSubtitleAssignButtons', () => ensureRandomSubtitleAssignButtons()],
+            ['ensureHardwareExportOptimization', () => ensureHardwareExportOptimization()],
+            ['repairLegacyFlowcueCardOverlaysInTasks', () => repairLegacyFlowcueCardOverlaysInTasks()],
+            ['installVisualReviewHooks', () => installVisualReviewHooks()],
+            ['initPreviewTogglePersistence', () => initPreviewTogglePersistence()],
+            ['installPreviewV2MediaFallbackHook', () => installPreviewV2MediaFallbackHook()],
+            ['schedulePresetBackupToDisk', () => schedulePresetBackupToDisk()],
+        ];
         try {
-            ensureAllRangeSlidersHaveNumberInput(document);
-            updateUnder3MinCheckboxUI();
-            installUnder3MinSpeedScalingOverride();
-            installOverlayPresetUpdateFix();
-            hookBatchTableRender();
-            enhanceBatchTablePresetColumns();
-            syncSavedAlignLanguageUI();
-            ensureExportTitlesAndPresetsButtons();
-            installVisualReviewHooks();
-            schedulePresetBackupToDisk();
-        } catch (err) {
-            console.warn('[FlowCue] initAllEnhancements error:', err);
+            for (const [stepName, fn] of steps) {
+                try {
+                    fn();
+                } catch (err) {
+                    console.warn(`[FlowCue] initAllEnhancements(${stepName}) error:`, err);
+                }
+            }
         } finally {
             _isRunningEnhancements = false;
         }
     }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 持久化预览/导出底部三项开关：字幕(关闭=导出不带) / 循环 / 覆层(预览)
+    // 同时兼容 V1 (#reels-subtitle-toggle / #reels-preview-loop) 与 V2 ([data-role="subs|loop|overlays"])
+    // ═══════════════════════════════════════════════════════════════════════════
+    const FLOWCUE_PREVIEW_TOGGLE_SPECS = [
+        {
+            role: 'subs',
+            storageKey: 'flowcue_reels_pref_subs',
+            selectors: ['#reels-subtitle-toggle', '[data-role="subs"]'],
+            applySideEffects: (checked, fromUser) => {
+                // 静默恢复时避免触发 reelsOnSubtitleToggleChange 内的重复 toast / alert
+                if (fromUser && typeof window.reelsOnSubtitleToggleChange === 'function') {
+                    // V1/V2 自身监听器已处理触发源，仅同步渲染即可
+                } else if (typeof window.reelsUpdatePreview === 'function') {
+                    try { window.reelsUpdatePreview(); } catch (_) {}
+                }
+                if (window.ReelsPreviewV2 && typeof window.ReelsPreviewV2.render === 'function') {
+                    try { window.ReelsPreviewV2.render(); } catch (_) {}
+                }
+            },
+        },
+        {
+            role: 'loop',
+            storageKey: 'flowcue_reels_pref_loop',
+            selectors: ['#reels-preview-loop', '[data-role="loop"]'],
+            applySideEffects: (_checked, _fromUser, v2El) => {
+                if (typeof window.reelsOnPreviewLoopModeChange === 'function') {
+                    try { window.reelsOnPreviewLoopModeChange(); } catch (_) {}
+                }
+                // 触发 V2 syncLoopFlags，刷新所有 <video>/<audio>.loop（受 _syncingPreviewToggles 保护不会死循环）
+                if (v2El) {
+                    try { v2El.dispatchEvent(new Event('change', { bubbles: false })); } catch (_) {}
+                }
+            },
+        },
+        {
+            role: 'overlays',
+            storageKey: 'flowcue_reels_pref_overlays',
+            selectors: ['[data-role="overlays"]'],
+            applySideEffects: () => {
+                if (window.ReelsPreviewV2 && typeof window.ReelsPreviewV2.render === 'function') {
+                    try { window.ReelsPreviewV2.render(); } catch (_) {}
+                }
+            },
+        },
+    ];
+
+    let _syncingPreviewToggles = false;
+    let _previewV2ToggleHooked = false;
+    let _previewTogglePagehideHooked = false;
+
+    function _readSavedPreviewToggle(storageKey) {
+        try {
+            const raw = localStorage.getItem(storageKey);
+            if (raw === '0' || raw === 'false') return false;
+            if (raw === '1' || raw === 'true') return true;
+        } catch (_) {}
+        return null;
+    }
+
+    function _writeSavedPreviewToggle(storageKey, checked) {
+        try {
+            localStorage.setItem(storageKey, checked ? '1' : '0');
+        } catch (_) {}
+        try {
+            schedulePresetBackupToDisk(80);
+        } catch (_) {}
+    }
+
+    function _queryPreviewToggleElements(spec) {
+        const list = [];
+        for (const sel of spec.selectors) {
+            try {
+                document.querySelectorAll(sel).forEach((el) => {
+                    if (el && el.tagName === 'INPUT' && el.type === 'checkbox' && !list.includes(el)) {
+                        list.push(el);
+                    }
+                });
+            } catch (_) {}
+        }
+        return list;
+    }
+
+    function _applyPreviewToggleValue(spec, targetVal, { persist = false, sourceEl = null, forceSideEffects = false } = {}) {
+        const val = !!targetVal;
+        if (persist) {
+            _writeSavedPreviewToggle(spec.storageKey, val);
+        }
+        const els = _queryPreviewToggleElements(spec);
+        let changedAny = false;
+        let v2El = null;
+        _syncingPreviewToggles = true;
+        try {
+            for (const el of els) {
+                if (el.getAttribute && el.getAttribute('data-role') === spec.role) {
+                    v2El = el;
+                }
+                if (el.checked !== val) {
+                    el.checked = val;
+                    changedAny = true;
+                }
+            }
+            if ((changedAny || forceSideEffects) && typeof spec.applySideEffects === 'function') {
+                spec.applySideEffects(val, !!sourceEl, (v2El && v2El !== sourceEl) ? v2El : null);
+            }
+        } finally {
+            _syncingPreviewToggles = false;
+        }
+        return changedAny;
+    }
+
+    function initPreviewTogglePersistence() {
+        for (const spec of FLOWCUE_PREVIEW_TOGGLE_SPECS) {
+            const saved = _readSavedPreviewToggle(spec.storageKey);
+            const els = _queryPreviewToggleElements(spec);
+            let needApply = false;
+            for (const el of els) {
+                if (el.dataset.flowcueToggleBound !== spec.role) {
+                    el.dataset.flowcueToggleBound = spec.role;
+                    el.addEventListener('change', () => {
+                        if (_syncingPreviewToggles) return;
+                        _applyPreviewToggleValue(spec, !!el.checked, {
+                            persist: true,
+                            sourceEl: el,
+                            forceSideEffects: true,
+                        });
+                    });
+                    if (saved !== null && el.checked !== saved) {
+                        needApply = true;
+                    }
+                } else if (saved !== null && el.checked !== saved) {
+                    // 防止 VideoKit 启动时 setCheck('reels-preview-loop', ...) 或任务切换静默覆写用户偏好
+                    needApply = true;
+                }
+            }
+            if (needApply && saved !== null) {
+                _applyPreviewToggleValue(spec, saved, { persist: false, forceSideEffects: true });
+            }
+        }
+
+        // 钩住 ReelsPreviewV2.open / resetForTaskSwitch，切任务或重开预览后立即重新套用已保存开关
+        if (!_previewV2ToggleHooked && window.ReelsPreviewV2) {
+            _previewV2ToggleHooked = true;
+            for (const methodName of ['open', 'resetForTaskSwitch']) {
+                const orig = window.ReelsPreviewV2[methodName];
+                if (typeof orig === 'function' && !orig.__flowcueToggleWrapped) {
+                    const wrapped = function (...args) {
+                        const res = orig.apply(this, args);
+                        try { initPreviewTogglePersistence(); } catch (_) {}
+                        return res;
+                    };
+                    wrapped.__flowcueToggleWrapped = true;
+                    window.ReelsPreviewV2[methodName] = wrapped;
+                }
+            }
+        }
+
+        // 关闭窗口前兜底触发一次立即同步备份，避免 80ms 防抖未落盘
+        if (!_previewTogglePagehideHooked) {
+            _previewTogglePagehideHooked = true;
+            window.addEventListener('pagehide', () => {
+                try {
+                    const snapshot = {};
+                    for (const spec of FLOWCUE_PREVIEW_TOGGLE_SPECS) {
+                        const v = localStorage.getItem(spec.storageKey);
+                        if (v === '0' || v === '1') snapshot[spec.storageKey] = v;
+                    }
+                    if (Object.keys(snapshot).length > 0 && CTRL_PORT > 0) {
+                        fetch(`http://127.0.0.1:${CTRL_PORT}/backup-presets`, {
+                            method: 'POST',
+                            headers: buildCtrlHeaders(),
+                            body: JSON.stringify({ entries: snapshot }),
+                            keepalive: true,
+                        }).catch(() => {});
+                    }
+                } catch (_) {}
+            });
+        }
+    }
+
+    window.flowcueGetPreviewTogglePrefs = function () {
+        const out = {};
+        for (const spec of FLOWCUE_PREVIEW_TOGGLE_SPECS) {
+            out[spec.role] = _readSavedPreviewToggle(spec.storageKey);
+        }
+        return out;
+    };
+    window.flowcueSetPreviewTogglePref = function (role, checked) {
+        const spec = FLOWCUE_PREVIEW_TOGGLE_SPECS.find((s) => s.role === role);
+        if (!spec) return false;
+        _applyPreviewToggleValue(spec, !!checked, { persist: true, forceSideEffects: true });
+        return true;
+    };
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // ReelsPreviewV2 媒体流自动兜底：若 local-media:// 因并发寻址失败导致黑屏，
+    // 自动切换至本地回环认证 HTTP 206 Range 通道 (/__flowcue_media__) 恢复播放预览
+    // ═══════════════════════════════════════════════════════════════════════════
+    function _decodeMediaUrlToNativePath(raw) {
+        const s = String(raw || '').trim();
+        if (!s) return '';
+        if (/^(?:local-media|file):\/\//i.test(s)) {
+            let p = s.replace(/^(?:local-media|file):\/\//i, '').split('?')[0].split('#')[0];
+            try { p = decodeURIComponent(p); } catch (_) {}
+            if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+            return p;
+        }
+        return s;
+    }
+
+    function buildHttpFallbackMediaUrl(rawPath) {
+        const nativePath = _decodeMediaUrlToNativePath(rawPath);
+        if (!nativePath || /^https?:\/\//i.test(nativePath)) return nativePath;
+        const tokPart = CTRL_TOKEN ? `&token=${encodeURIComponent(CTRL_TOKEN)}` : '';
+        return `http://127.0.0.1:${VITE_PORT}/__flowcue_media__?path=${encodeURIComponent(nativePath)}${tokPart}&r=${Date.now()}`;
+    }
+
+    function installPreviewV2MediaFallbackHook() {
+        const roles = ['bg-video', 'content-video', 'hook-video', 'cover-video'];
+        for (const role of roles) {
+            const el = document.querySelector(`[data-role="${role}"]`);
+            if (!el || !el.dataset || el.dataset.flowcueMediaFallbackBound === '1') continue;
+            el.dataset.flowcueMediaFallbackBound = '1';
+
+            el.addEventListener('error', () => {
+                try {
+                    const curSrc = String(el.currentSrc || (el.getAttribute ? el.getAttribute('src') : '') || el.src || '').trim();
+                    if (!curSrc || curSrc.includes('/__flowcue_media__')) return;
+                    let nativePath = _decodeMediaUrlToNativePath(curSrc);
+                    if (!nativePath && role === 'bg-video') {
+                        const st = window._reelsState;
+                        const t = (st && Array.isArray(st.tasks) && st.selectedIdx >= 0) ? st.tasks[st.selectedIdx] : null;
+                        nativePath = String(t?.bgPath || t?.videoPath || '').trim();
+                    }
+                    if (!nativePath) return;
+                    if (window.electronAPI && typeof window.electronAPI.fileExists === 'function') {
+                        if (!window.electronAPI.fileExists(nativePath)) return;
+                    }
+                    const retryKey = `${role}:${nativePath}`;
+                    if (el._flowcueFallbackRetryKey === retryKey) return;
+                    el._flowcueFallbackRetryKey = retryKey;
+                    const fallbackUrl = buildHttpFallbackMediaUrl(nativePath);
+                    console.warn(`[FlowCue] ${role} local-media 加载失败，已自动切换至本地 HTTP Range 通道恢复预览:`, nativePath);
+                    el.src = fallbackUrl;
+                    if (typeof el.load === 'function') el.load();
+                } catch (err) {
+                    console.warn('[FlowCue] media fallback error:', err);
+                }
+            });
+
+            const onHealthy = () => {
+                try {
+                    el._flowcueFallbackRetryKey = '';
+                    const titleEl = document.querySelector('[data-role="title"]');
+                    if (titleEl && String(titleEl.textContent || '').includes('视频无法读取')) {
+                        const st = window._reelsState;
+                        const t = (st && Array.isArray(st.tasks) && st.selectedIdx >= 0) ? st.tasks[st.selectedIdx] : null;
+                        if (t && t.fileName) {
+                            titleEl.textContent = `独立预览 - ${t.fileName}`;
+                        }
+                    }
+                } catch (_) {}
+            };
+            el.addEventListener('loadeddata', onHealthy);
+            el.addEventListener('canplay', onHealthy);
+        }
+    }
+
+    window.flowcueBuildHttpFallbackMediaUrl = buildHttpFallbackMediaUrl;
+    window.flowcueInstallPreviewV2MediaFallbackHook = installPreviewV2MediaFallbackHook;
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', initAllEnhancements);

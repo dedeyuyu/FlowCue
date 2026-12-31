@@ -97,15 +97,22 @@ class BulkEditMixin:
         else:
             self.on_table_selection_changed(None, None)
 
-        # 刷新左侧项目列表的视频完整性状态颜色
-        main_win = self.window()
-        if main_win is not None and hasattr(main_win, "storage_manager") and hasattr(main_win, "_start_project_status_scan"):
+        # 刷新所属项目管理页列表的视频完整性状态颜色
+        ws = getattr(self, "workspace_page", None)
+        if ws is not None and hasattr(ws, "rescan_project_statuses"):
             try:
-                base_path = main_win.storage_manager.get_base_path()
-                if base_path:
-                    main_win._start_project_status_scan(main_win.storage_manager.list_projects(), base_path)
+                ws.rescan_project_statuses()
             except Exception:
                 pass
+        else:
+            main_win = self.window()
+            if main_win is not None and hasattr(main_win, "storage_manager") and hasattr(main_win, "_start_project_status_scan"):
+                try:
+                    base_path = main_win.storage_manager.get_base_path()
+                    if base_path:
+                        main_win._start_project_status_scan(main_win.storage_manager.list_projects(), base_path)
+                except Exception:
+                    pass
 
         QMessageBox.information(
             self,
@@ -135,7 +142,7 @@ class BulkEditMixin:
 
         lines = ["\t".join(["序号", "文案", "字数", "时长", "提示词"])]
         for r in range(rows_cnt):
-            dur = cell(r, 3)
+            dur = cell(r, 3).split(" · ")[0].strip()
             if dur.endswith("s") and dur[:-1].isdigit():
                 dur = dur[:-1]
             lines.append("\t".join(esc(v) for v in (r + 1, cell(r, 1), cell(r, 2), dur, cell(r, 4))))
@@ -163,6 +170,7 @@ class BulkEditMixin:
                 seg["template_id"] = ""
                 seg["motion_id"] = ""
                 seg["mode_overridden"] = False
+                seg.pop("resolution", None)
             self.project_model.save()
             self.refresh_prop_template_motion_combos()
             self.populate_segments_table()

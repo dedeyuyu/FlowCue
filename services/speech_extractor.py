@@ -11,6 +11,8 @@ Upgraded with VideoKit's high-concurrency pipeline:
 7. ApiKeyPool: multiple API keys in parallel, ≤ 3 concurrent requests per key, automatic
    failover (401/429 → key disabled / cooled down, segment retried on another key)
 """
+import os
+import sys
 import json
 import time
 import difflib
@@ -18,7 +20,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import requests
-from PyQt6.QtCore import QThread, pyqtSignal
+if os.environ.get("FLOWCUE_HEADLESS") == "1" and "PyQt6" not in sys.modules:
+    class QThread:  # type: ignore[no-redef]
+        def __init__(self, parent=None):
+            pass
+    def pyqtSignal(*_args, **_kwargs):  # type: ignore[no-redef]
+        return None
+else:
+    from PyQt6.QtCore import QThread, pyqtSignal
 
 from services.ffmpeg_helper import FFmpegHelper
 
@@ -456,8 +465,14 @@ class SpeechExtractor:
             result_url = trans_data.get("result_url")
             if not result_url:
                 return {"success": False, "text": "", "words": [], "video_duration": video_duration, "error": "Gladia 转录返回结果中缺少 result_url"}
+            from urllib.parse import urlparse
+            parsed_res = urlparse(str(result_url).strip())
+            res_host = (parsed_res.hostname or "").lower()
+            if parsed_res.scheme.lower() != "https" or not (res_host == "api.gladia.io" or res_host.endswith(".gladia.io")):
+                return {"success": False, "text": "", "words": [], "video_duration": video_duration, "error": f"安全拦截：Gladia result_url 指向非受信域名 ({res_host})"}
 
-            # Step 3: Fast polling (0.6s interval)
+            # Step 3: Fast polling (0.6s interval; disallow cross-host redirects to protect x-gladia-key)
+            from urllib.parse import urljoin
             for attempt in range(SpeechExtractor.MAX_POLL_ATTEMPTS):
                 if callable(cancel_check) and cancel_check():
                     return {
@@ -466,13 +481,33 @@ class SpeechExtractor:
                     }
                 time.sleep(SpeechExtractor.POLL_INTERVAL_SECONDS)
 
-                poll_response = session.get(
-                    result_url,
-                    headers=headers,
-                    timeout=25,
-                )
+                poll_url = result_url
+                poll_response = None
+                for _hop in range(4):
+                    p_poll = urlparse(str(poll_url).strip())
+                    p_host = (p_poll.hostname or "").lower()
+                    if p_poll.scheme.lower() != "https" or not (p_host == "api.gladia.io" or p_host.endswith(".gladia.io")):
+                        return {
+                            "success": False, "text": "", "words": [], "video_duration": video_duration,
+                            "error": f"安全拦截：Gladia 轮询重定向到非受信域名 ({p_host})",
+                        }
+                    r_poll = session.get(
+                        poll_url,
+                        headers=headers,
+                        timeout=25,
+                        allow_redirects=False,
+                    )
+                    if r_poll.status_code in (301, 302, 303, 307, 308):
+                        loc = (r_poll.headers.get("Location") or "").strip()
+                        r_poll.close()
+                        if not loc:
+                            break
+                        poll_url = urljoin(poll_url, loc)
+                        continue
+                    poll_response = r_poll
+                    break
 
-                if poll_response.status_code != 200:
+                if poll_response is None or poll_response.status_code != 200:
                     continue
 
                 poll_data = poll_response.json()
@@ -867,6 +902,7 @@ class SpeechExtractor:
         accent_map = str.maketrans({
             'á': 'a', 'é': 'e', 'í': 'i', 'ó': 'o', 'ú': 'u', 'ü': 'u',
             'à': 'a', 'è': 'e', 'ì': 'i', 'ò': 'o', 'ù': 'u',
+            'ё': 'е',
         })
         return w.translate(accent_map)
 

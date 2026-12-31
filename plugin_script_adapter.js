@@ -4,7 +4,9 @@
 // @version      1.1
 // @description  Flow 桌面端无缝浏览器自动化适配器 (支持积分回传、Base64图片自动上传、Prompt自动填充)
 // @author       Flow Team
-// @match        *://*/*
+// @match        https://flow.google.com/*
+// @match        https://labs.google/*
+// @match        https://docs.google.com/videos/*
 // @grant        none
 // ==UserScript==
 

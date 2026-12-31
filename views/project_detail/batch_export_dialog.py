@@ -39,19 +39,54 @@ class BatchExportDialog(QDialog):
         default_mode_code = getattr(self.cm, "default_generation_mode", "VIDEO_FRAMES") if self.cm else "VIDEO_FRAMES"
         default_mode_label = "素材模式 (Ingredients)" if default_mode_code == "VIDEO_REFERENCES" else "帧模式 (First Frame)"
         default_aspect = getattr(self.cm, "default_aspect_ratio", "9:16") if self.cm else "9:16"
-        default_model_code = getattr(self.cm, "default_video_model", "omni_1_1_flash") if self.cm else "omni_1_1_flash"
+        from models.config_manager import ConfigManager
+        default_model_code = getattr(self.cm, "default_video_model", ConfigManager.DEFAULT_VIDEO_MODEL) if self.cm else ConfigManager.DEFAULT_VIDEO_MODEL
         model_map = {
-            "omni_1_1_flash": "Omni 1.1 Flash",
+            "omni_1_2_flash": "Omni 1.2 Flash",
+            "omni_1_1_flash": "Omni 1.2 Flash",
             "veo_3_1_lite": "Veo 3.1 - Lite",
+            "veo_3_1_lite_low_priority": "Veo 3.1 - Lite [Lower Priority] (Ultra免费)",
+            "veo-3.1-lite-no-watermark-public": "Veo 3.1 - Lite [Lower Priority] (Ultra免费)",
             "veo_3_1_fast": "Veo 3.1 - Fast",
             "veo_3_1_quality": "Veo 3.1 - Quality",
-            "veo_3_1_lite_low_priority": "Veo 3.1 - Lite [Lower Priority]"
         }
-        default_model_label = model_map.get(default_model_code, default_model_code)
+        models_in_batches = []
+        for _b in self.batches:
+            for _t in _b:
+                _m = str(_t.get("model") or "").strip()
+                if _m and _m not in models_in_batches:
+                    models_in_batches.append(_m)
+        if models_in_batches:
+            default_model_label = " + ".join(model_map.get(_m, _m) for _m in models_in_batches)
+        else:
+            default_model_label = model_map.get(default_model_code, default_model_code)
         task_interval = getattr(self.cm, "task_interval", 5) if self.cm else 5
         
+        voices_in_batches = []
+        modes_in_batches = []
+        for _b in self.batches:
+            for _t in _b:
+                _v = str(_t.get("voice_name") or "").strip()
+                if _v and _v not in voices_in_batches:
+                    voices_in_batches.append(_v)
+                _md = str(_t.get("mode") or "").strip()
+                if _md and _md not in modes_in_batches:
+                    modes_in_batches.append(_md)
+        if modes_in_batches == ["VIDEO_REFERENCES"]:
+            default_mode_label = "素材模式 (Ingredients)"
+        elif modes_in_batches == ["VIDEO_FRAMES"]:
+            default_mode_label = "帧模式 (First Frame)"
+        voice_stat_text = f" | 🎤 语音=<b>{' + '.join(voices_in_batches)}</b>" if voices_in_batches else ""
+        all_flat_tasks = [t for _b in self.batches for t in _b]
+        res_summary = ConfigManager.format_resolution_summary(all_flat_tasks)
+
         skipped_text = f" <span style='color: #10B981;'>(已自动排除 {self.skipped_count} 个已生成的变绿片段)</span>" if self.skipped_count > 0 else ""
         end_stat_text = f" | 🎬 包含 <b>{total_end_frames}</b> 个配置尾帧的分句" if total_end_frames > 0 else ""
+        total_multi_refs = sum(
+            sum(1 for t in b if len(t.get("reference_images") or []) >= 2)
+            for b in self.batches
+        )
+        ref_stat_text = f" | 🧩 包含 <b>{total_multi_refs}</b> 个多参考分句" if total_multi_refs > 0 else ""
 
         if default_aspect == "16:9":
             lbl_aspect_warn = QLabel(
@@ -72,10 +107,10 @@ class BatchExportDialog(QDialog):
             layout.addWidget(lbl_aspect_warn)
         
         lbl_summary = QLabel(
-            f"📊 <b>统计信息</b>：共 <b>{total_segments}</b> 个待生成视频片段{skipped_text}{end_stat_text}，"
+            f"📊 <b>统计信息</b>：共 <b>{total_segments}</b> 个待生成视频片段{skipped_text}{end_stat_text}{ref_stat_text}，"
             f"总需 <b>{total_points}</b> 积分。<br/>"
             f"每批次上限为 <b>{max_pts}</b> 积分，已拆为 <b>{len(self.batches)}</b> 个批次。<br/>"
-            f"<span style='color: #0284C7;'>⚙️ <b>当前生成规则</b>：模式=<b>{default_mode_label}</b> | 尺寸=<b>{default_aspect}</b> | 模型=<b>{default_model_label}</b> | 任务间隔=<b>{task_interval}秒</b></span>"
+            f"<span style='color: #0284C7;'>⚙️ <b>当前生成规则</b>：模式=<b>{default_mode_label}</b> | 尺寸=<b>{default_aspect}</b> | 分辨率=<b>{res_summary}</b> | 模型=<b>{default_model_label}</b>{voice_stat_text} | 任务间隔=<b>{task_interval}秒</b></span>"
         )
         lbl_summary.setStyleSheet("font-size: 13px; color: #5D4037;")
         layout.addWidget(lbl_summary)
@@ -110,6 +145,52 @@ class BatchExportDialog(QDialog):
         """)
         btn_copy_all_vids.clicked.connect(lambda: self.copy_all_vids_json(btn_copy_all_vids))
         quick_bar.addWidget(btn_copy_all_vids)
+
+        btn_batch_open_vids = QPushButton("🎥 批量开 Vids")
+        self.btn_batch_open_vids = btn_batch_open_vids
+        btn_batch_open_vids.setToolTip("打开「批量打开 Google Vids 页面」对话框，一键按分组或链接列表依次启动多个浏览器分身")
+        btn_batch_open_vids.setStyleSheet("""
+            QPushButton {
+                background-color: #EA580C;
+                color: white;
+                border: none;
+                border-radius: 4px;
+                padding: 6px 10px;
+                font-size: 11px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #C2410C;
+            }
+        """)
+        btn_batch_open_vids.clicked.connect(self._open_batch_vids_dialog)
+        quick_bar.addWidget(btn_batch_open_vids)
+
+        if self.project_widget and hasattr(self.project_widget, "copy_all_workspace_projects_json"):
+            btn_copy_ws_all = QPushButton("📦 复制已勾选项目 JSON")
+            self.btn_copy_ws_all = btn_copy_ws_all
+            btn_copy_ws_all.setToolTip(
+                "将当前项目管理页下所有已勾选项目的所有未完成小任务\n"
+                "一键合并复制为一个 JSON 数组。"
+            )
+            btn_copy_ws_all.setStyleSheet("""
+                QPushButton {
+                    background-color: #7C3AED;
+                    color: white;
+                    border: none;
+                    border-radius: 4px;
+                    padding: 6px 12px;
+                    font-size: 11px;
+                    font-weight: bold;
+                }
+                QPushButton:hover {
+                    background-color: #6D28D9;
+                }
+            """)
+            btn_copy_ws_all.clicked.connect(
+                lambda: self.project_widget.copy_all_workspace_projects_json(feedback_button=btn_copy_ws_all)
+            )
+            quick_bar.addWidget(btn_copy_ws_all)
         
         btn_copy_all_end = QPushButton(f"🎬 复制全部待生成尾帧列 (共 {total_segments} 行)")
         btn_copy_all_end.setToolTip(
@@ -176,13 +257,20 @@ class BatchExportDialog(QDialog):
             widget_layout.setContentsMargins(12, 10, 12, 10)
             
             points = self.get_batch_points(batch)
-            indices_str = ", ".join(str(t["_original_index"] + 1) for t in batch)
+            indices_str = ", ".join(
+                (str(int(t["segment_no"])) if str(t.get("segment_no") or "").isdigit() else str(t.get("segment_no") or (t["_original_index"] + 1)))
+                for t in batch
+            )
             batch_end_count = sum(1 for t in batch if t.get("end_image_name"))
             end_badge = f" | 🎬 尾帧: <b>{batch_end_count}</b> 个" if batch_end_count > 0 else ""
+            batch_ref_count = sum(1 for t in batch if len(t.get("reference_images") or []) >= 2)
+            ref_badge = f" | 🧩 多参考: <b>{batch_ref_count}</b> 个" if batch_ref_count > 0 else ""
+            batch_res_summary = ConfigManager.format_resolution_summary(batch)
+            res_badge = f" | 📺 <b>{batch_res_summary}</b>" if ("360p" in batch_res_summary) else ""
             
             info_text = (
                 f"<b>第 {idx + 1} 批</b> (分镜序号: {indices_str})<br/>"
-                f"📎 包含 {len(batch)} 个分句{end_badge} | ⚡ 消耗 <b>{points}</b> 积分"
+                f"📎 包含 {len(batch)} 个分句{end_badge}{ref_badge}{res_badge} | ⚡ 消耗 <b>{points}</b> 积分"
             )
             lbl_info = QLabel(info_text)
             lbl_info.setStyleSheet("font-size: 12px; color: #5D4037;")
@@ -262,13 +350,31 @@ class BatchExportDialog(QDialog):
         pass
 
     def get_batch_points(self, batch):
+        from models.config_manager import ConfigManager
         if self.cm:
-            return sum(self.cm.get_points_for_duration(item.get("duration", item.get("_raw_duration", 6))) for item in batch)
-        points_map = {10: 15, 8: 12, 6: 10, 4: 7}
+            total = 0
+            for item in batch:
+                dur = item.get("duration", item.get("_raw_duration", 6))
+                m = item.get("model")
+                res = item.get("resolution") or item.get("_resolution_label")
+                try:
+                    total += self.cm.get_points_for_duration(dur, model=m, resolution=res)
+                except TypeError:
+                    total += self.cm.get_points_for_duration(dur, model=m)
+            return total
         total = 0
         for item in batch:
             dur = item.get("duration", item.get("_raw_duration", 6))
-            total += points_map.get(dur, 7)
+            m = item.get("model")
+            res = item.get("resolution") or item.get("_resolution_label")
+            if ConfigManager.is_free_video_model(m):
+                continue
+            if ConfigManager.is_veo_3_1_lite_ultra_model(m):
+                total += 5
+            elif ConfigManager.is_veo_3_1_lite_model(m):
+                total += 10
+            else:
+                total += ConfigManager.omni_1_2_points_for_duration(dur, resolution=res)
         return total
         
     def make_copy_callback(self, batch_idx, button):
@@ -287,6 +393,7 @@ class BatchExportDialog(QDialog):
         cleaned_batch = []
         for item in batch_data:
             c_item = {k: v for k, v in item.items() if not k.startswith("_")}
+            c_item["single_prompt"] = True
             cleaned_batch.append(c_item)
             
         try:
@@ -347,13 +454,15 @@ class BatchExportDialog(QDialog):
         tsv_lines = []
         for idx, item in enumerate(batch_data):
             orig_idx = item.get("_original_index", idx) + 1
+            seg_no = str(item.get("segment_no") or "").strip()
+            disp_no = str(int(seg_no)) if seg_no.isdigit() else (seg_no or str(orig_idx))
             first_img = item.get("image_name", "").strip()
             end_img = item.get("end_image_name", "").strip()
             dl_path = item.get("download_path", "")
-            dl_name = Path(dl_path).name if dl_path else f"{orig_idx:02d}.mp4"
+            dl_name = Path(dl_path).name if dl_path else f"{seg_no or f'{orig_idx:02d}'}.mp4"
             
             # Format matching plugin: 序号 \t 素材图/首帧-图片名 \t 尾帧图片名 \t 分镜片段名称
-            line = f"{orig_idx}\t{first_img}\t{end_img}\t{dl_name}"
+            line = f"{disp_no}\t{first_img}\t{end_img}\t{dl_name}"
             tsv_lines.append(line)
             
         tsv_text = "\n".join(tsv_lines)
@@ -390,6 +499,7 @@ class BatchExportDialog(QDialog):
         cleaned_all = []
         for item in all_tasks:
             c_item = {k: v for k, v in item.items() if not k.startswith("_")}
+            c_item["single_prompt"] = True
             if "_raw_duration" in item:
                 c_item["duration"] = item["_raw_duration"]
             cleaned_all.append(c_item)
@@ -430,6 +540,22 @@ class BatchExportDialog(QDialog):
         all_tasks = [task for batch in self.batches for task in batch]
         self.copy_tsv_table(all_tasks, button, desc="全部")
 
+    def _open_batch_vids_dialog(self):
+        mw = self.project_widget.window() if self.project_widget is not None else self.parent()
+        bm_tab = None
+        if mw is not None:
+            if hasattr(mw, "_ensure_tab_loaded"):
+                bm_tab = mw._ensure_tab_loaded("browser_manager")
+            elif hasattr(mw, "_get_loaded_tab"):
+                bm_tab = mw._get_loaded_tab("browser_manager")
+            else:
+                bm_tab = getattr(mw, "browser_manager_tab", None)
+        if bm_tab is not None and hasattr(bm_tab, "open_batch_vids_dialog"):
+            bm_tab.open_batch_vids_dialog(parent=self)
+            return
+        from PyQt6.QtWidgets import QMessageBox
+        QMessageBox.information(self, "提示", "请先在左侧切换至「浏览器管理」添加或选择浏览器分身。")
+
     def make_copy_images_callback(self, batch_idx, button):
         return lambda: self.copy_image_paths(batch_idx, button)
 
@@ -447,6 +573,11 @@ class BatchExportDialog(QDialog):
             if img and img not in seen:
                 seen.add(img)
                 unique_images.append(img)
+            for rf in (item.get("reference_images") or []):
+                rn = (rf.get("name") or rf.get("displayName") or Path(rf.get("local_image_path") or "").name).strip() if isinstance(rf, dict) else Path(str(rf)).name.strip()
+                if rn and rn not in seen:
+                    seen.add(rn)
+                    unique_images.append(rn)
             # Also include end_image_name if present
             end_img = item.get("end_image_name", "").strip()
             if end_img and end_img not in seen:

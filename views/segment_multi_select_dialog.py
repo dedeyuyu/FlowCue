@@ -37,23 +37,33 @@ import uuid
 IMG_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
 
-def _load_qpixmap_fast(img_path: str, cache: dict) -> QPixmap:
-    """带内存缓存的 QPixmap 加载器（兼容 WebP/PNG/JPG）"""
+def _load_qpixmap_fast(img_path: str, cache: dict, max_dim: int = 512) -> QPixmap:
+    """带内存缓存的缩略图加载器（优先走 thumb_cache 三级缩放缓存，避免解码 2K/4K 原图）。"""
     if not img_path:
         return QPixmap()
     try:
         st = os.stat(img_path)
-        key = (img_path, st.st_mtime_ns, st.st_size)
+        key = (img_path, st.st_mtime_ns, st.st_size, max_dim)
     except Exception:
         return QPixmap()
     if key in cache:
         return cache[key]
 
-    pm = QPixmap(img_path)
+    pm = QPixmap()
+    try:
+        from services.thumb_cache import load_scaled_pixmap_cached
+        pm = load_scaled_pixmap_cached(img_path, max_dim, max_dim)
+    except Exception:
+        pm = QPixmap()
+    if pm.isNull():
+        pm = QPixmap(img_path)
+        if not pm.isNull() and (pm.width() > max_dim or pm.height() > max_dim):
+            pm = pm.scaled(max_dim, max_dim, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
     if pm.isNull():
         try:
             from PIL import Image
             with Image.open(img_path) as pil_img:
+                pil_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
                 rgba = pil_img.convert("RGBA")
                 w, h = rgba.size
                 qimg = QImage(rgba.tobytes("raw", "RGBA"), w, h, QImage.Format.Format_RGBA8888).copy()
@@ -113,12 +123,12 @@ class ResourceImageCard(QFrame):
         bottom_row.addWidget(lbl_name)
         bottom_row.addStretch()
 
-        badge = QLabel(f"{usage_count}句")
-        badge.setStyleSheet(
+        self._badge_lbl = QLabel(f"{usage_count}句")
+        self._badge_lbl.setStyleSheet(
             "font-size: 10px; font-weight: bold; padding: 1px 5px; border-radius: 3px; border: none; "
             + ("background: #DBEAFE; color: #1D4ED8;" if usage_count > 0 else "background: #F1F5F9; color: #64748B;")
         )
-        bottom_row.addWidget(badge)
+        bottom_row.addWidget(self._badge_lbl)
         lay.addLayout(bottom_row)
 
         self.setStyleSheet("""
@@ -132,6 +142,22 @@ class ResourceImageCard(QFrame):
                 border: 2px solid #2563EB;
             }
         """)
+
+    def set_usage_count(self, usage_count: int) -> None:
+        cnt = max(0, int(usage_count or 0))
+        if cnt == self.usage_count:
+            return
+        self.usage_count = cnt
+        self._badge_lbl.setText(f"{cnt}句")
+        self._badge_lbl.setStyleSheet(
+            "font-size: 10px; font-weight: bold; padding: 1px 5px; border-radius: 3px; border: none; "
+            + ("background: #DBEAFE; color: #1D4ED8;" if cnt > 0 else "background: #F1F5F9; color: #64748B;")
+        )
+        self.setToolTip(
+            f"🖼️ 资源图: {self.image_name}\n"
+            f"📊 当前被 {cnt} 个断句使用\n"
+            f"💡 先在下方多选断句图片，再点击此资源图即可一键批量更换！"
+        )
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -593,13 +619,12 @@ class SegmentCardGridViewport(QWidget):
                 painter.setBrush(QBrush(QColor("#0F172A")))
                 painter.drawRoundedRect(img_rect, 6, 6)
 
-                pm = self.dialog.get_segment_pixmap(idx, seg)
-                if not pm.isNull():
-                    scaled = pm.scaled(
-                        img_rect.size(),
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation
-                    )
+                scaled = self.dialog.get_scaled_card_pixmap(
+                    (seg.get("image_name") or "").strip(),
+                    img_rect.width(),
+                    img_rect.height(),
+                )
+                if not scaled.isNull():
                     px = img_rect.left() + (img_rect.width() - scaled.width()) // 2
                     py = img_rect.top() + (img_rect.height() - scaled.height()) // 2
                     painter.drawPixmap(px, py, scaled)
@@ -653,13 +678,12 @@ class SegmentCardGridViewport(QWidget):
                 painter.setBrush(QBrush(QColor("#0F172A")))
                 painter.drawRoundedRect(start_rect, 6, 6)
 
-                pm_start = self.dialog.get_segment_pixmap(idx, seg)
-                if not pm_start.isNull():
-                    scaled_s = pm_start.scaled(
-                        start_rect.adjusted(2, 2, -2, -2).size(),
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation
-                    )
+                scaled_s = self.dialog.get_scaled_card_pixmap(
+                    (seg.get("image_name") or "").strip(),
+                    max(1, start_rect.width() - 4),
+                    max(1, start_rect.height() - 4),
+                )
+                if not scaled_s.isNull():
                     px = start_rect.left() + (start_rect.width() - scaled_s.width()) // 2
                     py = start_rect.top() + (start_rect.height() - scaled_s.height()) // 2
                     painter.drawPixmap(px, py, scaled_s)
@@ -705,8 +729,12 @@ class SegmentCardGridViewport(QWidget):
 
                 # [C] 下板块：尾帧 (End Frame) — 默认不自动分配，留空由用户手动选择
                 end_name = (seg.get("end_image_name") or "").strip()
-                pm_end = self.dialog.get_segment_end_pixmap(idx, seg) if end_name else QPixmap()
-                has_end = bool(end_name and not pm_end.isNull())
+                scaled_e = self.dialog.get_scaled_card_pixmap(
+                    end_name,
+                    max(1, end_rect.width() - 4),
+                    max(1, end_rect.height() - 4),
+                ) if end_name else QPixmap()
+                has_end = bool(end_name and not scaled_e.isNull())
 
                 if is_end_sel:
                     e_pen = QPen(QColor("#7C3AED"), 3, Qt.PenStyle.SolidLine)
@@ -722,11 +750,6 @@ class SegmentCardGridViewport(QWidget):
                 painter.drawRoundedRect(end_rect, 6, 6)
 
                 if has_end:
-                    scaled_e = pm_end.scaled(
-                        end_rect.adjusted(2, 2, -2, -2).size(),
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation
-                    )
                     epx = end_rect.left() + (end_rect.width() - scaled_e.width()) // 2
                     epy = end_rect.top() + (end_rect.height() - scaled_e.height()) // 2
                     painter.drawPixmap(epx, epy, scaled_e)
@@ -828,11 +851,38 @@ class SegmentCardGridViewport(QWidget):
             painter.drawRect(box)
 
 
+class _ReorderablePresetListWidget(QListWidget):
+    """支持鼠标上下拖拽重排的组合内预设列表（仅展示已选入该组合夹的预设）。"""
+
+    order_changed = pyqtSignal()
+    remove_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+    def dropEvent(self, event):
+        super().dropEvent(event)
+        self.order_changed.emit()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            self.remove_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class PresetGroupAndColorDialog(QDialog):
     """
     📦 预设组合与专属浅色管理弹窗：
-    - Tab 1: 📦 运镜预设组合（创建/删除运镜组合，勾选哪些运镜放入组合，支持上下调整顺序，同一运镜可出现在多个组合中）
-    - Tab 2: 📦 模板预设组合（创建/删除模板组合，勾选哪些模板放入组合，支持上下调整顺序，同一模板可出现在多个组合中）
+    - Tab 1: 📦 运镜预设组合（左：组合列表 | 中：可选运镜库(可搜索) | 右：当前组合夹(仅显示已选，支持上下拖拽排序)）
+    - Tab 2: 📦 模板预设组合（左：组合列表 | 中：可选模板库(可搜索) | 右：当前组合夹(仅显示已选，支持上下拖拽排序)）
     - Tab 3: 🎨 预设专属浅色设置（为任意运镜或提示词模板指定浅色卡片颜色；未指定颜色时默认使用浅粉红色 #FCE7F3）
     """
 
@@ -840,8 +890,8 @@ class PresetGroupAndColorDialog(QDialog):
         super().__init__(parent)
         self.tm = template_manager
         self.on_changed_callback = on_changed_callback
-        self.setWindowTitle("📦 预设组合与卡片专属浅色设置 (模板组合 · 运镜组合 · 预设颜色)")
-        self.resize(960, 620)
+        self.setWindowTitle("📦 预设组合与卡片专属浅色设置 (选入组合夹 · 拖拽排序 · 预设颜色)")
+        self.resize(1140, 660)
         self.setStyleSheet("""
             QDialog { background-color: #FAF6F0; color: #334155; font-family: "Microsoft YaHei", sans-serif; }
             QLabel { font-size: 13px; color: #334155; font-weight: bold; }
@@ -869,6 +919,7 @@ class PresetGroupAndColorDialog(QDialog):
                 background-color: #FFFDF9; color: #1E40AF; border: 1px solid #CBD5E1; border-bottom-color: #FFFDF9;
             }
         """)
+        self._group_ui = {}
         self._init_ui()
         self.tabs.setCurrentIndex(initial_tab)
 
@@ -885,7 +936,7 @@ class PresetGroupAndColorDialog(QDialog):
 
         lbl_banner = QLabel(
             "💡 使用说明：\n"
-            "1️⃣ 【预设组合】：模板组合与运镜组合分开管理。您可创建多个组合，勾选任意预设加入组合并调整顺序（同一预设可出现在多个组合中）。多选任务卡片后选择组合，即可按顺序平均分配！\n"
+            "1️⃣ 【选入组合夹与拖拽排序】：在中间【可选预设库】勾选/双击预设加入右侧【当前组合夹】；右侧夹子内【仅显示已选中的预设】，直接用鼠标按住上下拖拽（或点击上移/下移）即可排好分配顺序！\n"
             "2️⃣ 【卡片浅色】：遵循任务统一模板/统一运镜的卡片无额外颜色；当单个任务卡片选择了单独的预设时，卡片会变为该预设指定的浅色（未指定颜色的预设默认显示为「浅粉红色」）。"
         )
         lbl_banner.setWordWrap(True)
@@ -919,414 +970,417 @@ class PresetGroupAndColorDialog(QDialog):
         c_info = get_preset_color_info(ck)
         return f"[{c_info['label']}]  {name}"
 
-    # ───────────────────────────────────────────────────────────────────────
-    # Tab 1: 运镜预设组合
-    # ───────────────────────────────────────────────────────────────────────
-    def _init_motion_groups_tab(self):
+    def _build_group_tab(self, is_motion: bool) -> QWidget:
+        kind_label = "运镜" if is_motion else "模板"
+        unit_label = "运镜" if is_motion else "模板"
+
         tab = QWidget()
         lay = QHBoxLayout(tab)
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # Left: Motion group list
+        # Pane 1: Group list
         left_w = QWidget()
         left_l = QVBoxLayout(left_w)
         left_l.setContentsMargins(4, 4, 4, 4)
-        left_l.addWidget(QLabel("📦 已创建的运镜组合:"))
+        left_l.addWidget(QLabel(f"📦 已创建的{kind_label}组合:"))
 
-        self.list_mot_groups = QListWidget()
-        self.list_mot_groups.currentRowChanged.connect(self._on_mot_group_selected)
-        left_l.addWidget(self.list_mot_groups, 1)
+        list_groups = QListWidget()
+        list_groups.currentRowChanged.connect(lambda r, m=is_motion: self._on_group_selected(m, r))
+        left_l.addWidget(list_groups, 1)
 
         btn_row = QHBoxLayout()
-        btn_add = QPushButton("＋ 新建运镜组合")
-        btn_add.setStyleSheet("background-color: #059669; color: white;")
-        btn_add.clicked.connect(self._create_mot_group)
-        btn_del = QPushButton("🗑️ 删除组合")
-        btn_del.setStyleSheet("background-color: #EF4444; color: white;")
-        btn_del.clicked.connect(self._delete_mot_group)
-        btn_row.addWidget(btn_add)
-        btn_row.addWidget(btn_del)
+        btn_add_grp = QPushButton(f"＋ 新建{kind_label}组合")
+        btn_add_grp.setStyleSheet("background-color: #059669; color: white;")
+        btn_add_grp.clicked.connect(lambda _=False, m=is_motion: self._create_group(m))
+        btn_del_grp = QPushButton("🗑️ 删除组合")
+        btn_del_grp.setStyleSheet("background-color: #EF4444; color: white;")
+        btn_del_grp.clicked.connect(lambda _=False, m=is_motion: self._delete_group(m))
+        btn_row.addWidget(btn_add_grp)
+        btn_row.addWidget(btn_del_grp)
         left_l.addLayout(btn_row)
         splitter.addWidget(left_w)
 
-        # Right: Presets in current motion group
+        # Pane 2: Available preset library (filtered, excludes items already in group folder)
+        mid_w = QWidget()
+        mid_l = QVBoxLayout(mid_w)
+        mid_l.setContentsMargins(4, 4, 4, 4)
+        mid_l.setSpacing(6)
+        mid_l.addWidget(QLabel(f"📚 可选{kind_label}库（双击或选中后点下方按钮加入组合夹）:"))
+
+        txt_search = QLineEdit()
+        txt_search.setPlaceholderText(f"🔍 搜索{kind_label}名称...")
+        txt_search.setClearButtonEnabled(True)
+        txt_search.textChanged.connect(lambda _t, m=is_motion: self._refresh_available_list(m))
+        mid_l.addWidget(txt_search)
+
+        list_available = QListWidget()
+        list_available.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        list_available.itemDoubleClicked.connect(lambda it, m=is_motion: self._add_selected_to_group(m, specific_item=it))
+        mid_l.addWidget(list_available, 1)
+
+        btn_add_to_folder = QPushButton("➕ 将选中项加入右侧组合夹 ➔")
+        btn_add_to_folder.setStyleSheet("background-color: #2563EB; color: white; padding: 7px 12px;")
+        btn_add_to_folder.clicked.connect(lambda _=False, m=is_motion: self._add_selected_to_group(m))
+        mid_l.addWidget(btn_add_to_folder)
+        splitter.addWidget(mid_w)
+
+        # Pane 3: Selected presets inside this group folder (ONLY chosen items, drag & drop reorderable)
         right_w = QWidget()
         right_l = QVBoxLayout(right_w)
         right_l.setContentsMargins(4, 4, 4, 4)
+        right_l.setSpacing(6)
 
         name_row = QHBoxLayout()
         name_row.addWidget(QLabel("组合名称:"))
-        self.txt_mot_group_name = QLineEdit()
-        self.txt_mot_group_name.setPlaceholderText("输入运镜组合名称（如：推进+拉远交替组合）")
-        self.txt_mot_group_name.editingFinished.connect(self._on_mot_group_name_edited)
-        name_row.addWidget(self.txt_mot_group_name, 1)
+        txt_group_name = QLineEdit()
+        placeholder = "输入运镜组合名称（如：推进+拉远交替组合）" if is_motion else "输入模板组合名称（如：多动作交替模板组合）"
+        txt_group_name.setPlaceholderText(placeholder)
+        txt_group_name.editingFinished.connect(lambda m=is_motion: self._on_group_name_edited(m))
+        name_row.addWidget(txt_group_name, 1)
         right_l.addLayout(name_row)
 
         hdr_row = QHBoxLayout()
-        hdr_row.addWidget(QLabel("☑️ 勾选要放入该组合的运镜预设（按列表从上到下的顺序平均分配）:"))
+        hdr_row.addWidget(QLabel(f"📂 组合夹内的{unit_label}（仅显示已选 · 鼠标上下拖拽可排序）:"))
         hdr_row.addStretch()
-        btn_up = QPushButton("⬆️ 上移顺序")
+
+        btn_remove = QPushButton("⬅ 移出选中")
+        btn_remove.setStyleSheet("background-color: #EF4444; color: white; padding: 4px 10px;")
+        btn_remove.setToolTip("将选中预设移出当前组合夹（放回中间可选库）")
+        btn_remove.clicked.connect(lambda _=False, m=is_motion: self._remove_selected_from_group(m))
+
+        btn_up = QPushButton("⬆️ 上移")
         btn_up.setStyleSheet("background-color: #64748B; color: white; padding: 4px 10px;")
-        btn_up.clicked.connect(lambda: self._move_group_preset_item(self.list_mot_group_presets, -1, is_motion=True))
-        btn_down = QPushButton("⬇️ 下移顺序")
+
+        btn_down = QPushButton("⬇️ 下移")
         btn_down.setStyleSheet("background-color: #64748B; color: white; padding: 4px 10px;")
-        btn_down.clicked.connect(lambda: self._move_group_preset_item(self.list_mot_group_presets, 1, is_motion=True))
+
+        btn_clear = QPushButton("🧹 清空夹子")
+        btn_clear.setStyleSheet("background-color: #94A3B8; color: white; padding: 4px 10px;")
+        btn_clear.setToolTip("移出当前组合夹内的全部预设")
+        btn_clear.clicked.connect(lambda _=False, m=is_motion: self._remove_selected_from_group(m, clear_all=True))
+
+        hdr_row.addWidget(btn_remove)
         hdr_row.addWidget(btn_up)
         hdr_row.addWidget(btn_down)
+        hdr_row.addWidget(btn_clear)
         right_l.addLayout(hdr_row)
 
-        self.list_mot_group_presets = QListWidget()
-        self.list_mot_group_presets.itemChanged.connect(self._on_mot_group_preset_checked)
-        right_l.addWidget(self.list_mot_group_presets, 1)
+        list_folder = _ReorderablePresetListWidget()
+        list_folder.setToolTip("按住鼠标左键上下拖拽即可自由调整分配顺序；双击或按 Delete 键可移出组合夹")
+        list_folder.order_changed.connect(lambda m=is_motion: self._sync_current_group_presets(m))
+        list_folder.remove_requested.connect(lambda m=is_motion: self._remove_selected_from_group(m))
+        list_folder.itemDoubleClicked.connect(lambda it, m=is_motion: self._remove_selected_from_group(m, specific_item=it))
+        right_l.addWidget(list_folder, 1)
 
-        self.lbl_mot_group_preview = QLabel("当前组合顺序预览：暂无")
-        self.lbl_mot_group_preview.setWordWrap(True)
-        self.lbl_mot_group_preview.setStyleSheet(
+        btn_up.clicked.connect(lambda _=False, lw=list_folder, m=is_motion: self._move_group_preset_item(lw, -1, is_motion=m))
+        btn_down.clicked.connect(lambda _=False, lw=list_folder, m=is_motion: self._move_group_preset_item(lw, 1, is_motion=m))
+
+        lbl_preview = QLabel("当前组合顺序预览：暂无")
+        lbl_preview.setWordWrap(True)
+        lbl_preview.setStyleSheet(
             "background-color: #F0FDF4; color: #166534; border: 1px solid #BBF7D0; "
             "border-radius: 5px; padding: 6px 10px; font-size: 12px;"
         )
-        right_l.addWidget(self.lbl_mot_group_preview)
+        right_l.addWidget(lbl_preview)
 
         splitter.addWidget(right_w)
-        splitter.setSizes([300, 620])
+        splitter.setSizes([250, 380, 480])
         lay.addWidget(splitter)
+
+        self._group_ui[is_motion] = {
+            "list_groups": list_groups,
+            "txt_name": txt_group_name,
+            "txt_search": txt_search,
+            "list_available": list_available,
+            "list_folder": list_folder,
+            "btn_add": btn_add_to_folder,
+            "btn_remove": btn_remove,
+            "btn_up": btn_up,
+            "btn_down": btn_down,
+            "btn_clear": btn_clear,
+            "lbl_preview": lbl_preview,
+            "kind_label": kind_label,
+            "unit_label": unit_label,
+        }
+        return tab
+
+    def _get_groups_data(self, is_motion: bool):
+        if not self.tm:
+            return [], lambda _pid: None, lambda: None, lambda: None, "mgrp"
+        if is_motion:
+            return self.tm.motion_groups, self.tm.get_motion, (lambda: self.tm.motions), self.tm.save_motion_groups, "mgrp"
+        return self.tm.template_groups, self.tm.get_template, (lambda: self.tm.templates), self.tm.save_template_groups, "tgrp"
+
+    def _init_motion_groups_tab(self):
+        tab = self._build_group_tab(is_motion=True)
+        ui = self._group_ui[True]
+        self.list_mot_groups = ui["list_groups"]
+        self.txt_mot_group_name = ui["txt_name"]
+        self.txt_mot_avail_search = ui["txt_search"]
+        self.list_mot_available = ui["list_available"]
+        self.list_mot_group_presets = ui["list_folder"]
+        self.lbl_mot_group_preview = ui["lbl_preview"]
         self.tabs.addTab(tab, "📦 运镜预设组合")
 
-    def _reload_motion_groups_ui(self, select_group_id: str = None):
-        if not self.tm:
-            return
-        self.list_mot_groups.blockSignals(True)
-        self.list_mot_groups.clear()
-        sel_row = 0
-        for i, g in enumerate(self.tm.motion_groups):
-            cnt = len([pid for pid in g.get("preset_ids", []) if self.tm.get_motion(pid)])
-            it = QListWidgetItem(f"📦 {g.get('name', '未命名组合')} ({cnt} 个运镜)")
-            it.setData(Qt.ItemDataRole.UserRole, g["id"])
-            self.list_mot_groups.addItem(it)
-            if select_group_id and g["id"] == select_group_id:
-                sel_row = i
-        self.list_mot_groups.blockSignals(False)
-
-        if self.list_mot_groups.count() > 0:
-            self.list_mot_groups.setCurrentRow(sel_row)
-            self._on_mot_group_selected(sel_row)
-        else:
-            self._on_mot_group_selected(-1)
-
-    def _on_mot_group_selected(self, row: int):
-        self.list_mot_group_presets.blockSignals(True)
-        self.list_mot_group_presets.clear()
-        if row < 0 or row >= self.list_mot_groups.count() or not self.tm:
-            self.txt_mot_group_name.clear()
-            self.txt_mot_group_name.setEnabled(False)
-            self.list_mot_group_presets.setEnabled(False)
-            self.lbl_mot_group_preview.setText("💡 请先点击左侧「＋ 新建运镜组合」创建一个运镜组合。")
-            self.list_mot_group_presets.blockSignals(False)
-            return
-
-        self.txt_mot_group_name.setEnabled(True)
-        self.list_mot_group_presets.setEnabled(True)
-        gid = self.list_mot_groups.item(row).data(Qt.ItemDataRole.UserRole)
-        grp = self.tm.get_motion_group(gid)
-        if not grp:
-            self.list_mot_group_presets.blockSignals(False)
-            return
-
-        self.txt_mot_group_name.setText(grp.get("name", ""))
-        selected_ids = [pid for pid in grp.get("preset_ids", []) if self.tm.get_motion(pid)]
-        selected_set = set(selected_ids)
-
-        # 先按组合内已保存的顺序排列已勾选的预设，再列出未勾选的预设
-        ordered_motions = []
-        for pid in selected_ids:
-            m = self.tm.get_motion(pid)
-            if m:
-                ordered_motions.append((m, True))
-        for m in self.tm.motions:
-            if m["id"] not in selected_set:
-                ordered_motions.append((m, False))
-
-        for m, is_checked in ordered_motions:
-            it = QListWidgetItem(self._format_preset_label_with_color(m))
-            it.setData(Qt.ItemDataRole.UserRole, m["id"])
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
-            c_info = get_preset_color_info((m.get("color") or "").strip())
-            it.setBackground(QBrush(QColor(c_info["bg"])))
-            it.setForeground(QBrush(QColor(c_info["tag_fg"])))
-            self.list_mot_group_presets.addItem(it)
-
-        self.list_mot_group_presets.blockSignals(False)
-        self._update_mot_group_preview(grp)
-
-    def _update_mot_group_preview(self, grp: dict):
-        names = []
-        for pid in grp.get("preset_ids", []):
-            m = self.tm.get_motion(pid)
-            if m:
-                names.append(m["name"])
-        if names:
-            seq_str = "  ➔  ".join(f"【{i + 1}. {n}】" for i, n in enumerate(names))
-            self.lbl_mot_group_preview.setText(f"✅ 当前组合分配顺序（共 {len(names)} 个运镜）：\n{seq_str}")
-        else:
-            self.lbl_mot_group_preview.setText("⚠️ 当前组合尚未勾选任何运镜预设，请在上方列表中勾选要加入组合的运镜。")
-
-    def _create_mot_group(self):
-        if not self.tm:
-            return
-        name, ok = QInputDialog.getText(self, "新建运镜预设组合", "请输入运镜组合名称：")
-        if not ok or not name.strip():
-            return
-        new_grp = {
-            "id": f"mgrp_{uuid.uuid4().hex[:8]}",
-            "name": name.strip(),
-            "preset_ids": []
-        }
-        self.tm.motion_groups.append(new_grp)
-        self.tm.save_motion_groups()
-        self._reload_motion_groups_ui(select_group_id=new_grp["id"])
-        self._notify_changed()
-
-    def _delete_mot_group(self):
-        row = self.list_mot_groups.currentRow()
-        if row < 0 or not self.tm:
-            return
-        gid = self.list_mot_groups.item(row).data(Qt.ItemDataRole.UserRole)
-        grp = self.tm.get_motion_group(gid)
-        gname = grp.get("name", "") if grp else ""
-        reply = QMessageBox.question(
-            self, "确认删除运镜组合",
-            f"确定要删除运镜组合【{gname}】吗？\n（仅删除组合关系，不会删除里面的运镜预设本身）",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self.tm.motion_groups = [g for g in self.tm.motion_groups if g.get("id") != gid]
-            self.tm.save_motion_groups()
-            self._reload_motion_groups_ui()
-            self._notify_changed()
-
-    def _on_mot_group_name_edited(self):
-        row = self.list_mot_groups.currentRow()
-        if row < 0 or not self.tm:
-            return
-        new_name = self.txt_mot_group_name.text().strip()
-        if not new_name:
-            return
-        gid = self.list_mot_groups.item(row).data(Qt.ItemDataRole.UserRole)
-        grp = self.tm.get_motion_group(gid)
-        if grp:
-            grp["name"] = new_name
-            self.tm.save_motion_groups()
-            cnt = len([pid for pid in grp.get("preset_ids", []) if self.tm.get_motion(pid)])
-            self.list_mot_groups.item(row).setText(f"📦 {new_name} ({cnt} 个运镜)")
-            self._notify_changed()
-
-    def _on_mot_group_preset_checked(self, _item):
-        self._sync_current_group_presets(is_motion=True)
-
-    # ───────────────────────────────────────────────────────────────────────
-    # Tab 2: 模板预设组合
-    # ───────────────────────────────────────────────────────────────────────
     def _init_template_groups_tab(self):
-        tab = QWidget()
-        lay = QHBoxLayout(tab)
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-
-        # Left: Template group list
-        left_w = QWidget()
-        left_l = QVBoxLayout(left_w)
-        left_l.setContentsMargins(4, 4, 4, 4)
-        left_l.addWidget(QLabel("📦 已创建的模板组合:"))
-
-        self.list_tpl_groups = QListWidget()
-        self.list_tpl_groups.currentRowChanged.connect(self._on_tpl_group_selected)
-        left_l.addWidget(self.list_tpl_groups, 1)
-
-        btn_row = QHBoxLayout()
-        btn_add = QPushButton("＋ 新建模板组合")
-        btn_add.setStyleSheet("background-color: #059669; color: white;")
-        btn_add.clicked.connect(self._create_tpl_group)
-        btn_del = QPushButton("🗑️ 删除组合")
-        btn_del.setStyleSheet("background-color: #EF4444; color: white;")
-        btn_del.clicked.connect(self._delete_tpl_group)
-        btn_row.addWidget(btn_add)
-        btn_row.addWidget(btn_del)
-        left_l.addLayout(btn_row)
-        splitter.addWidget(left_w)
-
-        # Right: Presets in current template group
-        right_w = QWidget()
-        right_l = QVBoxLayout(right_w)
-        right_l.setContentsMargins(4, 4, 4, 4)
-
-        name_row = QHBoxLayout()
-        name_row.addWidget(QLabel("组合名称:"))
-        self.txt_tpl_group_name = QLineEdit()
-        self.txt_tpl_group_name.setPlaceholderText("输入模板组合名称（如：多动作交替模板组合）")
-        self.txt_tpl_group_name.editingFinished.connect(self._on_tpl_group_name_edited)
-        name_row.addWidget(self.txt_tpl_group_name, 1)
-        right_l.addLayout(name_row)
-
-        hdr_row = QHBoxLayout()
-        hdr_row.addWidget(QLabel("☑️ 勾选要放入该组合的提示词模板（按列表从上到下的顺序平均分配）:"))
-        hdr_row.addStretch()
-        btn_up = QPushButton("⬆️ 上移顺序")
-        btn_up.setStyleSheet("background-color: #64748B; color: white; padding: 4px 10px;")
-        btn_up.clicked.connect(lambda: self._move_group_preset_item(self.list_tpl_group_presets, -1, is_motion=False))
-        btn_down = QPushButton("⬇️ 下移顺序")
-        btn_down.setStyleSheet("background-color: #64748B; color: white; padding: 4px 10px;")
-        btn_down.clicked.connect(lambda: self._move_group_preset_item(self.list_tpl_group_presets, 1, is_motion=False))
-        hdr_row.addWidget(btn_up)
-        hdr_row.addWidget(btn_down)
-        right_l.addLayout(hdr_row)
-
-        self.list_tpl_group_presets = QListWidget()
-        self.list_tpl_group_presets.itemChanged.connect(self._on_tpl_group_preset_checked)
-        right_l.addWidget(self.list_tpl_group_presets, 1)
-
-        self.lbl_tpl_group_preview = QLabel("当前组合顺序预览：暂无")
-        self.lbl_tpl_group_preview.setWordWrap(True)
-        self.lbl_tpl_group_preview.setStyleSheet(
-            "background-color: #F0FDF4; color: #166534; border: 1px solid #BBF7D0; "
-            "border-radius: 5px; padding: 6px 10px; font-size: 12px;"
-        )
-        right_l.addWidget(self.lbl_tpl_group_preview)
-
-        splitter.addWidget(right_w)
-        splitter.setSizes([300, 620])
-        lay.addWidget(splitter)
+        tab = self._build_group_tab(is_motion=False)
+        ui = self._group_ui[False]
+        self.list_tpl_groups = ui["list_groups"]
+        self.txt_tpl_group_name = ui["txt_name"]
+        self.txt_tpl_avail_search = ui["txt_search"]
+        self.list_tpl_available = ui["list_available"]
+        self.list_tpl_group_presets = ui["list_folder"]
+        self.lbl_tpl_group_preview = ui["lbl_preview"]
         self.tabs.addTab(tab, "📦 模板预设组合")
 
-    def _reload_template_groups_ui(self, select_group_id: str = None):
+    def _reload_groups_ui(self, is_motion: bool, select_group_id: str = None):
         if not self.tm:
             return
-        self.list_tpl_groups.blockSignals(True)
-        self.list_tpl_groups.clear()
+        ui = self._group_ui[is_motion]
+        groups, getter, _all_fn, _saver, _prefix = self._get_groups_data(is_motion)
+        unit = ui["unit_label"]
+        lw = ui["list_groups"]
+
+        lw.blockSignals(True)
+        lw.clear()
         sel_row = 0
-        for i, g in enumerate(self.tm.template_groups):
-            cnt = len([pid for pid in g.get("preset_ids", []) if self.tm.get_template(pid)])
-            it = QListWidgetItem(f"📦 {g.get('name', '未命名组合')} ({cnt} 个模板)")
+        for i, g in enumerate(groups):
+            cnt = len([pid for pid in g.get("preset_ids", []) if getter(pid)])
+            it = QListWidgetItem(f"📦 {g.get('name', '未命名组合')} ({cnt} 个{unit})")
             it.setData(Qt.ItemDataRole.UserRole, g["id"])
-            self.list_tpl_groups.addItem(it)
+            lw.addItem(it)
             if select_group_id and g["id"] == select_group_id:
                 sel_row = i
-        self.list_tpl_groups.blockSignals(False)
+        lw.blockSignals(False)
 
-        if self.list_tpl_groups.count() > 0:
-            self.list_tpl_groups.setCurrentRow(sel_row)
-            self._on_tpl_group_selected(sel_row)
+        if lw.count() > 0:
+            lw.setCurrentRow(sel_row)
+            self._on_group_selected(is_motion, sel_row)
         else:
-            self._on_tpl_group_selected(-1)
+            self._on_group_selected(is_motion, -1)
 
-    def _on_tpl_group_selected(self, row: int):
-        self.list_tpl_group_presets.blockSignals(True)
-        self.list_tpl_group_presets.clear()
-        if row < 0 or row >= self.list_tpl_groups.count() or not self.tm:
-            self.txt_tpl_group_name.clear()
-            self.txt_tpl_group_name.setEnabled(False)
-            self.list_tpl_group_presets.setEnabled(False)
-            self.lbl_tpl_group_preview.setText("💡 请先点击左侧「＋ 新建模板组合」创建一个模板组合。")
-            self.list_tpl_group_presets.blockSignals(False)
+    def _reload_motion_groups_ui(self, select_group_id: str = None):
+        self._reload_groups_ui(True, select_group_id)
+
+    def _reload_template_groups_ui(self, select_group_id: str = None):
+        self._reload_groups_ui(False, select_group_id)
+
+    def _current_group(self, is_motion: bool):
+        ui = self._group_ui[is_motion]
+        row = ui["list_groups"].currentRow()
+        if row < 0 or not self.tm:
+            return None, row
+        gid = ui["list_groups"].item(row).data(Qt.ItemDataRole.UserRole)
+        groups, _getter, _all_fn, _saver, _prefix = self._get_groups_data(is_motion)
+        grp = next((g for g in groups if g.get("id") == gid), None)
+        return grp, row
+
+    def _on_group_selected(self, is_motion: bool, row: int):
+        ui = self._group_ui[is_motion]
+        kind = ui["kind_label"]
+        list_folder = ui["list_folder"]
+        list_avail = ui["list_available"]
+        txt_name = ui["txt_name"]
+
+        list_folder.blockSignals(True)
+        list_folder.clear()
+
+        if row < 0 or row >= ui["list_groups"].count() or not self.tm:
+            txt_name.clear()
+            for w in (txt_name, list_folder, list_avail, ui["txt_search"], ui["btn_add"], ui["btn_remove"], ui["btn_up"], ui["btn_down"], ui["btn_clear"]):
+                w.setEnabled(False)
+            list_avail.clear()
+            ui["lbl_preview"].setText(f"💡 请先点击左侧「＋ 新建{kind}组合」创建一个{kind}组合。")
+            list_folder.blockSignals(False)
             return
 
-        self.txt_tpl_group_name.setEnabled(True)
-        self.list_tpl_group_presets.setEnabled(True)
-        gid = self.list_tpl_groups.item(row).data(Qt.ItemDataRole.UserRole)
-        grp = self.tm.get_template_group(gid)
+        for w in (txt_name, list_folder, list_avail, ui["txt_search"], ui["btn_add"], ui["btn_remove"], ui["btn_up"], ui["btn_down"], ui["btn_clear"]):
+            w.setEnabled(True)
+
+        gid = ui["list_groups"].item(row).data(Qt.ItemDataRole.UserRole)
+        groups, getter, _all_fn, _saver, _prefix = self._get_groups_data(is_motion)
+        grp = next((g for g in groups if g.get("id") == gid), None)
         if not grp:
-            self.list_tpl_group_presets.blockSignals(False)
+            list_folder.blockSignals(False)
             return
 
-        self.txt_tpl_group_name.setText(grp.get("name", ""))
-        selected_ids = [pid for pid in grp.get("preset_ids", []) if self.tm.get_template(pid)]
-        selected_set = set(selected_ids)
+        txt_name.setText(grp.get("name", ""))
+        selected_ids = [pid for pid in grp.get("preset_ids", []) if getter(pid)]
 
-        ordered_tpls = []
-        for pid in selected_ids:
-            t = self.tm.get_template(pid)
-            if t:
-                ordered_tpls.append((t, True))
-        for t in self.tm.templates:
-            if t["id"] not in selected_set:
-                ordered_tpls.append((t, False))
-
-        for t, is_checked in ordered_tpls:
-            it = QListWidgetItem(self._format_preset_label_with_color(t))
-            it.setData(Qt.ItemDataRole.UserRole, t["id"])
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
-            c_info = get_preset_color_info((t.get("color") or "").strip())
+        for seq_idx, pid in enumerate(selected_ids):
+            preset = getter(pid)
+            if not preset:
+                continue
+            it = QListWidgetItem(f"{seq_idx + 1}. {self._format_preset_label_with_color(preset)}")
+            it.setData(Qt.ItemDataRole.UserRole, preset["id"])
+            # 重要：必须关闭 ItemIsDropEnabled，仅保留 ItemIsDragEnabled，防止拖拽时覆盖/吞掉目标行
+            it.setFlags((it.flags() | Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable) & ~Qt.ItemFlag.ItemIsDropEnabled)
+            c_info = get_preset_color_info((preset.get("color") or "").strip())
             it.setBackground(QBrush(QColor(c_info["bg"])))
             it.setForeground(QBrush(QColor(c_info["tag_fg"])))
-            self.list_tpl_group_presets.addItem(it)
+            list_folder.addItem(it)
 
-        self.list_tpl_group_presets.blockSignals(False)
-        self._update_tpl_group_preview(grp)
+        list_folder.blockSignals(False)
+        self._refresh_available_list(is_motion)
+        self._update_group_preview(is_motion, grp)
 
-    def _update_tpl_group_preview(self, grp: dict):
+    def _on_mot_group_selected(self, row: int):
+        self._on_group_selected(True, row)
+
+    def _on_tpl_group_selected(self, row: int):
+        self._on_group_selected(False, row)
+
+    def _refresh_available_list(self, is_motion: bool):
+        ui = self._group_ui[is_motion]
+        list_avail = ui["list_available"]
+        list_avail.clear()
+        grp, _ = self._current_group(is_motion)
+        if not grp or not self.tm:
+            return
+        _groups, getter, all_fn, _saver, _prefix = self._get_groups_data(is_motion)
+        selected_set = {pid for pid in grp.get("preset_ids", []) if getter(pid)}
+        query = ui["txt_search"].text().strip().lower()
+
+        for preset in all_fn():
+            pid = preset.get("id")
+            if not pid or pid in selected_set:
+                continue
+            name = str(preset.get("name", "未命名"))
+            if query and query not in name.lower():
+                continue
+            it = QListWidgetItem(self._format_preset_label_with_color(preset))
+            it.setData(Qt.ItemDataRole.UserRole, pid)
+            c_info = get_preset_color_info((preset.get("color") or "").strip())
+            it.setBackground(QBrush(QColor(c_info["bg"])))
+            it.setForeground(QBrush(QColor(c_info["tag_fg"])))
+            list_avail.addItem(it)
+
+    def _update_group_preview(self, is_motion: bool, grp: dict):
+        ui = self._group_ui[is_motion]
+        unit = ui["unit_label"]
+        _groups, getter, _all_fn, _saver, _prefix = self._get_groups_data(is_motion)
         names = []
         for pid in grp.get("preset_ids", []):
-            t = self.tm.get_template(pid)
-            if t:
-                names.append(t["name"])
+            p = getter(pid)
+            if p:
+                names.append(p["name"])
         if names:
             seq_str = "  ➔  ".join(f"【{i + 1}. {n}】" for i, n in enumerate(names))
-            self.lbl_tpl_group_preview.setText(f"✅ 当前组合分配顺序（共 {len(names)} 个模板）：\n{seq_str}")
+            ui["lbl_preview"].setText(f"✅ 当前组合分配顺序（共 {len(names)} 个{unit}）：\n{seq_str}")
         else:
-            self.lbl_tpl_group_preview.setText("⚠️ 当前组合尚未勾选任何提示词模板，请在上方列表中勾选要加入组合的模板。")
+            ui["lbl_preview"].setText(f"⚠️ 当前组合夹为空，请从中间列表双击或选中后加入需要分配的{unit}。")
 
-    def _create_tpl_group(self):
+    def _create_group(self, is_motion: bool):
         if not self.tm:
             return
-        name, ok = QInputDialog.getText(self, "新建模板预设组合", "请输入模板组合名称：")
+        ui = self._group_ui[is_motion]
+        kind = ui["kind_label"]
+        name, ok = QInputDialog.getText(self, f"新建{kind}预设组合", f"请输入{kind}组合名称：")
         if not ok or not name.strip():
             return
+        groups, _getter, _all_fn, saver, prefix = self._get_groups_data(is_motion)
         new_grp = {
-            "id": f"tgrp_{uuid.uuid4().hex[:8]}",
+            "id": f"{prefix}_{uuid.uuid4().hex[:8]}",
             "name": name.strip(),
             "preset_ids": []
         }
-        self.tm.template_groups.append(new_grp)
-        self.tm.save_template_groups()
-        self._reload_template_groups_ui(select_group_id=new_grp["id"])
+        groups.append(new_grp)
+        saver()
+        self._reload_groups_ui(is_motion, select_group_id=new_grp["id"])
         self._notify_changed()
 
-    def _delete_tpl_group(self):
-        row = self.list_tpl_groups.currentRow()
-        if row < 0 or not self.tm:
+    def _delete_group(self, is_motion: bool):
+        grp, row = self._current_group(is_motion)
+        if not grp or not self.tm:
             return
-        gid = self.list_tpl_groups.item(row).data(Qt.ItemDataRole.UserRole)
-        grp = self.tm.get_template_group(gid)
-        gname = grp.get("name", "") if grp else ""
+        ui = self._group_ui[is_motion]
+        kind = ui["kind_label"]
+        gname = grp.get("name", "")
         reply = QMessageBox.question(
-            self, "确认删除模板组合",
-            f"确定要删除模板组合【{gname}】吗？\n（仅删除组合关系，不会删除里面的提示词模板本身）",
+            self, f"确认删除{kind}组合",
+            f"确定要删除{kind}组合【{gname}】吗？\n（仅删除组合关系，不会删除里面的{kind}预设本身）",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
-            self.tm.template_groups = [g for g in self.tm.template_groups if g.get("id") != gid]
-            self.tm.save_template_groups()
-            self._reload_template_groups_ui()
+            gid = grp.get("id")
+            groups, _getter, _all_fn, saver, _prefix = self._get_groups_data(is_motion)
+            filtered = [g for g in groups if g.get("id") != gid]
+            if is_motion:
+                self.tm.motion_groups = filtered
+            else:
+                self.tm.template_groups = filtered
+            saver()
+            self._reload_groups_ui(is_motion)
             self._notify_changed()
 
-    def _on_tpl_group_name_edited(self):
-        row = self.list_tpl_groups.currentRow()
-        if row < 0 or not self.tm:
+    def _on_group_name_edited(self, is_motion: bool):
+        grp, row = self._current_group(is_motion)
+        if not grp or row < 0 or not self.tm:
             return
-        new_name = self.txt_tpl_group_name.text().strip()
+        ui = self._group_ui[is_motion]
+        new_name = ui["txt_name"].text().strip()
         if not new_name:
             return
-        gid = self.list_tpl_groups.item(row).data(Qt.ItemDataRole.UserRole)
-        grp = self.tm.get_template_group(gid)
-        if grp:
-            grp["name"] = new_name
-            self.tm.save_template_groups()
-            cnt = len([pid for pid in grp.get("preset_ids", []) if self.tm.get_template(pid)])
-            self.list_tpl_groups.item(row).setText(f"📦 {new_name} ({cnt} 个模板)")
-            self._notify_changed()
+        _groups, getter, _all_fn, saver, _prefix = self._get_groups_data(is_motion)
+        grp["name"] = new_name
+        saver()
+        cnt = len([pid for pid in grp.get("preset_ids", []) if getter(pid)])
+        ui["list_groups"].item(row).setText(f"📦 {new_name} ({cnt} 个{ui['unit_label']})")
+        self._notify_changed()
 
-    def _on_tpl_group_preset_checked(self, _item):
-        self._sync_current_group_presets(is_motion=False)
+    def _add_selected_to_group(self, is_motion: bool, specific_item=None):
+        grp, row = self._current_group(is_motion)
+        if not grp or row < 0 or not self.tm:
+            return
+        ui = self._group_ui[is_motion]
+        list_avail = ui["list_available"]
+        items = [specific_item] if specific_item is not None else list_avail.selectedItems()
+        if not items:
+            return
+
+        _groups, getter, _all_fn, saver, _prefix = self._get_groups_data(is_motion)
+        cur_ids = [pid for pid in grp.get("preset_ids", []) if getter(pid)]
+        cur_set = set(cur_ids)
+        added = 0
+        for it in items:
+            pid = it.data(Qt.ItemDataRole.UserRole)
+            if pid and pid not in cur_set and getter(pid):
+                cur_ids.append(pid)
+                cur_set.add(pid)
+                added += 1
+        if added <= 0:
+            return
+
+        grp["preset_ids"] = cur_ids
+        saver()
+        ui["list_groups"].item(row).setText(f"📦 {grp.get('name', '未命名组合')} ({len(cur_ids)} 个{ui['unit_label']})")
+        self._on_group_selected(is_motion, row)
+        self._notify_changed()
+
+    def _remove_selected_from_group(self, is_motion: bool, clear_all: bool = False, specific_item=None):
+        grp, row = self._current_group(is_motion)
+        if not grp or row < 0 or not self.tm:
+            return
+        ui = self._group_ui[is_motion]
+        list_folder = ui["list_folder"]
+        _groups, getter, _all_fn, saver, _prefix = self._get_groups_data(is_motion)
+
+        if clear_all:
+            if not grp.get("preset_ids"):
+                return
+            grp["preset_ids"] = []
+        else:
+            items = [specific_item] if specific_item is not None else list_folder.selectedItems()
+            if not items:
+                return
+            remove_ids = {it.data(Qt.ItemDataRole.UserRole) for it in items if it is not None}
+            grp["preset_ids"] = [pid for pid in grp.get("preset_ids", []) if pid not in remove_ids and getter(pid)]
+
+        saver()
+        cnt = len(grp["preset_ids"])
+        ui["list_groups"].item(row).setText(f"📦 {grp.get('name', '未命名组合')} ({cnt} 个{ui['unit_label']})")
+        self._on_group_selected(is_motion, row)
+        self._notify_changed()
 
     def _move_group_preset_item(self, list_widget: QListWidget, direction: int, is_motion: bool):
         row = list_widget.currentRow()
@@ -1343,42 +1397,31 @@ class PresetGroupAndColorDialog(QDialog):
         self._sync_current_group_presets(is_motion=is_motion)
 
     def _sync_current_group_presets(self, is_motion: bool):
-        if not self.tm:
+        grp, g_row = self._current_group(is_motion)
+        if not grp or g_row < 0 or not self.tm:
             return
-        if is_motion:
-            g_row = self.list_mot_groups.currentRow()
-            if g_row < 0:
-                return
-            gid = self.list_mot_groups.item(g_row).data(Qt.ItemDataRole.UserRole)
-            grp = self.tm.get_motion_group(gid)
-            if not grp:
-                return
-            checked_ids = []
-            for i in range(self.list_mot_group_presets.count()):
-                it = self.list_mot_group_presets.item(i)
-                if it.checkState() == Qt.CheckState.Checked:
-                    checked_ids.append(it.data(Qt.ItemDataRole.UserRole))
-            grp["preset_ids"] = checked_ids
-            self.tm.save_motion_groups()
-            self.list_mot_groups.item(g_row).setText(f"📦 {grp.get('name', '未命名组合')} ({len(checked_ids)} 个运镜)")
-            self._update_mot_group_preview(grp)
-        else:
-            g_row = self.list_tpl_groups.currentRow()
-            if g_row < 0:
-                return
-            gid = self.list_tpl_groups.item(g_row).data(Qt.ItemDataRole.UserRole)
-            grp = self.tm.get_template_group(gid)
-            if not grp:
-                return
-            checked_ids = []
-            for i in range(self.list_tpl_group_presets.count()):
-                it = self.list_tpl_group_presets.item(i)
-                if it.checkState() == Qt.CheckState.Checked:
-                    checked_ids.append(it.data(Qt.ItemDataRole.UserRole))
-            grp["preset_ids"] = checked_ids
-            self.tm.save_template_groups()
-            self.list_tpl_groups.item(g_row).setText(f"📦 {grp.get('name', '未命名组合')} ({len(checked_ids)} 个模板)")
-            self._update_tpl_group_preview(grp)
+        ui = self._group_ui[is_motion]
+        list_folder = ui["list_folder"]
+        _groups, getter, _all_fn, saver, _prefix = self._get_groups_data(is_motion)
+
+        ordered_ids = []
+        seen = set()
+        list_folder.blockSignals(True)
+        for i in range(list_folder.count()):
+            it = list_folder.item(i)
+            pid = it.data(Qt.ItemDataRole.UserRole)
+            preset = getter(pid) if pid else None
+            if preset and pid not in seen:
+                seen.add(pid)
+                ordered_ids.append(pid)
+                it.setText(f"{len(ordered_ids)}. {self._format_preset_label_with_color(preset)}")
+                it.setFlags((it.flags() | Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable) & ~Qt.ItemFlag.ItemIsDropEnabled)
+        list_folder.blockSignals(False)
+
+        grp["preset_ids"] = ordered_ids
+        saver()
+        ui["list_groups"].item(g_row).setText(f"📦 {grp.get('name', '未命名组合')} ({len(ordered_ids)} 个{ui['unit_label']})")
+        self._update_group_preview(is_motion, grp)
         self._notify_changed()
 
     # ───────────────────────────────────────────────────────────────────────
@@ -1415,49 +1458,52 @@ class PresetGroupAndColorDialog(QDialog):
     def _reload_colors_table_ui(self):
         if not self.tm:
             return
+        from views.table_delegates import bulk_table_update
         # Populate Motion Colors table
-        self.table_mot_colors.setRowCount(len(self.tm.motions))
-        for r, m in enumerate(self.tm.motions):
-            ck = (m.get("color") or "").strip()
-            c_info = get_preset_color_info(ck)
-            name_item = QTableWidgetItem(f"🎥 {m.get('name', '未命名')}")
-            name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            name_item.setBackground(QBrush(QColor(c_info["bg"])))
-            name_item.setForeground(QBrush(QColor(c_info["tag_fg"])))
-            self.table_mot_colors.setItem(r, 0, name_item)
+        with bulk_table_update(self.table_mot_colors):
+            self.table_mot_colors.setRowCount(len(self.tm.motions))
+            for r, m in enumerate(self.tm.motions):
+                ck = (m.get("color") or "").strip()
+                c_info = get_preset_color_info(ck)
+                name_item = QTableWidgetItem(f"🎥 {m.get('name', '未命名')}")
+                name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                name_item.setBackground(QBrush(QColor(c_info["bg"])))
+                name_item.setForeground(QBrush(QColor(c_info["tag_fg"])))
+                self.table_mot_colors.setItem(r, 0, name_item)
 
-            cb = QComboBox()
-            for c in PRESET_COLOR_PALETTE:
-                idx = cb.count()
-                cb.addItem(c["label"], c["key"])
-                cb.setItemData(idx, QBrush(QColor(c["bg"])), Qt.ItemDataRole.BackgroundRole)
-                cb.setItemData(idx, QBrush(QColor(c["tag_fg"])), Qt.ItemDataRole.ForegroundRole)
-            c_idx = cb.findData(ck)
-            cb.setCurrentIndex(c_idx if c_idx >= 0 else 0)
-            cb.currentIndexChanged.connect(lambda _idx, row=r, mid=m["id"], combo=cb: self._on_table_preset_color_changed(True, row, mid, combo))
-            self.table_mot_colors.setCellWidget(r, 1, cb)
+                cb = QComboBox()
+                for c in PRESET_COLOR_PALETTE:
+                    idx = cb.count()
+                    cb.addItem(c["label"], c["key"])
+                    cb.setItemData(idx, QBrush(QColor(c["bg"])), Qt.ItemDataRole.BackgroundRole)
+                    cb.setItemData(idx, QBrush(QColor(c["tag_fg"])), Qt.ItemDataRole.ForegroundRole)
+                c_idx = cb.findData(ck)
+                cb.setCurrentIndex(c_idx if c_idx >= 0 else 0)
+                cb.currentIndexChanged.connect(lambda _idx, row=r, mid=m["id"], combo=cb: self._on_table_preset_color_changed(True, row, mid, combo))
+                self.table_mot_colors.setCellWidget(r, 1, cb)
 
         # Populate Template Colors table
-        self.table_tpl_colors.setRowCount(len(self.tm.templates))
-        for r, t in enumerate(self.tm.templates):
-            ck = (t.get("color") or "").strip()
-            c_info = get_preset_color_info(ck)
-            name_item = QTableWidgetItem(f"📐 {t.get('name', '未命名')}")
-            name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            name_item.setBackground(QBrush(QColor(c_info["bg"])))
-            name_item.setForeground(QBrush(QColor(c_info["tag_fg"])))
-            self.table_tpl_colors.setItem(r, 0, name_item)
+        with bulk_table_update(self.table_tpl_colors):
+            self.table_tpl_colors.setRowCount(len(self.tm.templates))
+            for r, t in enumerate(self.tm.templates):
+                ck = (t.get("color") or "").strip()
+                c_info = get_preset_color_info(ck)
+                name_item = QTableWidgetItem(f"📐 {t.get('name', '未命名')}")
+                name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                name_item.setBackground(QBrush(QColor(c_info["bg"])))
+                name_item.setForeground(QBrush(QColor(c_info["tag_fg"])))
+                self.table_tpl_colors.setItem(r, 0, name_item)
 
-            cb = QComboBox()
-            for c in PRESET_COLOR_PALETTE:
-                idx = cb.count()
-                cb.addItem(c["label"], c["key"])
-                cb.setItemData(idx, QBrush(QColor(c["bg"])), Qt.ItemDataRole.BackgroundRole)
-                cb.setItemData(idx, QBrush(QColor(c["tag_fg"])), Qt.ItemDataRole.ForegroundRole)
-            c_idx = cb.findData(ck)
-            cb.setCurrentIndex(c_idx if c_idx >= 0 else 0)
-            cb.currentIndexChanged.connect(lambda _idx, row=r, tid=t["id"], combo=cb: self._on_table_preset_color_changed(False, row, tid, combo))
-            self.table_tpl_colors.setCellWidget(r, 1, cb)
+                cb = QComboBox()
+                for c in PRESET_COLOR_PALETTE:
+                    idx = cb.count()
+                    cb.addItem(c["label"], c["key"])
+                    cb.setItemData(idx, QBrush(QColor(c["bg"])), Qt.ItemDataRole.BackgroundRole)
+                    cb.setItemData(idx, QBrush(QColor(c["tag_fg"])), Qt.ItemDataRole.ForegroundRole)
+                c_idx = cb.findData(ck)
+                cb.setCurrentIndex(c_idx if c_idx >= 0 else 0)
+                cb.currentIndexChanged.connect(lambda _idx, row=r, tid=t["id"], combo=cb: self._on_table_preset_color_changed(False, row, tid, combo))
+                self.table_tpl_colors.setCellWidget(r, 1, cb)
 
     def _on_table_preset_color_changed(self, is_motion: bool, row: int, preset_id: str, combo: QComboBox):
         if not self.tm:
@@ -1500,13 +1546,21 @@ class SegmentVisualBatchManagerDialog(QDialog):
         super().__init__(parent or detail_widget)
         self.detail_widget = detail_widget
         self.main_window = detail_widget.window() if detail_widget else None
-        self.storage_manager = getattr(self.main_window, "storage_manager", None)
+        self.storage_manager = (
+            getattr(detail_widget, "storage_manager", None)
+            or getattr(getattr(detail_widget, "workspace_page", None), "storage_manager", None)
+            or getattr(self.main_window, "storage_manager", None)
+        )
         self.template_manager = getattr(detail_widget, "template_manager", None)
         self.config_manager = getattr(detail_widget, "config_manager", None)
 
         self.project_path: Path = Path(detail_widget.project_path) if (detail_widget and detail_widget.project_path) else None
         self.project_model: ProjectModel = detail_widget.project_model if detail_widget else None
         self._pixmap_cache = {}
+        self._scaled_card_cache = {}
+        self._img_path_by_name = {}
+        self._base_pm_by_path = {}
+        self._resource_cards_by_name = {}
         self._project_list = []
         self._resource_expanded = True
         self.end_frame_mode = False
@@ -1748,6 +1802,20 @@ class SegmentVisualBatchManagerDialog(QDialog):
         self.combo_batch_dur.activated.connect(self._on_apply_batch_dur)
         pick_row.addWidget(self.combo_batch_dur)
 
+        # 5) 视频分辨率批量指定（支持单选/多选设为 720p / 360p / 跟随规则）
+        lbl_res = QLabel("📺 分辨率:")
+        lbl_res.setStyleSheet("font-weight: bold; color: #1E293B; border: none;")
+        pick_row.addWidget(lbl_res)
+        self.combo_batch_res = QComboBox()
+        self.combo_batch_res.setMinimumWidth(145)
+        self.combo_batch_res.addItem("📺 选择分辨率直接应用...", None)
+        self.combo_batch_res.addItem("-- 遵循项目/全局规则 --", "")
+        self.combo_batch_res.addItem("720p (高清)", "720p")
+        self.combo_batch_res.addItem("360p (极速省流)", "360p")
+        self.combo_batch_res.setToolTip("为当前选中的多个断句一键批量设置视频分辨率（720p / 360p / 遵循项目或全局规则）")
+        self.combo_batch_res.activated.connect(self._on_apply_batch_res)
+        pick_row.addWidget(self.combo_batch_res)
+
         pick_row.addStretch()
 
         btn_reset_sel = QPushButton("🧹 恢复所选为默认统一设置")
@@ -1982,8 +2050,10 @@ class SegmentVisualBatchManagerDialog(QDialog):
         self._update_prev_next_buttons()
 
         # 同步切换主窗口与 ProjectDetailWidget 的当前项目，保证内外完全一致！
-        if self.main_window and hasattr(self.main_window, "list_projects"):
+        lw = getattr(self.detail_widget, "list_projects_widget", None) if self.detail_widget else None
+        if lw is None and self.main_window and hasattr(self.main_window, "list_projects"):
             lw = self.main_window.list_projects
+        if lw is not None:
             lw.blockSignals(True)
             for i in range(lw.count()):
                 it = lw.item(i)
@@ -2139,10 +2209,14 @@ class SegmentVisualBatchManagerDialog(QDialog):
         img_name = (seg.get("image_name") or "").strip()
         if not img_name:
             return QPixmap()
-        fp = self.project_path / "downloads" / img_name
-        if not fp.exists():
-            return QPixmap()
-        return _load_qpixmap_fast(str(fp), self._pixmap_cache)
+        fp_str = self._img_path_by_name.get(img_name)
+        if fp_str is None:
+            fp = self.project_path / "downloads" / img_name
+            if not fp.exists():
+                return QPixmap()
+            fp_str = str(fp)
+            self._img_path_by_name[img_name] = fp_str
+        return _load_qpixmap_fast(fp_str, self._pixmap_cache)
 
     def get_segment_end_pixmap(self, idx: int, seg: dict) -> QPixmap:
         if not self.project_path:
@@ -2150,10 +2224,41 @@ class SegmentVisualBatchManagerDialog(QDialog):
         end_name = (seg.get("end_image_name") or "").strip()
         if not end_name:
             return QPixmap()
-        fp = self.project_path / "downloads" / end_name
-        if not fp.exists():
+        fp_str = self._img_path_by_name.get(end_name)
+        if fp_str is None:
+            fp = self.project_path / "downloads" / end_name
+            if not fp.exists():
+                return QPixmap()
+            fp_str = str(fp)
+            self._img_path_by_name[end_name] = fp_str
+        return _load_qpixmap_fast(fp_str, self._pixmap_cache)
+
+    def get_scaled_card_pixmap(self, img_name: str, target_w: int, target_h: int) -> QPixmap:
+        """Zero-stat paintEvent pixmap lookup with scaled size cache."""
+        if not img_name or target_w <= 0 or target_h <= 0:
             return QPixmap()
-        return _load_qpixmap_fast(str(fp), self._pixmap_cache)
+        fp_str = self._img_path_by_name.get(img_name)
+        if not fp_str:
+            return QPixmap()
+        skey = (fp_str, int(target_w), int(target_h))
+        hit = self._scaled_card_cache.get(skey)
+        if hit is not None:
+            return hit
+        base_pm = self._base_pm_by_path.get(fp_str)
+        if base_pm is None:
+            base_pm = _load_qpixmap_fast(fp_str, self._pixmap_cache)
+            self._base_pm_by_path[fp_str] = base_pm
+        if base_pm.isNull():
+            return QPixmap()
+        scaled = base_pm.scaled(
+            int(target_w), int(target_h),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        if len(self._scaled_card_cache) > 400:
+            self._scaled_card_cache.clear()
+        self._scaled_card_cache[skey] = scaled
+        return scaled
 
     def get_segment_display_badges(self, idx: int, seg: dict):
         """返回 (tpl_name, motion_name, mode_name, duration_label)"""
@@ -2191,6 +2296,25 @@ class SegmentVisualBatchManagerDialog(QDialog):
             total = len(self.project_model.spanish_segments) if self.project_model else 1
             is_edge = (idx == 0 or idx == total - 1)
             dur_label = self.config_manager.get_duration_label(length, is_edge=is_edge) if self.config_manager else "6s"
+
+        from models.config_manager import ConfigManager
+        eff_res = ConfigManager.resolve_segment_resolution(
+            seg, idx, project_model=self.project_model, config_manager=self.config_manager
+        )
+        eff_dur_num = dur_val
+        if not eff_dur_num:
+            length = len(seg.get("text", ""))
+            total = len(self.project_model.spanish_segments) if self.project_model else 1
+            is_edge = (idx == 0 or idx == total - 1)
+            eff_dur_num = self.config_manager.get_duration_for_length(length, is_edge=is_edge) if self.config_manager else 6
+        if self.config_manager and hasattr(self.config_manager, "get_points_for_duration"):
+            seg_pts = int(self.config_manager.get_points_for_duration(eff_dur_num, resolution=eff_res))
+        else:
+            seg_pts = int(ConfigManager.omni_1_2_points_for_duration(eff_dur_num, resolution=eff_res))
+        if eff_res == "360p":
+            dur_label = f"{dur_label}·360p·{seg_pts}分"
+        else:
+            dur_label = f"{dur_label}·{seg_pts}分"
 
         return tpl_name, mot_name, mode_name, dur_label
 
@@ -2346,27 +2470,46 @@ class SegmentVisualBatchManagerDialog(QDialog):
         arrow = "▼ 收起任务资源图库" if self._resource_expanded else "▶ 展开任务资源图库"
         self.btn_toggle_resource.setText(f"{arrow} (共 {len(imgs)} 张)")
 
+    def _compute_resource_usage_map(self) -> dict[str, int]:
+        segs = self.project_model.spanish_segments if self.project_model else []
+        usage_map: dict[str, int] = {}
+        for s in segs:
+            im_n = (s.get("image_name") or "").strip()
+            if im_n:
+                usage_map[im_n] = usage_map.get(im_n, 0) + 1
+            for ref_n in ProjectModel.get_segment_reference_images(s):
+                if ref_n != im_n:
+                    usage_map[ref_n] = usage_map.get(ref_n, 0) + 1
+            if self.end_frame_mode:
+                end_n = (s.get("end_image_name") or "").strip()
+                if end_n:
+                    usage_map[end_n] = usage_map.get(end_n, 0) + 1
+        return usage_map
+
+    def _refresh_resource_usage_counts(self):
+        usage_map = self._compute_resource_usage_map()
+        for name, card in list(getattr(self, "_resource_cards_by_name", {}).items()):
+            try:
+                card.set_usage_count(usage_map.get(name, 0))
+            except RuntimeError:
+                pass
+
     def _populate_resource_images(self):
         while self.resource_cards_layout.count():
             item = self.resource_cards_layout.takeAt(0)
             w = item.widget()
             if w:
                 w.deleteLater()
+        self._resource_cards_by_name = {}
+        self._scaled_card_cache.clear()
+        self._base_pm_by_path.clear()
 
         imgs = self._list_resource_images()
+        self._img_path_by_name = {p.name: str(p) for p in imgs}
         arrow = "▼ 收起任务资源图库" if self._resource_expanded else "▶ 展开任务资源图库"
         self.btn_toggle_resource.setText(f"{arrow} (共 {len(imgs)} 张)")
 
-        segs = self.project_model.spanish_segments if self.project_model else []
-        usage_map = {}
-        for s in segs:
-            im_n = (s.get("image_name") or "").strip()
-            if im_n:
-                usage_map[im_n] = usage_map.get(im_n, 0) + 1
-            if self.end_frame_mode:
-                end_n = (s.get("end_image_name") or "").strip()
-                if end_n:
-                    usage_map[end_n] = usage_map.get(end_n, 0) + 1
+        usage_map = self._compute_resource_usage_map()
 
         if not imgs:
             lbl_empty = QLabel("📂 当前任务 downloads/ 目录下暂无图片资源，可点击右上角「➕ 添加本地图片到资源库」导入。")
@@ -2375,10 +2518,13 @@ class SegmentVisualBatchManagerDialog(QDialog):
             return
 
         for img_p in imgs:
-            pm = _load_qpixmap_fast(str(img_p), self._pixmap_cache)
+            fp_str = str(img_p)
+            pm = _load_qpixmap_fast(fp_str, self._pixmap_cache)
+            self._base_pm_by_path[fp_str] = pm
             card = ResourceImageCard(img_p, pm, usage_count=usage_map.get(img_p.name, 0), parent=self.resource_container)
             card.clicked_resource.connect(self._on_resource_card_clicked)
             self.resource_cards_layout.addWidget(card)
+            self._resource_cards_by_name[img_p.name] = card
 
     def _on_add_local_images_to_resources(self):
         if not self.project_path:
@@ -2441,7 +2587,7 @@ class SegmentVisualBatchManagerDialog(QDialog):
 
         rows = sorted(changed_rows)
         self._save_and_sync_detail_widget(rows)
-        self._populate_resource_images()
+        self._refresh_resource_usage_counts()
         self.grid_viewport.update()
         disp = image_name if image_name else "无图片(已清空)"
         if self.end_frame_mode:
@@ -2691,6 +2837,36 @@ class SegmentVisualBatchManagerDialog(QDialog):
         self.grid_viewport.update()
         self._flash_save_badge(f"✅ 已为 {len(rows)} 个断句设置时长: {dur_label}")
 
+    def _on_apply_batch_res(self, idx: int):
+        if idx <= 0:
+            return
+        res_val = self.combo_batch_res.currentData()
+        res_label = self.combo_batch_res.currentText()
+        self.combo_batch_res.setCurrentIndex(0)
+
+        rows = self._ensure_has_selection()
+        if not rows or not self.project_model:
+            return
+        from models.config_manager import ConfigManager
+        norm_res = ConfigManager.normalize_video_resolution(
+            res_val, allow_empty=True, allow_head_rule=False, default=""
+        )
+        segs = self.project_model.spanish_segments
+        for r in rows:
+            if 0 <= r < len(segs):
+                if norm_res:
+                    segs[r]["resolution"] = norm_res
+                else:
+                    segs[r].pop("resolution", None)
+        self._save_and_sync_detail_widget(rows)
+        if self.detail_widget and hasattr(self.detail_widget, "refresh_table_row_resolution"):
+            for r in rows:
+                self.detail_widget.refresh_table_row_resolution(r, update_summary=False)
+            if hasattr(self.detail_widget, "refresh_project_points_summary"):
+                self.detail_widget.refresh_project_points_summary()
+        self.grid_viewport.update()
+        self._flash_save_badge(f"✅ 已为 {len(rows)} 个断句设置分辨率: {res_label}")
+
     def _on_reset_selected_to_unified(self):
         rows = self._ensure_has_selection()
         if not rows or not self.project_model:
@@ -2703,7 +2879,13 @@ class SegmentVisualBatchManagerDialog(QDialog):
                 segs[r]["motion_id"] = ""
                 segs[r]["mode"] = default_mode_code
                 segs[r]["mode_overridden"] = False
+                segs[r].pop("resolution", None)
         self._save_and_sync_detail_widget(rows, update_prompts=True)
+        if self.detail_widget and hasattr(self.detail_widget, "refresh_table_row_resolution"):
+            for r in rows:
+                self.detail_widget.refresh_table_row_resolution(r, update_summary=False)
+            if hasattr(self.detail_widget, "refresh_project_points_summary"):
+                self.detail_widget.refresh_project_points_summary()
         self.grid_viewport.update()
         self._flash_save_badge(f"✅ 已将 {len(rows)} 个断句恢复为任务默认统一设置")
 

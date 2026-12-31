@@ -1,0 +1,26 @@
+# FlowCue pinned runtime dependency lockfile (generated after AppSec audit)
+# Install exact audited versions with:
+#   pip install -r requirements.lock
+#
+# Direct runtime dependencies:
+#   PyQt6, beautifulsoup4, gdown, pillow (>=13.0.0), requests, urllib3, websockets, yt-dlp
+
+PyQt6==6.11.0
+PyQt6-Qt6==6.11.2
+PyQt6_sip==13.13.1
+PySocks==1.7.1
+beautifulsoup4==4.15.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+colorama==0.4.6
+filelock==4.3.2
+gdown==6.4.2
+idna==3.20
+pillow==13.0.0
+requests==2.34.2
+soupsieve==4.1.3
+tqdm==4.70.1
+typing_extensions==4.16.0
+urllib3==2.8.0
+websockets==17.4
+yt-dlp==2026.12.06

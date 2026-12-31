@@ -93,16 +93,23 @@ def sync_extension_files(src_dir: Path | str, dst_dir: Path | str, force_version
             return True, ver
 
         dst.mkdir(parents=True, exist_ok=True)
-        for root, dirs, files in os.walk(src):
+        for root, dirs, files in os.walk(src, followlinks=False):
             rel = Path(root).relative_to(src)
-            # 跳过隐藏目录或备份目录
-            dirs[:] = [dn for dn in dirs if not dn.startswith(".") and dn != "__pycache__"]
-            target_sub = dst / rel
+            # 跳过隐藏目录、符号链接目录或备份目录
+            dirs[:] = [
+                dn for dn in dirs
+                if not dn.startswith(".") and dn != "__pycache__" and not (Path(root) / dn).is_symlink()
+            ]
+            target_sub = (dst / rel).resolve()
+            if not target_sub.is_relative_to(dst):
+                continue
             target_sub.mkdir(parents=True, exist_ok=True)
             for fn in files:
                 if fn.startswith(".") or fn.endswith((".pyc", ".tmp")):
                     continue
                 s_file = Path(root) / fn
+                if s_file.is_symlink():
+                    continue
                 d_file = target_sub / fn
                 shutil.copy2(s_file, d_file)
 
@@ -141,6 +148,88 @@ def _find_manifest_root(staging_dir: Path) -> Path | None:
     return None
 
 
+def _safe_extract_zip(zip_path: Path, target_dir: Path) -> None:
+    """安全解压 ZIP：拦截 Zip Slip 路径穿越、绝对路径/盘符及符号链接条目。"""
+    target_root = target_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            mode = (member.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f"压缩包包含不安全的符号链接条目: {member.filename}")
+            norm_name = member.filename.replace("\\", "/")
+            if norm_name.startswith("/") or (len(norm_name) >= 2 and norm_name[1] == ":"):
+                raise ValueError(f"压缩包包含非法绝对路径条目: {member.filename}")
+            dest_path = (target_root / norm_name).resolve()
+            if not dest_path.is_relative_to(target_root):
+                raise ValueError(f"压缩包包含目录穿越条目 (Zip Slip): {member.filename}")
+            if member.is_dir():
+                dest_path.mkdir(parents=True, exist_ok=True)
+                continue
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(member, "r") as src_f, open(dest_path, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+
+
+def _is_safe_archive_member_path(raw_name: str) -> bool:
+    name = str(raw_name or "").replace("\\", "/").strip()
+    if not name or "\x00" in name:
+        return False
+    if name.startswith("/") or (len(name) >= 2 and name[1] == ":"):
+        return False
+    parts = [seg for seg in name.split("/") if seg]
+    return not any(seg == ".." for seg in parts)
+
+
+def _validate_7z_archive_entries(seven_zip_bin: str, arc: Path, creationflags: int) -> tuple[bool, str]:
+    """在 7z 解压前检查条目清单，拦截目录穿越、绝对路径与符号链接条目。"""
+    proc = subprocess.run(
+        [seven_zip_bin, "l", "-slt", "-ba", str(arc)],
+        capture_output=True, text=True, timeout=20, creationflags=creationflags,
+    )
+    if proc.returncode != 0:
+        return False, f"7z 清单检查失败 (返回码 {proc.returncode})"
+    for line in (proc.stdout or "").splitlines():
+        s = line.strip()
+        if s.startswith("Path = "):
+            entry = s[7:].strip()
+            if not _is_safe_archive_member_path(entry):
+                return False, f"压缩包包含非法路径或目录穿越条目: {entry}"
+        elif s.startswith("Symbolic Link = ") and s[16:].strip():
+            return False, f"压缩包包含不安全的符号链接条目: {s}"
+        elif s.startswith("Hard Link = ") and s[12:].strip():
+            return False, f"压缩包包含不安全的硬链接条目: {s}"
+        elif s.startswith("Mode = ") and s[7:].strip().startswith("l"):
+            return False, f"压缩包包含不安全的符号链接条目 ({s})"
+    return True, ""
+
+
+def _validate_tar_archive_entries(tar_bin: str, arc: Path, creationflags: int) -> tuple[bool, str]:
+    """在 bsdtar 解压前检查条目清单，拦截目录穿越、绝对路径与符号链接/硬链接条目。"""
+    proc = subprocess.run(
+        [tar_bin, "-tvf", str(arc)],
+        capture_output=True, text=True, timeout=20, creationflags=creationflags,
+    )
+    if proc.returncode != 0:
+        return False, f"tar 清单检查失败 (返回码 {proc.returncode})"
+    for line in (proc.stdout or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s[0] in ("l", "h") or " -> " in s:
+            return False, f"压缩包包含不安全的链接条目: {s[:120]}"
+    proc_names = subprocess.run(
+        [tar_bin, "-tf", str(arc)],
+        capture_output=True, text=True, timeout=20, creationflags=creationflags,
+    )
+    if proc_names.returncode != 0:
+        return False, f"tar 路径检查失败 (返回码 {proc_names.returncode})"
+    for line in (proc_names.stdout or "").splitlines():
+        entry = line.strip()
+        if entry and not _is_safe_archive_member_path(entry):
+            return False, f"压缩包包含非法路径或目录穿越条目: {entry}"
+    return True, ""
+
+
 def extract_extension_archive_to_dir(archive_path: Path | str, target_dir: Path | str) -> tuple[bool, str]:
     """将下载的 FlowCue-Extension.7z / .zip 自动解压覆盖到指定的插件安装目录。
     成功返回 (True, 最新版本号)，失败返回 (False, 错误原因)。
@@ -164,8 +253,7 @@ def extract_extension_archive_to_dir(archive_path: Path | str, target_dir: Path 
         suffix = arc.suffix.lower()
         if suffix == ".zip":
             try:
-                with zipfile.ZipFile(arc, "r") as zf:
-                    zf.extractall(tmp_dir)
+                _safe_extract_zip(arc, tmp_dir)
                 extracted = True
             except Exception as e:
                 errors.append(f"zip 解压失败: {e}")
@@ -180,6 +268,10 @@ def extract_extension_archive_to_dir(archive_path: Path | str, target_dir: Path 
             for sz in seven_zip_candidates:
                 if sz and os.path.isfile(sz):
                     try:
+                        safe_ok, safe_err = _validate_7z_archive_entries(sz, arc, creationflags)
+                        if not safe_ok:
+                            errors.append(f"7z 安全校验拦截: {safe_err}")
+                            continue
                         proc = subprocess.run(
                             [sz, "x", str(arc), f"-o{tmp_dir}", "-y"],
                             capture_output=True, text=True, timeout=30, creationflags=creationflags,
@@ -200,6 +292,10 @@ def extract_extension_archive_to_dir(archive_path: Path | str, target_dir: Path 
             for tar_bin in tar_candidates:
                 if tar_bin and os.path.isfile(tar_bin):
                     try:
+                        safe_ok, safe_err = _validate_tar_archive_entries(tar_bin, arc, creationflags)
+                        if not safe_ok:
+                            errors.append(f"tar 安全校验拦截: {safe_err}")
+                            continue
                         proc = subprocess.run(
                             [tar_bin, "-xf", str(arc), "-C", str(tmp_dir)],
                             capture_output=True, text=True, timeout=30, creationflags=creationflags,
@@ -261,7 +357,8 @@ def discover_local_extension_dirs(config_manager=None) -> list[Path]:
                 roots_to_probe.add(Path(bp).parent)
             except Exception:
                 pass
-    roots_to_probe.add(Path(r"D:\Antigravity\FlowCue"))
+    if not getattr(sys, "frozen", False):
+        roots_to_probe.add(Path(r"D:\Antigravity\FlowCue"))
 
     for r in roots_to_probe:
         try:
@@ -306,8 +403,25 @@ def auto_sync_local_extension_dirs(config_manager=None) -> list[tuple[Path, str,
     # 先确保内置目录自身的 manifest.json 版本与 __version__ 一致
     _ensure_manifest_version(bundled, __version__)
     src_ver = read_extension_version(bundled) or __version__
-    src_ui = bundled / "injects" / "ui.js"
-    src_ui_bytes = src_ui.read_bytes() if src_ui.is_file() else b""
+    tracked_rel_paths = (
+        Path("manifest.json"),
+        Path("background.js"),
+        Path("content-isolated.js"),
+        Path("injects") / "ui.js",
+        Path("injects") / "pixverse-ui.js",
+        Path("injects") / "dola-ui.js",
+        Path("injects") / "runninghub-ui.js",
+        Path("injects") / "chatgpt-ui.js",
+        Path("injects") / "colab-ui.js",
+        Path("injects") / "gemini-music-ui.js",
+        Path("injects") / "muse-ui.js",
+        Path("injects") / "flow-proxy.js",
+    )
+    src_file_bytes: dict[Path, bytes] = {}
+    for rel in tracked_rel_paths:
+        sf = bundled / rel
+        if sf.is_file():
+            src_file_bytes[rel] = sf.read_bytes()
 
     updated = []
     for target in discover_local_extension_dirs(config_manager=config_manager):
@@ -316,10 +430,15 @@ def auto_sync_local_extension_dirs(config_manager=None) -> list[tuple[Path, str,
             if _ver_tuple(old_ver) > _ver_tuple(src_ver):
                 # 目标目录版本比当前软件内置更高（用户刚从云端下载了更新的插件），绝不倒退覆盖
                 continue
-            dst_ui = target / "injects" / "ui.js"
             same_ver = (old_ver == src_ver)
-            same_ui = dst_ui.is_file() and (dst_ui.read_bytes() == src_ui_bytes)
-            if same_ver and same_ui:
+            all_same_files = True
+            if same_ver:
+                for rel, expected_bytes in src_file_bytes.items():
+                    df = target / rel
+                    if (not df.is_file()) or (df.read_bytes() != expected_bytes):
+                        all_same_files = False
+                        break
+            if same_ver and all_same_files:
                 continue
             ok, new_ver = sync_extension_files(bundled, target, force_version=src_ver)
             if ok:

@@ -8,11 +8,21 @@ class StorageManager:
     
     CONFIG_FILE_NAME = ".app_config.json"
     
-    def __init__(self, workspace_dir):
+    def __init__(self, workspace_dir, initial_base_path=None, persist_global=True, on_path_changed=None):
         self.workspace_dir = Path(workspace_dir)
         self.config_path = self.workspace_dir / self.CONFIG_FILE_NAME
         self.base_path = None
-        self.load_config()
+        self._persist_global = bool(persist_global)
+        self._on_path_changed = on_path_changed
+        self._index_db_instance = None
+        if initial_base_path is not None:
+            base_str = str(initial_base_path).strip()
+            if base_str:
+                p = Path(base_str)
+                if p.exists() and p.is_dir():
+                    self.base_path = p
+        elif self._persist_global:
+            self.load_config()
 
     def load_config(self):
         """Loads configuration including base storage path."""
@@ -31,6 +41,13 @@ class StorageManager:
 
     def save_config(self):
         """Saves current configuration to workspace file while preserving other settings."""
+        if not self._persist_global:
+            if callable(self._on_path_changed):
+                try:
+                    self._on_path_changed(str(self.base_path) if self.base_path else "")
+                except Exception as e:
+                    print(f"Error in on_path_changed callback: {e}")
+            return
         config = {}
         if self.config_path.exists():
             try:
@@ -80,25 +97,34 @@ class StorageManager:
             return Path(relative_path)
         return (self.base_path / relative_path).resolve()
 
+    def _get_index_db(self):
+        if self._index_db_instance is None:
+            from services.local_index_db import LocalIndexDB
+            self._index_db_instance = LocalIndexDB(self.workspace_dir / ".flowcue_index.sqlite3")
+        return self._index_db_instance
+
     def list_projects(self):
-        """Lists all project directories under base_path that match the naming pattern."""
+        """Lists all project directories under base_path and incrementally syncs local SQLite index."""
         if not self.base_path or not self.base_path.exists():
             return []
-            
+
+        try:
+            if self.workspace_dir.exists():
+                return self._get_index_db().sync_workspace_projects(self.base_path)
+        except Exception:
+            pass
+
         projects = []
-        # Look for directories ending with "-flow"
+        # Fallback direct directory scan
         for item in self.base_path.iterdir():
             if item.is_dir() and item.name.endswith("-flow"):
-                # We expect {index}_{col1}_{col7}-flow
                 parts = item.name.split("_", 1)
                 if len(parts) >= 2:
                     index_str = parts[0]
-                    rest = parts[1][:-5]  # remove '-flow'
-                    
+                    rest = parts[1][:-5]
                     sub_parts = rest.rsplit("_", 1)
                     col1 = sub_parts[0] if len(sub_parts) >= 2 else rest
                     col7 = sub_parts[1] if len(sub_parts) >= 2 else ""
-                    
                     projects.append({
                         "id": item.name,
                         "path": str(item),
@@ -106,14 +132,33 @@ class StorageManager:
                         "col1": col1,
                         "col7": col7
                     })
-        
-        # Sort projects by index_str
+
         try:
             projects.sort(key=lambda x: int(x["index_str"]))
         except ValueError:
             projects.sort(key=lambda x: x["index_str"])
-            
+
         return projects
+
+    def search_projects(self, query: str = "") -> list[dict]:
+        """Sub-millisecond SQLite search over workspace `-flow/` projects (falls back safely)."""
+        if not self.base_path or not self.base_path.exists():
+            return []
+        try:
+            db = self._get_index_db()
+            rows = db.query_workspace_projects(self.base_path, query=query)
+            if not rows and not str(query or "").strip():
+                return db.sync_workspace_projects(self.base_path)
+            return rows
+        except Exception:
+            q_low = str(query or "").strip().lower()
+            projs = self.list_projects()
+            if not q_low:
+                return projs
+            return [
+                p for p in projs
+                if q_low in f"{p.get('id','')} {p.get('col1','')} {p.get('col7','')}".lower()
+            ]
 
     def create_project_dir(self, index, col1_val, col7_val):
         """Creates a project folder under base_path and returns the absolute Path.

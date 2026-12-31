@@ -10,11 +10,29 @@
  *    单条/批量推送已合并成片+SRT+逐词时间戳、以及同步 API Keys。
  */
 
-const { app } = require('electron');
+const electron = require('electron');
+const { app } = electron;
+const crypto = require('crypto');
 const http = require('http');
 const dgram = require('dgram');
 const fs = require('fs');
 const path = require('path');
+
+// 0-A. 解除后台标签页渲染降频并开启 Intel 核显/GPU 硬件视频编解码加速（必须在 app.whenReady 前调用）
+try {
+    if (app && app.commandLine && typeof app.commandLine.appendSwitch === 'function') {
+        app.commandLine.appendSwitch('disable-renderer-backgrounding');
+        app.commandLine.appendSwitch('disable-background-timer-throttling');
+        app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+        app.commandLine.appendSwitch('ignore-gpu-blocklist');
+        app.commandLine.appendSwitch('enable-accelerated-video-decode');
+        app.commandLine.appendSwitch('enable-accelerated-video-encode');
+        app.commandLine.appendSwitch('enable-gpu-rasterization');
+        app.commandLine.appendSwitch('enable-zero-copy');
+    }
+} catch (e) {
+    console.warn('[FlowCue-Reels] Electron GPU/anti-throttle flags warning:', e.message);
+}
 
 function safeExistsSync(p) {
     try {
@@ -73,7 +91,60 @@ const VIDEOKIT_SRC = path.join(VIDEOKIT_ROOT, 'src');
 })();
 const VITE_PORT = Number(process.env.VITE_PORT) || 5179;
 const CTRL_PORT = Number(process.env.FLOWCUE_CTRL_PORT) || 5180;
+const CTRL_TOKEN = String(process.env.FLOWCUE_CTRL_TOKEN || '').trim() || crypto.randomBytes(24).toString('hex');
 const PY_FOCUS_UDP_PORT = Number(process.env.FLOWCUE_FOCUS_UDP_PORT) || 0;
+const ALLOWED_RENDERER_ORIGINS = new Set([
+    `http://127.0.0.1:${VITE_PORT}`,
+    `http://localhost:${VITE_PORT}`,
+]);
+const ALLOWED_VR_FILE_EXTS = new Set([
+    '.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.flv', '.wmv', '.ts',
+    '.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff',
+    '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac',
+    '.srt', '.ass', '.vtt', '.lrc', '.txt', '.json',
+]);
+
+function isPathInsideRoot(candidatePath, rootDir) {
+    try {
+        const resolvedCandidate = fs.existsSync(candidatePath)
+            ? fs.realpathSync(candidatePath)
+            : path.resolve(candidatePath);
+        const resolvedRoot = fs.existsSync(rootDir)
+            ? fs.realpathSync(rootDir)
+            : path.resolve(rootDir);
+        const normCand = process.platform === 'win32' ? resolvedCandidate.toLowerCase() : resolvedCandidate;
+        const normRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+        const rootPrefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+        return normCand === normRoot || normCand.startsWith(rootPrefix);
+    } catch (_) {
+        return false;
+    }
+}
+
+function isLoopbackHostHeader(req) {
+    const rawHost = String(req?.headers?.host || '').trim().toLowerCase();
+    if (!rawHost) return true;
+    if (rawHost.startsWith('[::1]')) {
+        const rest = rawHost.slice(5);
+        return rest === '' || /^:\d+$/.test(rest);
+    }
+    const hostOnly = rawHost.split(':', 1)[0];
+    return hostOnly === '127.0.0.1' || hostOnly === 'localhost';
+}
+
+function getAllowedCorsOrigin(req) {
+    const origin = String(req?.headers?.origin || '').trim();
+    return ALLOWED_RENDERER_ORIGINS.has(origin) ? origin : '';
+}
+
+function isValidCtrlToken(req) {
+    const provided = String(req?.headers?.['x-flowcue-ctrl-token'] || '');
+    if (!provided || !CTRL_TOKEN) return false;
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(CTRL_TOKEN, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+}
 const WORKBENCH_MODE = (process.env.FLOWCUE_WORKBENCH_MODE || 'batch-reels').trim();
 const ENHANCEMENTS_JS_PATH = path.join(__dirname, 'reels_flowcue_enhancements.js');
 // FlowCue 后台预热/嵌入前隐藏：主窗口创建后（显示前）立即移到屏幕外并隐藏任务栏按钮，嵌入 PyQt 后才真正可见，杜绝窗口外露浮动
@@ -118,6 +189,7 @@ const PRESET_DICT_KEYS = [
 ];
 
 const LATEST_VALUE_KEYS = [
+    'reels_default_subtitle_preset',
     'reels_align_language',
     'rbt_align_source',
     'rbt_align_txt_col',
@@ -126,9 +198,15 @@ const LATEST_VALUE_KEYS = [
     'reels_batch_config_autosave',
     'reels_autosave',
     'flowcue_dismissed_archive_paths',
+    'flowcue_reels_pref_subs',
+    'flowcue_reels_pref_loop',
+    'flowcue_reels_pref_overlays',
+    'flowcue_subtitle_preset_combos',
+    'flowcue_subtitle_preset_active_combo',
 ];
 
-const PRESET_KEYS = [...PRESET_DICT_KEYS, ...LATEST_VALUE_KEYS];
+const NESTED_SUBTITLE_PRESET_KEY = 'reels_subtitle_presets';
+const PRESET_KEYS = [NESTED_SUBTITLE_PRESET_KEY, ...PRESET_DICT_KEYS, ...LATEST_VALUE_KEYS];
 
 function readPresetSnapshotFile(filePath) {
     try {
@@ -167,10 +245,48 @@ function pickNewerPresetItem(existingItem, incomingItem) {
     return incomingItem;
 }
 
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function mergePresetEntries(entriesList) {
-    const mergedEntries = {};
+    const mergedEntries = Object.create(null);
+    // 专门深度合并 VideoKit「T 字幕 → 全样式预设」(reels_subtitle_presets: { default, presets, presetGroups })
+    {
+        let mergedSub = null;
+        for (const entries of entriesList) {
+            const rawStr = entries?.[NESTED_SUBTITLE_PRESET_KEY];
+            if (typeof rawStr !== 'string' || !rawStr.trim()) continue;
+            try {
+                const parsed = JSON.parse(rawStr);
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+                if (!mergedSub) {
+                    mergedSub = {
+                        default: (parsed.default && typeof parsed.default === 'object') ? { ...parsed.default } : {},
+                        presets: {},
+                        presetGroups: {},
+                    };
+                } else if (parsed.default && typeof parsed.default === 'object' && Object.keys(parsed.default).length > 0) {
+                    mergedSub.default = { ...mergedSub.default, ...parsed.default };
+                }
+                if (parsed.presets && typeof parsed.presets === 'object' && !Array.isArray(parsed.presets)) {
+                    for (const [pName, pVal] of Object.entries(parsed.presets)) {
+                        if (FORBIDDEN_PROTO_KEYS.has(pName)) continue;
+                        mergedSub.presets[pName] = pickNewerPresetItem(mergedSub.presets[pName], pVal);
+                    }
+                }
+                if (parsed.presetGroups && typeof parsed.presetGroups === 'object' && !Array.isArray(parsed.presetGroups)) {
+                    for (const [gName, gVal] of Object.entries(parsed.presetGroups)) {
+                        if (FORBIDDEN_PROTO_KEYS.has(gName)) continue;
+                        mergedSub.presetGroups[gName] = gVal;
+                    }
+                }
+            } catch (_) {}
+        }
+        if (mergedSub) {
+            mergedEntries[NESTED_SUBTITLE_PRESET_KEY] = JSON.stringify(mergedSub);
+        }
+    }
     for (const key of PRESET_DICT_KEYS) {
-        let combinedObj = {};
+        let combinedObj = Object.create(null);
         let hasAny = false;
         for (const entries of entriesList) {
             const rawStr = entries?.[key];
@@ -179,6 +295,7 @@ function mergePresetEntries(entriesList) {
                 const parsed = JSON.parse(rawStr);
                 if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                     for (const [pName, pVal] of Object.entries(parsed)) {
+                        if (FORBIDDEN_PROTO_KEYS.has(pName)) continue;
                         combinedObj[pName] = pickNewerPresetItem(combinedObj[pName], pVal);
                     }
                     hasAny = true;
@@ -208,21 +325,24 @@ function mergePresetEntries(entriesList) {
     // 其余所有键（字幕预设 reels_subtitle_presets、水印预设 reels_watermark_presets / reels_watermarks、
     // 卡片模板、画笔、封面预设等）原样保留：按 entriesList 顺序取最后一次有效值（越靠后越新）。
     // 旧版本只保留上面白名单中的键，重写预设文件时会把字幕预设、水印预设等全部丢掉 —— 这是预设丢失的根因。
-    const handled = new Set([...PRESET_DICT_KEYS, ...LATEST_VALUE_KEYS]);
+    const handled = new Set([NESTED_SUBTITLE_PRESET_KEY, ...PRESET_DICT_KEYS, ...LATEST_VALUE_KEYS]);
     for (const entries of entriesList) {
         if (!entries || typeof entries !== 'object') continue;
         for (const [key, rawStr] of Object.entries(entries)) {
-            if (handled.has(key)) continue;
+            if (handled.has(key) || FORBIDDEN_PROTO_KEYS.has(key)) continue;
             if (typeof key !== 'string' || key.length > 200) continue;
             if (typeof rawStr === 'string' && rawStr.length > 0) mergedEntries[key] = rawStr;
         }
     }
-    return mergedEntries;
+    return { ...mergedEntries };
 }
 
 function pickDictKeys(entries) {
     const out = {};
     if (!entries || typeof entries !== 'object') return out;
+    if (typeof entries[NESTED_SUBTITLE_PRESET_KEY] === 'string' && entries[NESTED_SUBTITLE_PRESET_KEY]) {
+        out[NESTED_SUBTITLE_PRESET_KEY] = entries[NESTED_SUBTITLE_PRESET_KEY];
+    }
     for (const key of PRESET_DICT_KEYS) {
         if (typeof entries[key] === 'string' && entries[key]) out[key] = entries[key];
     }
@@ -350,16 +470,141 @@ const MIME_MAP = {
 // 1. 启动静态 HTTP 服务供 Electron 主窗口加载 VideoKit/src
 const staticServer = http.createServer((req, res) => {
     try {
-        const parsedUrl = new URL(req.url || '/', `http://localhost:${VITE_PORT}`);
+        if (!isLoopbackHostHeader(req)) {
+            res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Forbidden Host');
+            return;
+        }
+        const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${VITE_PORT}`);
         let pathname = decodeURIComponent(parsedUrl.pathname || '/');
+        if (pathname.includes('\0')) {
+            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Bad Request');
+            return;
+        }
+        // Authenticated loopback HTTP 206 Range media fallback endpoint for <video>/<audio> when local-media:// fails
+        if (pathname === '/__flowcue_media__') {
+            const corsOrigin = getAllowedCorsOrigin(req);
+            const baseHeaders = {
+                'Accept-Ranges': 'bytes',
+                'Cache-Control': 'no-store',
+                'Vary': 'Origin',
+            };
+            if (corsOrigin) {
+                baseHeaders['Access-Control-Allow-Origin'] = corsOrigin;
+                baseHeaders['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS';
+                baseHeaders['Access-Control-Allow-Headers'] = 'Range, Content-Type, X-FlowCue-Ctrl-Token';
+            }
+            if (req.method === 'OPTIONS') {
+                res.writeHead(204, baseHeaders);
+                res.end();
+                return;
+            }
+            const qToken = String(parsedUrl.searchParams.get('token') || '');
+            let tokenOk = isValidCtrlToken(req);
+            if (!tokenOk && qToken && CTRL_TOKEN) {
+                const a = Buffer.from(qToken, 'utf8');
+                const b = Buffer.from(CTRL_TOKEN, 'utf8');
+                tokenOk = a.length === b.length && crypto.timingSafeEqual(a, b);
+            }
+            if (!tokenOk) {
+                res.writeHead(403, { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Forbidden');
+                return;
+            }
+            const rawMediaPath = String(parsedUrl.searchParams.get('path') || '').trim();
+            if (!rawMediaPath || rawMediaPath.includes('\0')) {
+                res.writeHead(400, { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Missing path');
+                return;
+            }
+            const resolvedMedia = path.resolve(rawMediaPath);
+            const mExt = path.extname(resolvedMedia).toLowerCase();
+            if (!ALLOWED_VR_FILE_EXTS.has(mExt)) {
+                res.writeHead(403, { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Forbidden extension');
+                return;
+            }
+            if (!fs.existsSync(resolvedMedia) || !fs.statSync(resolvedMedia).isFile()) {
+                res.writeHead(404, { ...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Not Found');
+                return;
+            }
+            const EXTRA_MIME = {
+                '.mov': 'video/quicktime', '.mkv': 'video/x-matroska', '.avi': 'video/x-msvideo',
+                '.m4v': 'video/mp4', '.flv': 'video/x-flv', '.wmv': 'video/x-ms-wmv', '.ts': 'video/mp2t',
+                '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.ogg': 'audio/ogg', '.flac': 'audio/flac',
+                '.bmp': 'image/bmp', '.tif': 'image/tiff', '.tiff': 'image/tiff',
+                '.srt': 'application/x-subrip', '.vtt': 'text/vtt', '.lrc': 'text/plain; charset=utf-8',
+                '.txt': 'text/plain; charset=utf-8',
+            };
+            const mStat = fs.statSync(resolvedMedia);
+            const mSize = mStat.size;
+            const mMime = MIME_MAP[mExt] || EXTRA_MIME[mExt] || 'application/octet-stream';
+            const mRange = req.headers.range;
+            let start = 0;
+            let end = Math.max(0, mSize - 1);
+            let status = 200;
+            if (mRange) {
+                const match = /^bytes=(\d*)-(\d*)$/i.exec(String(mRange).trim());
+                if (!match) {
+                    res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${mSize}` });
+                    res.end();
+                    return;
+                }
+                if (match[1] === '' && match[2] !== '') {
+                    const suffixLen = Math.min(mSize, parseInt(match[2], 10));
+                    start = Math.max(0, mSize - suffixLen);
+                } else {
+                    start = parseInt(match[1] || '0', 10);
+                    if (match[2] !== '') end = Math.min(end, parseInt(match[2], 10));
+                }
+                if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= mSize) {
+                    res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${mSize}` });
+                    res.end();
+                    return;
+                }
+                status = 206;
+            }
+            const chunkLen = Math.max(0, end - start + 1);
+            const outHeaders = {
+                ...baseHeaders,
+                'Content-Type': mMime,
+                'Content-Length': String(chunkLen),
+            };
+            if (status === 206) {
+                outHeaders['Content-Range'] = `bytes ${start}-${end}/${mSize}`;
+            }
+            res.writeHead(status, outHeaders);
+            if (req.method === 'HEAD') {
+                res.end();
+                return;
+            }
+            const stream = fs.createReadStream(resolvedMedia, { start, end });
+            res.on('close', () => { try { stream.destroy(); } catch (_) {} });
+            stream.on('error', () => { try { if (!res.writableEnded) res.end(); } catch (_) {} });
+            stream.pipe(res);
+            return;
+        }
         if (pathname === '/' || pathname === '') {
             pathname = '/index.html';
         }
-        const safeRel = path.normalize(pathname).replace(/^(\.\.(\/|\\|$))+/, '');
-        let filePath = path.join(VIDEOKIT_SRC, safeRel);
+        const relPath = pathname.replace(/^[/\\]+/, '');
+        const relParts = relPath.split(/[/\\]+/).filter(Boolean);
+        if (!relPath || relParts.some(seg => seg === '..' || seg.startsWith('.'))) {
+            res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Forbidden');
+            return;
+        }
+        let filePath = path.resolve(VIDEOKIT_SRC, relPath);
+        if (!isPathInsideRoot(filePath, VIDEOKIT_SRC)) {
+            res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Forbidden');
+            return;
+        }
         if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-            const altPath = path.join(VIDEOKIT_ROOT, safeRel);
-            if (fs.existsSync(altPath) && fs.statSync(altPath).isFile()) {
+            const altPath = path.resolve(VIDEOKIT_ROOT, relPath);
+            if (isPathInsideRoot(altPath, VIDEOKIT_ROOT) && fs.existsSync(altPath) && fs.statSync(altPath).isFile()) {
                 filePath = altPath;
             } else {
                 res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -372,32 +617,37 @@ const staticServer = http.createServer((req, res) => {
         const contentType = MIME_MAP[ext] || 'application/octet-stream';
         const stat = fs.statSync(filePath);
         const range = req.headers.range;
+        const corsOrigin = getAllowedCorsOrigin(req);
+        const corsHeaders = corsOrigin
+            ? { 'Access-Control-Allow-Origin': corsOrigin, 'Vary': 'Origin' }
+            : { 'Vary': 'Origin' };
 
         if (range) {
             const parts = range.replace(/bytes=/, '').split('-');
-            const start = parseInt(parts[0], 10) || 0;
-            const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+            const start = Math.max(0, Math.min(stat.size - 1, parseInt(parts[0], 10) || 0));
+            const rawEnd = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+            const end = Math.max(start, Math.min(stat.size - 1, Number.isFinite(rawEnd) ? rawEnd : stat.size - 1));
             const chunkSize = Math.max(0, end - start + 1);
             res.writeHead(206, {
                 'Content-Range': `bytes ${start}-${end}/${stat.size}`,
                 'Accept-Ranges': 'bytes',
                 'Content-Length': chunkSize,
                 'Content-Type': contentType,
-                'Access-Control-Allow-Origin': '*',
+                ...corsHeaders,
             });
             fs.createReadStream(filePath, { start, end }).pipe(res);
         } else {
             res.writeHead(200, {
                 'Content-Length': stat.size,
                 'Content-Type': contentType,
-                'Access-Control-Allow-Origin': '*',
                 'Cache-Control': 'no-cache',
+                ...corsHeaders,
             });
             fs.createReadStream(filePath).pipe(res);
         }
     } catch (err) {
         res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end(String(err.message || err));
+        res.end('Internal Server Error');
     }
 });
 
@@ -433,7 +683,9 @@ async function activateBatchReelsInRenderer(win) {
     const script = `
     (function() {
         try {
+            window.__FLOWCUE_VITE_PORT__ = ${VITE_PORT};
             window.__FLOWCUE_CTRL_PORT__ = ${CTRL_PORT};
+            window.__FLOWCUE_CTRL_TOKEN__ = ${JSON.stringify(CTRL_TOKEN)};
             // 恢复/合并所有持久化的字幕预设、覆层预设、字幕对齐语言及批量任务队列到 localStorage
             const diskPresets = ${presetsJson};
             const latestValueKeys = new Set([
@@ -443,6 +695,11 @@ async function activateBatchReelsInRenderer(win) {
                 'reels_batch_config_autosave',
                 'reels_autosave',
                 'flowcue_dismissed_archive_paths',
+                'flowcue_reels_pref_subs',
+                'flowcue_reels_pref_loop',
+                'flowcue_reels_pref_overlays',
+                'flowcue_subtitle_preset_combos',
+                'flowcue_subtitle_preset_active_combo',
             ]);
             const safeSetPresetJson = (key, objOrStr) => {
                 const raw = typeof objOrStr === 'string' ? objOrStr : JSON.stringify(objOrStr);
@@ -500,11 +757,34 @@ async function activateBatchReelsInRenderer(win) {
                             const diskObj = JSON.parse(diskValStr);
                             const curObj = JSON.parse(curStr);
                             if (diskObj && curObj && typeof diskObj === 'object' && typeof curObj === 'object' && !Array.isArray(diskObj)) {
-                                const mergedObj = { ...diskObj };
-                                for (const [pk, pv] of Object.entries(curObj)) {
-                                    mergedObj[pk] = pickNewerItem(mergedObj[pk], pv);
+                                if (k === 'reels_subtitle_presets') {
+                                    const mergedDefault = {
+                                        ...((diskObj.default && typeof diskObj.default === 'object' && !Array.isArray(diskObj.default)) ? diskObj.default : {}),
+                                        ...((curObj.default && typeof curObj.default === 'object' && !Array.isArray(curObj.default)) ? curObj.default : {}),
+                                    };
+                                    const mergedPresets = {
+                                        ...((diskObj.presets && typeof diskObj.presets === 'object' && !Array.isArray(diskObj.presets)) ? diskObj.presets : {}),
+                                    };
+                                    const curPresets = (curObj.presets && typeof curObj.presets === 'object' && !Array.isArray(curObj.presets)) ? curObj.presets : {};
+                                    for (const [pk, pv] of Object.entries(curPresets)) {
+                                        mergedPresets[pk] = pickNewerItem(mergedPresets[pk], pv);
+                                    }
+                                    const mergedGroups = {
+                                        ...((diskObj.presetGroups && typeof diskObj.presetGroups === 'object' && !Array.isArray(diskObj.presetGroups)) ? diskObj.presetGroups : {}),
+                                        ...((curObj.presetGroups && typeof curObj.presetGroups === 'object' && !Array.isArray(curObj.presetGroups)) ? curObj.presetGroups : {}),
+                                    };
+                                    safeSetPresetJson(k, {
+                                        default: mergedDefault,
+                                        presets: mergedPresets,
+                                        presetGroups: mergedGroups,
+                                    });
+                                } else {
+                                    const mergedObj = { ...diskObj };
+                                    for (const [pk, pv] of Object.entries(curObj)) {
+                                        mergedObj[pk] = pickNewerItem(mergedObj[pk], pv);
+                                    }
+                                    safeSetPresetJson(k, mergedObj);
                                 }
-                                safeSetPresetJson(k, mergedObj);
                             }
                         } catch (_) {}
                     }
@@ -597,7 +877,9 @@ async function activateVisualReviewInRenderer(win) {
     const script = `
     (function() {
         try {
+            window.__FLOWCUE_VITE_PORT__ = ${VITE_PORT};
             window.__FLOWCUE_CTRL_PORT__ = ${CTRL_PORT};
+            window.__FLOWCUE_CTRL_TOKEN__ = ${JSON.stringify(CTRL_TOKEN)};
             if (!document.getElementById('flowcue-embedded-style')) {
                 const style = document.createElement('style');
                 style.id = 'flowcue-embedded-style';
@@ -692,6 +974,11 @@ function enrichPayloadFromManifest(payload) {
             if ((!Array.isArray(data.segments) || data.segments.length === 0) && Array.isArray(m.clips)) {
                 data.segments = m.clips;
             }
+        } catch (_) {}
+    }
+    if (!data.srt_content && data.srt_path && fs.existsSync(data.srt_path)) {
+        try {
+            data.srt_content = fs.readFileSync(data.srt_path, 'utf8');
         } catch (_) {}
     }
     return data;
@@ -801,6 +1088,16 @@ async function injectFlowCueTaskIntoRenderer(win, rawPayload) {
             }
         }
 
+        // 若 FlowCue 传入了自动生成的透明 PNG 标题卡片 / 电话卡片覆层，自动按时间轴挂载到该任务
+        let injectedCardCount = 0;
+        if (task && Array.isArray(data.reels_card_overlays) && data.reels_card_overlays.length > 0) {
+            try {
+                if (typeof window.flowcueInjectReelsCardOverlays === 'function') {
+                    injectedCardCount = window.flowcueInjectReelsCardOverlays(task, data.reels_card_overlays);
+                }
+            } catch (_) {}
+        }
+
         // 立即持久化当前任务队列到 localStorage 及磁盘双备份，确保关闭软件重启后任务绝不丢失
         if (typeof _batchAutoSave === 'function') {
             try { _batchAutoSave({ skipSync: true }); } catch (_) {}
@@ -811,6 +1108,11 @@ async function injectFlowCueTaskIntoRenderer(win, rawPayload) {
 
         if (typeof _renderBatchTable === 'function') {
             try { _renderBatchTable(); } catch (_) {}
+        }
+        if (typeof _renderTaskList === 'function') {
+            try { _renderTaskList(); } catch (_) {}
+        } else if (typeof window._renderTaskList === 'function') {
+            try { window._renderTaskList(); } catch (_) {}
         }
         if (typeof reelsPreviewZoom === 'function') {
             setTimeout(() => reelsPreviewZoom('fit'), 150);
@@ -826,11 +1128,295 @@ async function injectFlowCueTaskIntoRenderer(win, rawPayload) {
             taskId: task?.id || '',
             fileName: task?.fileName || '',
             segmentCount: Array.isArray(task?.segments) ? task.segments.length : 0,
+            cardCount: injectedCardCount,
             totalTasks: window._reelsState?.tasks?.length || 0,
         };
     })();
     `;
     return await win.webContents.executeJavaScript(js, true);
+}
+
+async function injectTaskBatchIntoRenderer(win, rawItems, options = {}) {
+    if (!win || win.isDestroyed()) {
+        throw new Error('Reels 窗口尚未就绪');
+    }
+    const items = Array.isArray(rawItems) ? rawItems : [];
+    if (items.length === 0) {
+        return { ok: true, count: 0, totalTasks: 0, results: [] };
+    }
+    const CHUNK_SIZE = 25;
+    const silentAll = !!options.silentToast;
+    const allResults = [];
+
+    for (let offset = 0; offset < items.length; offset += CHUNK_SIZE) {
+        const chunkRaw = items.slice(offset, offset + CHUNK_SIZE);
+        const chunk = chunkRaw.map(enrichPayloadFromManifest);
+        const isFinalChunk = (offset + CHUNK_SIZE) >= items.length;
+        const serializedChunk = JSON.stringify(chunk);
+        const js = `
+        (async function() {
+            const batch = ${serializedChunk};
+            const isFinalChunk = ${isFinalChunk ? 'true' : 'false'};
+            const totalBatchCount = ${items.length};
+            const silentAll = ${silentAll ? 'true' : 'false'};
+            const normPath = (p) => String(p || '').replace(/\\\\/g, '/').trim().toLowerCase();
+
+            const reelsTabBtn = document.querySelector('button.tab[data-tab="batch-reels"]');
+            if (reelsTabBtn && !reelsTabBtn.classList.contains('active')) {
+                reelsTabBtn.click();
+            }
+            if (typeof window.reelsCreateTaskFromAutoEditResult !== 'function') {
+                throw new Error('reelsCreateTaskFromAutoEditResult 尚未加载完成');
+            }
+
+            // 暂缓批量循环内每条任务都会触发的表格重绘、磁盘备份与媒体解码器重建（避免 38× 重绘 + 152× local-media 抢占超时）
+            const noop = () => {};
+            const saved = [];
+            const deferGlobal = (name, replacement = noop) => {
+                let winOrig = undefined;
+                let winSet = false;
+                try {
+                    winOrig = window[name];
+                } catch (_) {}
+                let bareOrig = undefined;
+                let bareSet = false;
+                try {
+                    if (name === '_renderBatchTable' && typeof _renderBatchTable === 'function') bareOrig = _renderBatchTable;
+                    else if (name === '_renderTaskList' && typeof _renderTaskList === 'function') bareOrig = _renderTaskList;
+                    else if (name === 'reelsSelectTask' && typeof reelsSelectTask === 'function') bareOrig = reelsSelectTask;
+                    else if (name === 'reelsUpdatePreview' && typeof reelsUpdatePreview === 'function') bareOrig = reelsUpdatePreview;
+                    else if (name === 'reelsOnWorkModeChange' && typeof reelsOnWorkModeChange === 'function') bareOrig = reelsOnWorkModeChange;
+                    else if (name === '_batchAutoSave' && typeof _batchAutoSave === 'function') bareOrig = _batchAutoSave;
+                    else if (name === '__flowcueBackupStorageNow' && typeof __flowcueBackupStorageNow === 'function') bareOrig = __flowcueBackupStorageNow;
+                } catch (_) {}
+                const sameBinding = (typeof winOrig === 'function' && bareOrig === winOrig);
+                if (typeof winOrig === 'function' && winOrig !== replacement) {
+                    try {
+                        window[name] = replacement;
+                        winSet = true;
+                    } catch (_) {}
+                }
+                if (!sameBinding && typeof bareOrig === 'function' && bareOrig !== replacement) {
+                    try {
+                        if (name === '_renderBatchTable') { _renderBatchTable = replacement; bareSet = true; }
+                        else if (name === '_renderTaskList') { _renderTaskList = replacement; bareSet = true; }
+                        else if (name === 'reelsSelectTask') { reelsSelectTask = replacement; bareSet = true; }
+                        else if (name === 'reelsUpdatePreview') { reelsUpdatePreview = replacement; bareSet = true; }
+                        else if (name === 'reelsOnWorkModeChange') { reelsOnWorkModeChange = replacement; bareSet = true; }
+                        else if (name === '_batchAutoSave') { _batchAutoSave = replacement; bareSet = true; }
+                        else if (name === '__flowcueBackupStorageNow') { __flowcueBackupStorageNow = replacement; bareSet = true; }
+                    } catch (_) {}
+                }
+                saved.push({ name, winOrig, winSet, bareOrig, bareSet });
+            };
+            const restoreAllDeferred = () => {
+                for (let i = saved.length - 1; i >= 0; i--) {
+                    const s = saved[i];
+                    if (s.winSet && typeof s.winOrig === 'function') {
+                        try {
+                            window[s.name] = s.winOrig;
+                        } catch (_) {}
+                    }
+                    if (s.bareSet && typeof s.bareOrig === 'function') {
+                        try {
+                            if (s.name === '_renderBatchTable') _renderBatchTable = s.bareOrig;
+                            else if (s.name === '_renderTaskList') _renderTaskList = s.bareOrig;
+                            else if (s.name === 'reelsSelectTask') reelsSelectTask = s.bareOrig;
+                            else if (s.name === 'reelsUpdatePreview') reelsUpdatePreview = s.bareOrig;
+                            else if (s.name === 'reelsOnWorkModeChange') reelsOnWorkModeChange = s.bareOrig;
+                            else if (s.name === '_batchAutoSave') _batchAutoSave = s.bareOrig;
+                            else if (s.name === '__flowcueBackupStorageNow') __flowcueBackupStorageNow = s.bareOrig;
+                        } catch (_) {}
+                    }
+                }
+            };
+
+            deferGlobal('_renderBatchTable');
+            deferGlobal('_renderTaskList');
+            deferGlobal('reelsSelectTask');
+            deferGlobal('reelsUpdatePreview');
+            deferGlobal('reelsOnWorkModeChange');
+            deferGlobal('_batchAutoSave');
+            deferGlobal('__flowcueBackupStorageNow');
+
+            const chunkResults = [];
+            let lastTaskId = '';
+            try {
+                for (const data of batch) {
+                    const targetVideoNorm = normPath(data.video_path || data.output_path || '');
+                    const existingTasks = Array.isArray(window._reelsState?.tasks) ? window._reelsState.tasks : [];
+                    const existingIdx = targetVideoNorm
+                        ? existingTasks.findIndex(t => normPath(t?.videoPath || t?.bgPath || t?.autoEditProject?.outputPath || '') === targetVideoNorm)
+                        : -1;
+
+                    if (data.skip_if_exists && existingIdx >= 0) {
+                        chunkResults.push({
+                            ok: true,
+                            skippedExisting: true,
+                            taskId: existingTasks[existingIdx]?.id || '',
+                            fileName: existingTasks[existingIdx]?.fileName || '',
+                            segmentCount: Array.isArray(existingTasks[existingIdx]?.segments) ? existingTasks[existingIdx].segments.length : 0,
+                            totalTasks: existingTasks.length,
+                        });
+                        continue;
+                    }
+
+                    if (!data.skip_if_exists && targetVideoNorm) {
+                        try {
+                            const dismissed = JSON.parse(localStorage.getItem('flowcue_dismissed_archive_paths') || '[]');
+                            if (Array.isArray(dismissed) && dismissed.includes(targetVideoNorm)) {
+                                localStorage.setItem('flowcue_dismissed_archive_paths', JSON.stringify(dismissed.filter(p => p !== targetVideoNorm)));
+                            }
+                        } catch (_) {}
+                        if (existingIdx >= 0) {
+                            const oldTaskId = existingTasks[existingIdx]?.id;
+                            existingTasks.splice(existingIdx, 1);
+                            try {
+                                if (typeof _batchTableState === 'object' && Array.isArray(_batchTableState?.tabs)) {
+                                    for (const tab of _batchTableState.tabs) {
+                                        if (Array.isArray(tab?.tasks)) {
+                                            tab.tasks = tab.tasks.filter(t => t?.id !== oldTaskId && normPath(t?.videoPath || t?.bgPath || '') !== targetVideoNorm);
+                                        }
+                                    }
+                                }
+                            } catch (_) {}
+                        }
+                    }
+
+                    const autoEditResult = {
+                        output_path: data.video_path || data.output_path || '',
+                        srt_path: data.srt_path || '',
+                        srt_content: data.srt_content || '',
+                        output_duration: Number(data.duration || data.output_duration || 0),
+                        project_path: data.manifest_path || data.project_path || '',
+                        output_dir: data.output_dir || '',
+                        review_segments: Array.isArray(data.segments) ? data.segments : [],
+                    };
+                    const task = await window.reelsCreateTaskFromAutoEditResult(autoEditResult, {
+                        baseName: data.project_name || undefined,
+                        skipRecoveryCollection: true,
+                    });
+
+                    if (task && Array.isArray(task.segments) && task.segments.length > 0) {
+                        const globalWords = Array.isArray(data.words) ? data.words : [];
+                        if (globalWords.length > 0) {
+                            for (const seg of task.segments) {
+                                const sStart = Number(seg.start || 0);
+                                const sEnd = Number(seg.end || 0);
+                                const matched = globalWords.filter(w => {
+                                    const ws = Number(w.start ?? 0);
+                                    const we = Number(w.end ?? ws);
+                                    const mid = (ws + we) * 0.5;
+                                    return mid >= (sStart - 0.12) && mid <= (sEnd + 0.12);
+                                }).map(w => ({
+                                    word: String(w.word || '').trim(),
+                                    start: Number(w.start || 0),
+                                    end: Number(w.end || 0),
+                                })).filter(w => w.word);
+                                if (matched.length > 0) seg.words = matched;
+                            }
+                        }
+                        if (typeof window.reelsArchiveTaskToActiveBatchTab === 'function') {
+                            try { window.reelsArchiveTaskToActiveBatchTab(task); } catch (_) {}
+                        }
+                    }
+
+                    let injectedCardCount = 0;
+                    if (task && Array.isArray(data.reels_card_overlays) && data.reels_card_overlays.length > 0) {
+                        try {
+                            if (typeof window.flowcueInjectReelsCardOverlays === 'function') {
+                                injectedCardCount = window.flowcueInjectReelsCardOverlays(task, data.reels_card_overlays);
+                            }
+                        } catch (_) {}
+                    }
+
+                    if (task?.id) lastTaskId = String(task.id);
+                    chunkResults.push({
+                        ok: true,
+                        taskId: task?.id || '',
+                        fileName: task?.fileName || '',
+                        segmentCount: Array.isArray(task?.segments) ? task.segments.length : 0,
+                        cardCount: injectedCardCount,
+                        totalTasks: window._reelsState?.tasks?.length || 0,
+                    });
+                }
+            } finally {
+                restoreAllDeferred();
+            }
+
+            if (isFinalChunk) {
+                try {
+                    const workMode = document.getElementById('reels-work-mode');
+                    if (workMode) {
+                        workMode.value = 'voiced_bg';
+                        if (typeof reelsOnWorkModeChange === 'function') reelsOnWorkModeChange();
+                    }
+                } catch (_) {}
+                if (typeof _batchAutoSave === 'function') {
+                    try { _batchAutoSave({ skipSync: true }); } catch (_) {}
+                }
+                if (typeof window.__flowcueBackupStorageNow === 'function') {
+                    try { window.__flowcueBackupStorageNow(); } catch (_) {}
+                }
+                if (typeof _renderBatchTable === 'function') {
+                    try { _renderBatchTable(); } catch (_) {}
+                }
+                if (typeof _renderTaskList === 'function') {
+                    try { _renderTaskList(); } catch (_) {}
+                } else if (typeof window._renderTaskList === 'function') {
+                    try { window._renderTaskList(); } catch (_) {}
+                }
+                const allTasks = Array.isArray(window._reelsState?.tasks) ? window._reelsState.tasks : [];
+                if (allTasks.length > 0) {
+                    let targetIdx = lastTaskId ? allTasks.findIndex(t => String(t?.id || '') === lastTaskId) : -1;
+                    if (targetIdx < 0) targetIdx = Math.max(0, Math.min(allTasks.length - 1, Number(window._reelsState?.selectedIdx ?? 0)));
+                    if (typeof reelsSelectTask === 'function') {
+                        try { reelsSelectTask(targetIdx); } catch (_) {}
+                    }
+                    if (window.ReelsPreviewV2 && typeof window.ReelsPreviewV2.isOpen === 'function' && window.ReelsPreviewV2.isOpen()) {
+                        try {
+                            if (typeof window.ReelsPreviewV2.resetForTaskSwitch === 'function') {
+                                window.ReelsPreviewV2.resetForTaskSwitch();
+                            }
+                        } catch (_) {}
+                        setTimeout(() => {
+                            try {
+                                const bgEl = document.querySelector('[data-role="bg-video"]');
+                                if (bgEl && (bgEl.error || bgEl.readyState < 1) && typeof window.ReelsPreviewV2?.recover === 'function') {
+                                    window.ReelsPreviewV2.recover('batch-import-done');
+                                }
+                            } catch (_) {}
+                        }, 200);
+                    } else if (typeof reelsUpdatePreview === 'function') {
+                        try { reelsUpdatePreview(true); } catch (_) {}
+                    }
+                }
+                if (typeof reelsPreviewZoom === 'function') {
+                    setTimeout(() => { try { reelsPreviewZoom('fit'); } catch (_) {} }, 150);
+                }
+                if (!silentAll && totalBatchCount > 1 && typeof showToast === 'function') {
+                    showToast('🎉 已批量将 ' + totalBatchCount + ' 个合并成片送入 批量Reels！', 'success', 5000);
+                }
+            }
+            return {
+                ok: true,
+                results: chunkResults,
+                totalTasks: window._reelsState?.tasks?.length || 0,
+            };
+        })();
+        `;
+        const chunkRes = await win.webContents.executeJavaScript(js, true);
+        if (chunkRes && Array.isArray(chunkRes.results)) {
+            allResults.push(...chunkRes.results);
+        }
+    }
+
+    return {
+        ok: true,
+        count: allResults.length,
+        totalTasks: allResults.length > 0 ? allResults[allResults.length - 1].totalTasks : 0,
+        results: allResults,
+    };
 }
 
 function execJsWithTimeout(win, jsCode, timeoutMs = 1500) {
@@ -934,6 +1520,9 @@ app.on('browser-window-created', (_event, win) => {
     try {
         win.setMenuBarVisibility(false);
         win.setAutoHideMenuBar(true);
+        if (win.webContents && typeof win.webContents.setBackgroundThrottling === 'function') {
+            win.webContents.setBackgroundThrottling(false);
+        }
     } catch (_) {}
 
     // 如果创建的是主窗口（非隐藏的存储迁移小窗口 / 非模板窗口），立即记录句柄供 PyQt6 嵌入；
@@ -996,37 +1585,71 @@ app.on('browser-window-created', (_event, win) => {
 });
 
 // 3. 启动控制 HTTP 服务，供 FlowCue (PyQt6) 通信
+const MAX_CTRL_BODY_BYTES = 20 * 1024 * 1024;
 function readJsonBody(req) {
-    return new Promise((resolve) => {
-        let body = '';
-        req.on('data', (chunk) => { body += chunk; });
+    return new Promise((resolve, reject) => {
+        let size = 0;
+        const chunks = [];
+        let aborted = false;
+        req.on('data', (chunk) => {
+            if (aborted) return;
+            size += chunk.length;
+            if (size > MAX_CTRL_BODY_BYTES) {
+                aborted = true;
+                const err = new Error('Payload too large');
+                err.statusCode = 413;
+                reject(err);
+                return;
+            }
+            chunks.push(chunk);
+        });
         req.on('end', () => {
-            if (!body) return resolve({});
+            if (aborted) return;
+            if (!chunks.length) return resolve({});
             try {
-                resolve(JSON.parse(body));
+                resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
             } catch {
                 resolve({});
             }
         });
+        req.on('error', (err) => {
+            if (!aborted) reject(err);
+        });
     });
 }
 
-function sendJson(res, status, obj) {
+function sendJson(req, res, status, obj) {
     const payload = JSON.stringify(obj);
-    res.writeHead(status, {
+    const corsOrigin = getAllowedCorsOrigin(req);
+    const headers = {
         'Content-Type': 'application/json; charset=utf-8',
         'Content-Length': Buffer.byteLength(payload),
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Content-Type',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    });
+        'Vary': 'Origin',
+    };
+    if (corsOrigin) {
+        headers['Access-Control-Allow-Origin'] = corsOrigin;
+        headers['Access-Control-Allow-Headers'] = 'Content-Type, X-FlowCue-Ctrl-Token';
+        headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    }
+    res.writeHead(status, headers);
     res.end(payload);
 }
 
 const ctrlServer = http.createServer(async (req, res) => {
+    const reply = (status, obj) => sendJson(req, res, status, obj);
     try {
+        if (!isLoopbackHostHeader(req)) {
+            return reply(403, { ok: false, error: 'Forbidden Host' });
+        }
         if (req.method === 'OPTIONS') {
-            return sendJson(res, 200, { ok: true });
+            if (!getAllowedCorsOrigin(req)) {
+                return reply(403, { ok: false, error: 'Forbidden origin' });
+            }
+            return reply(200, { ok: true });
+        }
+
+        if (!isValidCtrlToken(req)) {
+            return reply(403, { ok: false, error: 'Unauthorized control token' });
         }
 
         const parsed = new URL(req.url || '/', `http://127.0.0.1:${CTRL_PORT}`);
@@ -1043,7 +1666,8 @@ const ctrlServer = http.createServer(async (req, res) => {
                             taskCount: window._reelsState?.tasks?.length || 0,
                             selectedIdx: window._reelsState?.selectedIdx ?? -1,
                             isExporting: !!window._reelsState?.isExporting,
-                            limitUnder3Min: !!(typeof window.flowcueGetLimitUnder3Min === 'function' ? window.flowcueGetLimitUnder3Min() : (localStorage.getItem('flowcue_reels_limit_under_3min') !== '0'))
+                            limitUnder3Min: !!(typeof window.flowcueGetLimitUnder3Min === 'function' ? window.flowcueGetLimitUnder3Min() : (localStorage.getItem('flowcue_reels_limit_under_3min') !== '0')),
+                            slimMode: !!(typeof window.flowcueGetSlimMode === 'function' ? window.flowcueGetSlimMode() : (localStorage.getItem('flowcue_reels_slim_mode') !== '0'))
                         })`,
                         400
                     );
@@ -1052,7 +1676,7 @@ const ctrlServer = http.createServer(async (req, res) => {
                     }
                 } catch (_) {}
             }
-            return sendJson(res, 200, {
+            return reply(200, {
                 ok: true,
                 ready: rendererReady && hwnd > 0,
                 hwnd,
@@ -1080,32 +1704,151 @@ const ctrlServer = http.createServer(async (req, res) => {
                     true
                 );
             }
-            return sendJson(res, 200, { ok: true, limitUnder3Min: checked });
+            return reply(200, { ok: true, limitUnder3Min: checked });
+        }
+
+        if (req.method === 'POST' && pathname === '/set-slim-mode') {
+            const body = await readJsonBody(req);
+            const enabled = !!body?.enabled;
+            if (capturedMainWindow && !capturedMainWindow.isDestroyed()) {
+                await capturedMainWindow.webContents.executeJavaScript(
+                    `(() => {
+                        if (typeof window.flowcueSetSlimMode === 'function') {
+                            return window.flowcueSetSlimMode(${enabled ? 'true' : 'false'});
+                        }
+                        localStorage.setItem('flowcue_reels_slim_mode', ${enabled ? "'1'" : "'0'"});
+                        return ${enabled ? 'true' : 'false'};
+                    })()`,
+                    true
+                );
+            }
+            return reply(200, { ok: true, slimMode: enabled });
+        }
+
+        if (req.method === 'POST' && pathname === '/inject-task-cards') {
+            const body = await readJsonBody(req);
+            const items = Array.isArray(body?.items) ? body.items : [];
+            if (!capturedMainWindow || capturedMainWindow.isDestroyed()) {
+                return reply(503, { ok: false, error: '批量Reels 窗口尚未就绪' });
+            }
+            const serialized = JSON.stringify(items);
+            const resCards = await capturedMainWindow.webContents.executeJavaScript(
+                `(() => {
+                    const items = ${serialized};
+                    const normPath = (p) => String(p || '').replace(/\\\\/g, '/').trim().toLowerCase();
+                    const tasks = Array.isArray(window._reelsState?.tasks) ? window._reelsState.tasks : [];
+                    let updatedTasks = 0;
+                    let totalCards = 0;
+                    for (const it of items) {
+                        const targetNorm = normPath(it?.video_path || '');
+                        if (!targetNorm || !Array.isArray(it?.reels_card_overlays) || it.reels_card_overlays.length === 0) continue;
+                        const matchTask = tasks.find(t => normPath(t?.videoPath || t?.bgPath || t?.autoEditProject?.outputPath || '') === targetNorm);
+                        if (matchTask && typeof window.flowcueInjectReelsCardOverlays === 'function') {
+                            const cnt = window.flowcueInjectReelsCardOverlays(matchTask, it.reels_card_overlays);
+                            if (cnt > 0) { updatedTasks++; totalCards += cnt; }
+                            const cutoff = Number(it?.trim_subtitle_before_sec || 0);
+                            if (cutoff > 0.05 && typeof window.flowcueTrimLeadingSubtitlesForTask === 'function') {
+                                window.flowcueTrimLeadingSubtitlesForTask(matchTask, cutoff);
+                            }
+                        }
+                    }
+                    if (updatedTasks > 0) {
+                        if (typeof _batchAutoSave === 'function') { try { _batchAutoSave({ skipSync: true }); } catch (_) {} }
+                        if (typeof window.__flowcueBackupStorageNow === 'function') { try { window.__flowcueBackupStorageNow(); } catch (_) {} }
+                        if (typeof _renderBatchTable === 'function') { try { _renderBatchTable(); } catch (_) {} }
+                    }
+                    return { ok: true, updatedTasks, totalCards };
+                })()`,
+                true
+            );
+            return reply(200, resCards || { ok: true, updatedTasks: 0, totalCards: 0 });
+        }
+
+        if (req.method === 'GET' && pathname === '/get-auto-configure-context') {
+            if (!rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
+                return reply(503, { ok: false, error: '批量Reels 窗口尚未就绪' });
+            }
+            const ctxData = await capturedMainWindow.webContents.executeJavaScript(
+                `(() => {
+                    if (typeof window.flowcueGetAutoConfigureContext === 'function') {
+                        return window.flowcueGetAutoConfigureContext();
+                    }
+                    return { ok: false, error: 'flowcueGetAutoConfigureContext 尚未加载完成，请稍后重试' };
+                })()`,
+                true
+            );
+            return reply(200, ctxData || { ok: false, error: '无法读取批量Reels当前队列' });
+        }
+
+        if (req.method === 'POST' && pathname === '/apply-auto-configure') {
+            const body = await readJsonBody(req);
+            const plans = Array.isArray(body?.plans) ? body.plans : [];
+            if (!rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
+                return reply(503, { ok: false, error: '批量Reels 窗口尚未就绪' });
+            }
+            const serialized = JSON.stringify(plans);
+            const applyRes = await capturedMainWindow.webContents.executeJavaScript(
+                `(() => {
+                    const plans = ${serialized};
+                    if (typeof window.flowcueApplyAutoConfigurePlans === 'function') {
+                        return window.flowcueApplyAutoConfigurePlans(plans);
+                    }
+                    return { ok: false, error: 'flowcueApplyAutoConfigurePlans 尚未加载完成' };
+                })()`,
+                true
+            );
+            return reply(200, applyRes || { ok: false, error: '应用自动配装失败' });
+        }
+
+        if (req.method === 'POST' && pathname === '/restore-trimmed-subtitles') {
+            if (!rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
+                return reply(503, { ok: false, error: '批量Reels 窗口尚未就绪' });
+            }
+            const resRestore = await capturedMainWindow.webContents.executeJavaScript(
+                `(() => {
+                    if (typeof window.flowcueRestoreAllTrimmedSubtitles === 'function') {
+                        return window.flowcueRestoreAllTrimmedSubtitles();
+                    }
+                    return { ok: false, error: 'flowcueRestoreAllTrimmedSubtitles 尚未加载完成' };
+                })()`,
+                true
+            );
+            return reply(200, resRestore || { ok: false, error: '恢复开头字幕失败' });
         }
 
         if (req.method === 'POST' && pathname === '/load-visual-review-folder') {
             const body = await readJsonBody(req);
             const folderPath = body?.folder_path || body?.folderPath || '';
             if (!folderPath) {
-                return sendJson(res, 400, { ok: false, error: '缺少 folder_path' });
+                return reply(400, { ok: false, error: '缺少 folder_path' });
             }
             if (!rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
                 pendingTasks.push({ folder_path: folderPath });
-                return sendJson(res, 200, { ok: true, queued: true, folderPath });
+                return reply(200, { ok: true, queued: true, folderPath });
             }
             const result = await injectVisualReviewFolderIntoRenderer(capturedMainWindow, folderPath);
-            return sendJson(res, 200, result);
+            return reply(200, result);
         }
 
         if (req.method === 'POST' && pathname === '/visual-review-delete-file') {
             const body = await readJsonBody(req);
             const rawPath = String(body?.filePath || body?.file_path || '').trim();
             if (!rawPath) {
-                return sendJson(res, 400, { ok: false, error: '缺少文件路径 filePath' });
+                return reply(400, { ok: false, error: '缺少文件路径 filePath' });
+            }
+            if (!path.isAbsolute(rawPath) || /^(\\\\|\/\/)/.test(rawPath) || /[\0\r\n]/.test(rawPath) || rawPath.split(/[/\\]+/).includes('..')) {
+                return reply(400, { ok: false, error: '非法文件路径' });
             }
             const targetPath = path.resolve(rawPath);
+            if (!ALLOWED_VR_FILE_EXTS.has(path.extname(targetPath).toLowerCase())) {
+                return reply(403, { ok: false, error: '仅允许删除媒体或审核素材文件' });
+            }
             if (!fs.existsSync(targetPath)) {
-                return sendJson(res, 200, { ok: true, alreadyGone: true, deletedPath: targetPath });
+                return reply(200, { ok: true, alreadyGone: true, deletedPath: targetPath });
+            }
+            const lstat = fs.lstatSync(targetPath);
+            if (!lstat.isFile() || lstat.isSymbolicLink()) {
+                return reply(403, { ok: false, error: '仅允许删除普通文件，禁止删除目录或符号链接' });
             }
             let lastErr = null;
             let deleted = false;
@@ -1128,23 +1871,33 @@ const ctrlServer = http.createServer(async (req, res) => {
                 }
             }
             if (!deleted) {
-                return sendJson(res, 500, {
+                return reply(500, {
                     ok: false,
                     error: `删除文件失败: ${lastErr ? (lastErr.message || String(lastErr)) : '未知错误'}`,
                 });
             }
-            return sendJson(res, 200, { ok: true, deletedPath: targetPath });
+            return reply(200, { ok: true, deletedPath: targetPath });
         }
 
         if (req.method === 'POST' && pathname === '/visual-review-defer-file') {
             const body = await readJsonBody(req);
             const rawPath = String(body?.filePath || body?.file_path || '').trim();
             if (!rawPath) {
-                return sendJson(res, 400, { ok: false, error: '缺少文件路径 filePath' });
+                return reply(400, { ok: false, error: '缺少文件路径 filePath' });
+            }
+            if (!path.isAbsolute(rawPath) || /^(\\\\|\/\/)/.test(rawPath) || /[\0\r\n]/.test(rawPath) || rawPath.split(/[/\\]+/).includes('..')) {
+                return reply(400, { ok: false, error: '非法文件路径' });
             }
             const targetPath = path.resolve(rawPath);
+            if (!ALLOWED_VR_FILE_EXTS.has(path.extname(targetPath).toLowerCase())) {
+                return reply(403, { ok: false, error: '仅允许暂缓媒体或审核素材文件' });
+            }
             if (!fs.existsSync(targetPath)) {
-                return sendJson(res, 404, { ok: false, error: `文件不存在: ${targetPath}` });
+                return reply(404, { ok: false, error: `文件不存在: ${targetPath}` });
+            }
+            const lstat = fs.lstatSync(targetPath);
+            if (!lstat.isFile() || lstat.isSymbolicLink()) {
+                return reply(403, { ok: false, error: '仅允许移动普通文件，禁止移动目录或符号链接' });
             }
             const parentDir = path.dirname(targetPath);
             const deferDir = path.join(parentDir, '暂缓');
@@ -1181,12 +1934,12 @@ const ctrlServer = http.createServer(async (req, res) => {
                 }
             }
             if (!moved) {
-                return sendJson(res, 500, {
+                return reply(500, {
                     ok: false,
                     error: `移动到暂缓文件夹失败: ${lastErr ? (lastErr.message || String(lastErr)) : '未知错误'}`,
                 });
             }
-            return sendJson(res, 200, { ok: true, srcPath: targetPath, destPath, deferDir });
+            return reply(200, { ok: true, srcPath: targetPath, destPath, deferDir });
         }
 
         if (req.method === 'POST' && pathname === '/save-export-titles-presets') {
@@ -1194,7 +1947,7 @@ const ctrlServer = http.createServer(async (req, res) => {
             const content = String(body?.content ?? '');
             const defaultName = String(body?.defaultName || '批量Reels_标题与覆层预设导出.tsv');
             if (!electron.dialog || typeof electron.dialog.showSaveDialog !== 'function') {
-                return sendJson(res, 500, { ok: false, error: '当前环境不支持保存对话框' });
+                return reply(500, { ok: false, error: '当前环境不支持保存对话框' });
             }
             const dialogOpts = {
                 title: '导出批量Reels标题与覆层预设名称',
@@ -1209,26 +1962,50 @@ const ctrlServer = http.createServer(async (req, res) => {
                 ? await electron.dialog.showSaveDialog(capturedMainWindow, dialogOpts)
                 : await electron.dialog.showSaveDialog(dialogOpts);
             if (saveRes.canceled || !saveRes.filePath) {
-                return sendJson(res, 200, { ok: false, canceled: true });
+                return reply(200, { ok: false, canceled: true });
             }
             let outText = content;
             if (saveRes.filePath.toLowerCase().endsWith('.csv') && !outText.startsWith('\uFEFF')) {
                 outText = '\uFEFF' + outText;
             }
             fs.writeFileSync(saveRes.filePath, outText, 'utf8');
-            return sendJson(res, 200, { ok: true, filePath: saveRes.filePath });
+            return reply(200, { ok: true, filePath: saveRes.filePath });
+        }
+
+        if (req.method === 'POST' && pathname === '/save-export-subtitle-presets') {
+            const body = await readJsonBody(req);
+            const content = String(body?.content ?? '');
+            const defaultName = String(body?.defaultName || 'subtitle_presets.json');
+            if (!electron.dialog || typeof electron.dialog.showSaveDialog !== 'function') {
+                return reply(500, { ok: false, error: '当前环境不支持保存对话框' });
+            }
+            const dialogOpts = {
+                title: '导出最新字幕预设 (JSON)',
+                defaultPath: defaultName,
+                filters: [
+                    { name: '字幕预设 JSON (*.json)', extensions: ['json'] },
+                ],
+            };
+            const saveRes = (capturedMainWindow && !capturedMainWindow.isDestroyed())
+                ? await electron.dialog.showSaveDialog(capturedMainWindow, dialogOpts)
+                : await electron.dialog.showSaveDialog(dialogOpts);
+            if (saveRes.canceled || !saveRes.filePath) {
+                return reply(200, { ok: false, canceled: true });
+            }
+            fs.writeFileSync(saveRes.filePath, content, 'utf8');
+            return reply(200, { ok: true, filePath: saveRes.filePath });
         }
 
         if (req.method === 'POST' && pathname === '/focus-hwnd') {
             notifyPythonFocusHwnd();
-            return sendJson(res, 200, { ok: true });
+            return reply(200, { ok: true });
         }
 
         if (req.method === 'POST' && pathname === '/backup-presets') {
             const body = await readJsonBody(req);
             const entries = body && typeof body.entries === 'object' ? body.entries : {};
             syncAndBackupPresetFiles(entries);
-            return sendJson(res, 200, { ok: true, primary: PRESET_FILE_PRIMARY, backup: PRESET_FILE_BACKUP });
+            return reply(200, { ok: true, primary: PRESET_FILE_PRIMARY, backup: PRESET_FILE_BACKUP });
         }
 
         if (req.method === 'POST' && pathname === '/focus-reels') {
@@ -1236,7 +2013,7 @@ const ctrlServer = http.createServer(async (req, res) => {
                 await activateBatchReelsInRenderer(capturedMainWindow);
                 notifyPythonFocusHwnd();
             }
-            return sendJson(res, 200, { ok: true });
+            return reply(200, { ok: true });
         }
 
         if (req.method === 'POST' && pathname === '/toggle-header') {
@@ -1249,9 +2026,9 @@ const ctrlServer = http.createServer(async (req, res) => {
                     })()`,
                     true
                 );
-                return sendJson(res, 200, { ok: true, embedded });
+                return reply(200, { ok: true, embedded });
             }
-            return sendJson(res, 200, { ok: false });
+            return reply(200, { ok: false });
         }
 
         if (req.method === 'POST' && pathname === '/fit-preview') {
@@ -1261,7 +2038,7 @@ const ctrlServer = http.createServer(async (req, res) => {
                     true
                 );
             }
-            return sendJson(res, 200, { ok: true });
+            return reply(200, { ok: true });
         }
 
         if (req.method === 'POST' && pathname === '/open-export-titles-presets') {
@@ -1277,39 +2054,114 @@ const ctrlServer = http.createServer(async (req, res) => {
                     true
                 );
             }
-            return sendJson(res, 200, { ok: true });
+            return reply(200, { ok: true });
+        }
+
+        if (req.method === 'POST' && pathname === '/open-random-subtitle-assign') {
+            if (capturedMainWindow && !capturedMainWindow.isDestroyed()) {
+                await capturedMainWindow.webContents.executeJavaScript(
+                    `(() => {
+                        if (typeof window.flowcueOpenRandomSubtitleAssignModal === 'function') {
+                            window.flowcueOpenRandomSubtitleAssignModal();
+                            return true;
+                        }
+                        return false;
+                    })()`,
+                    true
+                );
+            }
+            return reply(200, { ok: true });
         }
 
         if (req.method === 'POST' && pathname === '/devtools') {
             if (capturedMainWindow && !capturedMainWindow.isDestroyed() && capturedMainWindow._openDevToolsManual) {
                 capturedMainWindow._openDevToolsManual();
             }
-            return sendJson(res, 200, { ok: true });
+            return reply(200, { ok: true });
         }
 
         if (req.method === 'POST' && pathname === '/sync-keys') {
             const body = await readJsonBody(req);
-            if (capturedMainWindow && !capturedMainWindow.isDestroyed()) {
-                const payloadStr = JSON.stringify(body || {});
+            const rawGladia = Array.isArray(body?.gladia_keys)
+                ? body.gladia_keys
+                : (Array.isArray(body?.gladia_api_keys) ? body.gladia_api_keys : []);
+            const incomingGladia = [...new Set(rawGladia.map(k => String(k || '').trim()).filter(Boolean))];
+            if (incomingGladia.length === 0) {
+                return reply(200, { ok: true, syncedCount: 0 });
+            }
+
+            let syncedViaMain = false;
+            let finalPrimary = 'gladia';
+            let totalGladiaKeys = incomingGladia.length;
+
+            // 优先直接调用 VideoKit 主进程 settingsService（写入 transcription_providers.json 与 gladia_keys.json，
+            // 保留用户已配置的 Deepgram / Groq Key，仅在当前主服务无可用 Key 时自动将首选切到 gladia）
+            try {
+                const settingsModPath = path.join(VIDEOKIT_ROOT, 'electron', 'services', 'settings.js');
+                if (safeExistsSync(settingsModPath)) {
+                    const vkSettings = require(settingsModPath);
+                    if (typeof vkSettings.loadTranscriptionProviders === 'function' && typeof vkSettings.saveTranscriptionProviders === 'function') {
+                        const existing = vkSettings.loadTranscriptionProviders() || {};
+                        const existingGladia = Array.isArray(existing?.providers?.gladia?.keys) ? existing.providers.gladia.keys : [];
+                        const mergedGladia = [...new Set([...incomingGladia, ...existingGladia].map(k => String(k || '').trim()).filter(Boolean))];
+                        const curPrimary = String(existing?.primary || '').trim();
+                        const curPrimaryKeys = Array.isArray(existing?.providers?.[curPrimary]?.keys) ? existing.providers[curPrimary].keys : [];
+                        finalPrimary = (curPrimary && curPrimaryKeys.length > 0) ? curPrimary : 'gladia';
+                        vkSettings.saveTranscriptionProviders({
+                            primary: finalPrimary,
+                            gladia_keys: mergedGladia,
+                        });
+                        totalGladiaKeys = mergedGladia.length;
+                        syncedViaMain = true;
+                    } else if (typeof vkSettings.saveGladiaKeys === 'function') {
+                        const existing = typeof vkSettings.loadGladiaKeys === 'function' ? (vkSettings.loadGladiaKeys()?.keys || []) : [];
+                        const mergedGladia = [...new Set([...incomingGladia, ...existing].map(k => String(k || '').trim()).filter(Boolean))];
+                        vkSettings.saveGladiaKeys({ keys: mergedGladia });
+                        totalGladiaKeys = mergedGladia.length;
+                        syncedViaMain = true;
+                    }
+                }
+            } catch (syncErr) {
+                console.warn('[FlowCue-Reels] main settingsService sync-keys warning:', syncErr && syncErr.message);
+            }
+
+            // 兜底：通过渲染进程调用 VideoKit 真实的 settings/transcription-providers 与 settings/gladia-keys 接口
+            if (!syncedViaMain && capturedMainWindow && !capturedMainWindow.isDestroyed()) {
+                const keysJson = JSON.stringify(incomingGladia);
                 await capturedMainWindow.webContents.executeJavaScript(
                     `(async () => {
-                        const keys = ${payloadStr};
+                        const incoming = ${keysJson};
                         if (window.electronAPI && window.electronAPI.apiCall) {
-                            await window.electronAPI.apiCall('settings/save', keys);
+                            try {
+                                const cur = await window.electronAPI.apiCall('settings/transcription-providers', { _method: 'GET' });
+                                const existingGladia = Array.isArray(cur?.providers?.gladia?.editableKeys) ? cur.providers.gladia.editableKeys : [];
+                                const merged = [...new Set([...incoming, ...existingGladia])];
+                                const curPrimary = cur?.primary || '';
+                                const curPrimaryCount = Number(cur?.providers?.[curPrimary]?.keyCount || 0);
+                                const primary = (curPrimary && curPrimaryCount > 0) ? curPrimary : 'gladia';
+                                await window.electronAPI.apiCall('settings/transcription-providers', { primary, gladia_keys: merged });
+                                return true;
+                            } catch (_) {
+                                await window.electronAPI.apiCall('settings/gladia-keys', { keys: incoming });
+                                return true;
+                            }
                         }
-                        return true;
+                        return false;
                     })()`,
                     true
                 );
             }
-            return sendJson(res, 200, { ok: true });
+            console.log(`[FlowCue-Reels] 已同步 Gladia 转录 Key 至批量Reels（共 ${totalGladiaKeys} 个，首选引擎=${finalPrimary}）`);
+            return reply(200, { ok: true, syncedCount: totalGladiaKeys, primary: finalPrimary });
         }
 
         if (req.method === 'POST' && pathname === '/sync-archived-tasks') {
             const body = await readJsonBody(req);
-            const items = Array.isArray(body?.items) ? body.items : [];
-            if (!rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
-                return sendJson(res, 200, { ok: false, notReady: true });
+            const items = Array.isArray(body?.items)
+                ? body.items
+                : (Array.isArray(body?.tasks) ? body.tasks : []);
+            if (!pageActivated || !rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
+                return reply(200, { ok: false, notReady: true });
             }
 
             // 1. 先检查当前队列中的所有任务，将本地磁盘上已被删除项目文件夹/视频文件的任务自动移除
@@ -1396,22 +2248,21 @@ const ctrlServer = http.createServer(async (req, res) => {
             const existingSet = new Set(Array.isArray(preSyncInfo?.existingNormPaths) ? preSyncInfo.existingNormPaths : []);
 
             // 2. 自动补齐本地项目文件夹中存在存档、但尚未在批量Reels队列中（且未被用户手动清空）的任务
-            let addedCount = 0;
+            const toAdd = [];
             for (const item of items) {
                 const vp = String(item?.video_path || '').trim();
                 const sp = String(item?.srt_path || '').trim();
                 if (!vp || !sp || !fs.existsSync(vp) || !fs.existsSync(sp)) continue;
                 const normVp = normNodePath(vp);
                 if (existingSet.has(normVp) || dismissedSet.has(normVp)) continue;
-                const r = await injectFlowCueTaskIntoRenderer(capturedMainWindow, {
-                    ...item,
-                    skip_if_exists: true,
-                    _silentToast: true,
-                });
-                if (r && r.ok && !r.skippedExisting) {
-                    addedCount += 1;
-                    existingSet.add(normVp);
-                }
+                toAdd.push({ ...item, skip_if_exists: true, _silentToast: true });
+                existingSet.add(normVp);
+            }
+            let addedCount = 0;
+            if (toAdd.length > 0) {
+                const batchRes = await injectTaskBatchIntoRenderer(capturedMainWindow, toAdd, { silentToast: true });
+                const listRes = Array.isArray(batchRes?.results) ? batchRes.results : [];
+                addedCount = listRes.filter(r => r && r.ok && !r.skippedExisting).length;
             }
 
             const totalTasks = await capturedMainWindow.webContents.executeJavaScript(
@@ -1423,7 +2274,7 @@ const ctrlServer = http.createServer(async (req, res) => {
                 true
             );
 
-            return sendJson(res, 200, {
+            return reply(200, {
                 ok: true,
                 prunedCount: preSyncInfo?.prunedCount || 0,
                 addedCount,
@@ -1434,8 +2285,8 @@ const ctrlServer = http.createServer(async (req, res) => {
         if (req.method === 'POST' && pathname === '/clear-all-tasks') {
             const body = await readJsonBody(req);
             const extraPaths = Array.isArray(body?.archive_paths) ? body.archive_paths : [];
-            if (!rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
-                return sendJson(res, 200, { ok: false, notReady: true });
+            if (!pageActivated || !rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
+                return reply(200, { ok: false, notReady: true });
             }
             const clearRes = await capturedMainWindow.webContents.executeJavaScript(
                 `(() => {
@@ -1489,53 +2340,34 @@ const ctrlServer = http.createServer(async (req, res) => {
                 })()`,
                 true
             );
-            return sendJson(res, 200, clearRes || { ok: true });
+            return reply(200, clearRes || { ok: true });
         }
 
         if (req.method === 'POST' && pathname === '/load-task') {
             const body = await readJsonBody(req);
-            if (!rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
+            if (!pageActivated || !rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
                 pendingTasks.push(body);
-                return sendJson(res, 200, { ok: true, queued: true });
+                return reply(200, { ok: true, queued: true });
             }
             const result = await injectFlowCueTaskIntoRenderer(capturedMainWindow, body);
-            return sendJson(res, 200, result);
+            return reply(200, result);
         }
 
         if (req.method === 'POST' && pathname === '/load-tasks-batch') {
             const body = await readJsonBody(req);
             const items = Array.isArray(body?.tasks) ? body.tasks : [];
-            if (!rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
-                items.forEach(item => pendingTasks.push(item));
-                return sendJson(res, 200, { ok: true, queued: true, count: items.length });
+            if (!pageActivated || !rendererReady || !capturedMainWindow || capturedMainWindow.isDestroyed()) {
+                pendingTasks.push({ _batchItems: items });
+                return reply(200, { ok: true, queued: true, count: items.length });
             }
-            const results = [];
-            for (let i = 0; i < items.length; i++) {
-                const itemPayload = { ...items[i], _silentToast: i < items.length - 1 };
-                const r = await injectFlowCueTaskIntoRenderer(capturedMainWindow, itemPayload);
-                results.push(r);
-            }
-            if (items.length > 1) {
-                await capturedMainWindow.webContents.executeJavaScript(
-                    `(() => {
-                        if (typeof showToast === 'function') {
-                            showToast('🎉 已批量将 ' + ${items.length} + ' 个合并成片送入 批量Reels！', 'success', 5000);
-                        }
-                    })()`,
-                    true
-                );
-            }
-            return sendJson(res, 200, {
-                ok: true,
-                count: results.length,
-                totalTasks: results.length > 0 ? results[results.length - 1].totalTasks : 0,
-                results,
-            });
+            const batchRes = await injectTaskBatchIntoRenderer(capturedMainWindow, items);
+            return reply(200, batchRes);
         }
 
-        return sendJson(res, 404, { ok: false, error: 'Unknown endpoint' });
+        return reply(404, { ok: false, error: 'Unknown endpoint' });
     } catch (err) {
-        return sendJson(res, 500, { ok: false, error: String(err.message || err) });
+        const code = err && Number.isInteger(err.statusCode) ? err.statusCode : 500;
+        return reply(code, { ok: false, error: String(err.message || err) });
     }
 });
 
@@ -1543,8 +2375,179 @@ ctrlServer.listen(CTRL_PORT, '127.0.0.1', () => {
     console.log(`[FlowCue-Reels] Control server listening on http://127.0.0.1:${CTRL_PORT}`);
 });
 
-// 3.9 预加载并热修补 VideoKit 主进程服务（解决 local-media:// 覆层媒体无法复制到预设库、以及预设快照新旧时间戳合并被旧版本覆盖的问题）
+// 3.9 预加载并热修补 VideoKit 主进程服务（FFmpeg 核显 QSV/多核线程优化、local-media:// 覆层资产修复、预设快照合并保护）
 (function patchVideokitMainServices() {
+    // 3.9.0a 加固 Electron local-media:// 协议处理器：使用 cancel-safe 可销毁流，防止快速切任务/寻址中断导致 FD 泄漏或解码报错
+    try {
+        const proto = electron && electron.protocol;
+        if (proto && typeof proto.handle === 'function' && !proto.__flowcueLocalMediaHardened) {
+            const origProtoHandle = proto.handle.bind(proto);
+            const HARDENED_ALLOWED_EXTS = new Set([
+                '.mp4', '.webm', '.mkv', '.avi', '.mov', '.flv', '.3gp', '.m4v', '.wmv', '.ts',
+                '.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg', '.opus', '.wma', '.aiff', '.aif', '.amr',
+                '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.ico', '.tiff', '.tif', '.avif',
+                '.json', '.txt', '.srt', '.vtt', '.fcpxml', '.xml', '.drt', '.zip',
+                '.ttf', '.otf', '.woff', '.woff2',
+            ]);
+            const HARDENED_MIME = {
+                '.mp4': 'video/mp4', '.webm': 'video/webm', '.mkv': 'video/x-matroska',
+                '.avi': 'video/x-msvideo', '.mov': 'video/quicktime', '.flv': 'video/x-flv', '.3gp': 'video/3gpp',
+                '.m4v': 'video/mp4', '.wmv': 'video/x-ms-wmv', '.ts': 'video/mp2t',
+                '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4',
+                '.aac': 'audio/aac', '.flac': 'audio/flac', '.ogg': 'audio/ogg', '.opus': 'audio/ogg',
+                '.wma': 'audio/x-ms-wma', '.aiff': 'audio/aiff', '.aif': 'audio/aiff', '.amr': 'audio/amr',
+                '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+                '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp',
+                '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.tiff': 'image/tiff', '.tif': 'image/tiff', '.avif': 'image/avif',
+                '.json': 'application/json', '.txt': 'text/plain; charset=utf-8',
+                '.srt': 'application/x-subrip', '.vtt': 'text/vtt', '.xml': 'application/xml',
+                '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2',
+            };
+            const createHardenedLocalMediaHandler = () => async (request) => {
+                let resolved = '';
+                try {
+                    const afterScheme = String(request.url || '').replace(/^local-media:\/\//i, '');
+                    const cleanPath = afterScheme.split('?')[0].split('#')[0];
+                    let filePath;
+                    try {
+                        filePath = decodeURIComponent(cleanPath);
+                    } catch (_) {
+                        filePath = cleanPath;
+                    }
+                    if (process.platform === 'win32' && filePath.startsWith('/') && /^\/[A-Za-z]:/.test(filePath)) {
+                        filePath = filePath.substring(1);
+                    }
+                    resolved = path.resolve(filePath);
+                    const ext = path.extname(resolved).toLowerCase();
+                    if (!HARDENED_ALLOWED_EXTS.has(ext)) {
+                        return new Response('Access Denied', { status: 403 });
+                    }
+                    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+                        return new Response('Not Found', { status: 404 });
+                    }
+                    const stat = fs.statSync(resolved);
+                    const size = stat.size;
+                    const baseHeaders = {
+                        'Content-Type': HARDENED_MIME[ext] || 'application/octet-stream',
+                        'Accept-Ranges': 'bytes',
+                        'Access-Control-Allow-Origin': '*',
+                        'Access-Control-Allow-Methods': 'GET, OPTIONS, HEAD',
+                        'Access-Control-Allow-Headers': '*',
+                        'Cache-Control': 'no-cache',
+                    };
+                    if (request.method === 'OPTIONS') {
+                        return new Response(null, { status: 204, headers: baseHeaders });
+                    }
+                    const rangeHeader = request.headers.get('range');
+                    let start = 0;
+                    let end = Math.max(0, size - 1);
+                    let status = 200;
+                    if (rangeHeader) {
+                        const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+                        if (!match) {
+                            return new Response(null, { status: 416, headers: { ...baseHeaders, 'Content-Range': `bytes */${size}` } });
+                        }
+                        if (match[1] === '' && match[2] !== '') {
+                            const suffixLength = Math.min(size, parseInt(match[2], 10));
+                            start = Math.max(0, size - suffixLength);
+                        } else {
+                            start = parseInt(match[1] || '0', 10);
+                            if (match[2] !== '') end = Math.min(end, parseInt(match[2], 10));
+                        }
+                        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= size) {
+                            return new Response(null, { status: 416, headers: { ...baseHeaders, 'Content-Range': `bytes */${size}` } });
+                        }
+                        status = 206;
+                    }
+                    const contentLength = Math.max(0, end - start + 1);
+                    const headers = { ...baseHeaders, 'Content-Length': String(contentLength) };
+                    if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+                    if (request.method === 'HEAD') return new Response(null, { status, headers });
+
+                    const nodeStream = fs.createReadStream(resolved, { start, end });
+                    let closed = false;
+                    const webStream = new ReadableStream({
+                        start(controller) {
+                            const cleanup = () => {
+                                nodeStream.removeListener('data', onData);
+                                nodeStream.removeListener('end', onEnd);
+                                nodeStream.removeListener('error', onErr);
+                            };
+                            const onData = (chunk) => {
+                                if (closed) return;
+                                try {
+                                    controller.enqueue(chunk);
+                                    if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+                                        nodeStream.pause();
+                                    }
+                                } catch (_) {
+                                    closed = true;
+                                    cleanup();
+                                    try { nodeStream.destroy(); } catch (__) {}
+                                }
+                            };
+                            const onEnd = () => {
+                                if (closed) return;
+                                closed = true;
+                                cleanup();
+                                try { controller.close(); } catch (_) {}
+                            };
+                            const onErr = () => {
+                                if (closed) return;
+                                closed = true;
+                                cleanup();
+                                try { controller.close(); } catch (_) {}
+                            };
+                            nodeStream.on('data', onData);
+                            nodeStream.on('end', onEnd);
+                            nodeStream.on('error', onErr);
+                        },
+                        pull() {
+                            if (!closed) {
+                                try { nodeStream.resume(); } catch (_) {}
+                            }
+                        },
+                        cancel() {
+                            closed = true;
+                            try { nodeStream.destroy(); } catch (_) {}
+                        },
+                    });
+                    return new Response(webStream, { status, headers });
+                } catch (e) {
+                    console.error('[local-media] Hardened handler error:', e && e.message, 'File:', resolved);
+                    return new Response('Internal Error', { status: 500 });
+                }
+            };
+            proto.handle = function (scheme, handler) {
+                if (String(scheme || '').toLowerCase() === 'local-media') {
+                    return origProtoHandle(scheme, createHardenedLocalMediaHandler());
+                }
+                return origProtoHandle(scheme, handler);
+            };
+            proto.__flowcueLocalMediaHardened = true;
+        }
+    } catch (e) {
+        console.warn('[FlowCue-Reels] patch local-media protocol warning:', e.message);
+    }
+
+    // 3.9.0 优先安装 FFmpeg 硬件编码与多核切片线程优化钩子（必须在 require VideoKit 任何使用 child_process 的模块前执行）
+    try {
+        const optimizerPath = path.join(__dirname, 'reels_ffmpeg_optimizer.js');
+        if (safeExistsSync(optimizerPath)) {
+            const optimizer = require(optimizerPath);
+            if (typeof optimizer.installFfmpegOptimizer === 'function') {
+                optimizer.installFfmpegOptimizer();
+            }
+            const rawvideoModPath = path.join(VIDEOKIT_ROOT, 'electron', 'services', 'ffmpeg-rawvideo.js');
+            if (safeExistsSync(rawvideoModPath) && typeof optimizer.patchWysiwygRawvideoService === 'function') {
+                const rawvideoMod = require(rawvideoModPath);
+                optimizer.patchWysiwygRawvideoService(rawvideoMod);
+            }
+        }
+    } catch (e) {
+        console.warn('[FlowCue-Reels] patch ffmpeg optimizer warning:', e.message);
+    }
+
     try {
         const pkgModPath = path.join(VIDEOKIT_ROOT, 'electron', 'services', 'overlayPresetPackage.js');
         if (safeExistsSync(pkgModPath)) {

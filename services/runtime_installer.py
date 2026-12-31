@@ -16,11 +16,13 @@ FlowCue 运行环境一次性自动安装与管理服务 (Runtime Installer Serv
 import os
 import sys
 import time
+import hashlib
 import shutil
 import zipfile
 import tempfile
 import subprocess
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 import requests
 
 from PyQt6.QtWidgets import (
@@ -44,6 +46,23 @@ MIRROR_PREFIXES = [
     "https://ghfast.top/",
     "https://gh-proxy.com/",
 ]
+
+
+ALLOWED_GITHUB_HOSTS = (
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "api.github.com",
+)
+
+
+def _is_official_github_url(url: str) -> bool:
+    try:
+        u = urlparse(str(url or "").strip())
+        host = (u.hostname or "").lower()
+        return u.scheme == "https" and any(host == h or host.endswith("." + h) for h in ALLOWED_GITHUB_HOSTS)
+    except Exception:
+        return False
 
 
 def _safe_is_dir(p) -> bool:
@@ -270,18 +289,87 @@ class _RuntimeInstallWorker(QThread):
     def cancel(self):
         self._cancelled = True
 
-    def _build_candidate_urls(self, direct_url: str) -> list[str]:
+    def _fetch_release_asset_integrity(self) -> dict[str, dict]:
+        """从 GitHub 官方 Releases API 获取 runtime-v1 资产的 SHA-256 摘要与大小。
+        只有从官方 HTTPS API 拿到受信任摘要时，才允许使用第三方加速镜像。
+        """
+        api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{RUNTIME_RELEASE_TAG}"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "FlowCue-Runtime-Installer/1.0",
+        }
+        result: dict[str, dict] = {}
+        try:
+            resp = requests.get(api_url, headers=headers, timeout=(8, 15))
+            if resp.status_code != 200:
+                return result
+            data = resp.json() or {}
+            for asset in (data.get("assets") or []):
+                name = str(asset.get("name") or "").strip()
+                if not name:
+                    continue
+                digest = str(asset.get("digest") or "").strip().lower()
+                sha256 = digest[7:] if digest.startswith("sha256:") and len(digest) == 71 else ""
+                try:
+                    size = int(asset.get("size") or 0)
+                except (TypeError, ValueError):
+                    size = 0
+                result[name] = {"sha256": sha256, "size": size}
+        except Exception:
+            pass
+        return result
+
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest().lower()
+
+    def _open_checked_stream(self, sess: requests.Session, url: str, headers: dict, require_official_github: bool):
+        """逐跳校验重定向目标后再发起连接，避免重定向到不受信任域或降级为 HTTP。"""
+        current_url = url
+        for _ in range(6):
+            if require_official_github and not _is_official_github_url(current_url):
+                raise RuntimeError(f"GitHub 官方直连被重定向到非受信域名: {current_url}")
+            parsed = urlparse(current_url)
+            if parsed.scheme.lower() != "https":
+                raise RuntimeError(f"安全拦截：拒绝非 HTTPS 下载地址: {current_url}")
+            resp = sess.get(current_url, headers=headers, stream=True, timeout=(10, 30), allow_redirects=False)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = (resp.headers.get("Location") or "").strip()
+                resp.close()
+                if not loc:
+                    raise RuntimeError("重定向响应缺少 Location 响应头")
+                current_url = urljoin(current_url, loc)
+                continue
+            return resp
+        raise RuntimeError("下载重定向次数过多")
+
+    def _build_candidate_urls(self, direct_url: str, allow_mirrors: bool = False) -> list[str]:
         urls = []
         for prefix in MIRROR_PREFIXES:
             if not prefix:
                 urls.append(direct_url)
-            else:
+            elif allow_mirrors:
                 urls.append(f"{prefix}{direct_url}")
         return urls
 
-    def _download_with_fallback(self, direct_url: str, dest_zip: Path, title_label: str, step_idx: int, total_steps: int) -> bool:
+    def _download_with_fallback(
+        self,
+        direct_url: str,
+        dest_zip: Path,
+        title_label: str,
+        step_idx: int,
+        total_steps: int,
+        expected_sha256: str = "",
+        expected_size: int = 0,
+    ) -> bool:
+        # 仅当从 GitHub 官方 API 获取到 SHA-256 摘要时才启用第三方加速镜像；否则仅走官方直连
+        allow_mirrors = bool(expected_sha256)
         # 每条线路尝试 2 次（VPN / 代理网关偶发 502 / 504 / 超时，重试一次通常即可恢复）
-        candidate_urls = [u for u in self._build_candidate_urls(direct_url) for _ in range(2)]
+        candidate_urls = [u for u in self._build_candidate_urls(direct_url, allow_mirrors=allow_mirrors) for _ in range(2)]
         last_err = ""
         headers = {"User-Agent": "FlowCue-Runtime-Installer/1.0"}
 
@@ -294,43 +382,66 @@ class _RuntimeInstallWorker(QThread):
                 time.sleep(2)
             self.status_signal.emit(f"[{step_idx}/{total_steps}] 正在连接 {route_name} 下载 {title_label}...")
             try:
-                with requests.get(url, headers=headers, stream=True, timeout=(10, 30), allow_redirects=True) as resp:
-                    resp.raise_for_status()
-                    total_bytes = int(resp.headers.get("content-length", 0))
-                    downloaded = 0
-                    t0 = time.time()
-                    last_ui_t = 0.0
+                with requests.Session() as sess:
+                    with self._open_checked_stream(sess, url, headers, require_official_github=(route_idx == 0)) as resp:
+                        resp.raise_for_status()
+                        total_bytes = int(resp.headers.get("content-length", 0))
+                        downloaded = 0
+                        t0 = time.time()
+                        last_ui_t = 0.0
 
-                    with open(dest_zip, "wb") as f:
-                        for chunk in resp.iter_content(chunk_size=256 * 1024):
-                            if self._cancelled:
-                                return False
-                            if not chunk:
-                                continue
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            now = time.time()
-                            if now - last_ui_t >= 0.12 or (total_bytes and downloaded >= total_bytes):
-                                last_ui_t = now
-                                elapsed = max(0.001, now - t0)
-                                speed_mb = (downloaded / (1024 * 1024)) / elapsed
-                                dl_mb = downloaded / (1024 * 1024)
-                                if total_bytes > 0:
-                                    tot_mb = total_bytes / (1024 * 1024)
-                                    pct = min(90, int(downloaded * 85 / total_bytes))
-                                    self.progress_signal.emit(
-                                        pct,
-                                        f"[{step_idx}/{total_steps}] 正在下载 {title_label} ({route_name})：{dl_mb:.1f} MB / {tot_mb:.1f} MB  ({speed_mb:.2f} MB/s)"
-                                    )
-                                else:
-                                    self.progress_signal.emit(
-                                        45,
-                                        f"[{step_idx}/{total_steps}] 正在下载 {title_label} ({route_name})：已下载 {dl_mb:.1f} MB  ({speed_mb:.2f} MB/s)"
-                                    )
-                # 校验文件大小与 ZIP 完整性
-                if dest_zip.is_file() and dest_zip.stat().st_size > 1024 * 100 and zipfile.is_zipfile(dest_zip):
-                    return True
-                last_err = "下载的文件不完整或非有效 ZIP 压缩包"
+                        with open(dest_zip, "wb") as f:
+                            for chunk in resp.iter_content(chunk_size=256 * 1024):
+                                if self._cancelled:
+                                    return False
+                                if not chunk:
+                                    continue
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                now = time.time()
+                                if now - last_ui_t >= 0.12 or (total_bytes and downloaded >= total_bytes):
+                                    last_ui_t = now
+                                    elapsed = max(0.001, now - t0)
+                                    speed_mb = (downloaded / (1024 * 1024)) / elapsed
+                                    dl_mb = downloaded / (1024 * 1024)
+                                    if total_bytes > 0:
+                                        tot_mb = total_bytes / (1024 * 1024)
+                                        pct = min(90, int(downloaded * 85 / total_bytes))
+                                        self.progress_signal.emit(
+                                            pct,
+                                            f"[{step_idx}/{total_steps}] 正在下载 {title_label} ({route_name})：{dl_mb:.1f} MB / {tot_mb:.1f} MB  ({speed_mb:.2f} MB/s)"
+                                        )
+                                    else:
+                                        self.progress_signal.emit(
+                                            45,
+                                            f"[{step_idx}/{total_steps}] 正在下载 {title_label} ({route_name})：已下载 {dl_mb:.1f} MB  ({speed_mb:.2f} MB/s)"
+                                        )
+                # 校验文件大小、SHA-256 与 ZIP 完整性
+                if not (dest_zip.is_file() and dest_zip.stat().st_size > 1024 * 100 and zipfile.is_zipfile(dest_zip)):
+                    last_err = "下载的文件不完整或非有效 ZIP 压缩包"
+                    try:
+                        if dest_zip.exists():
+                            dest_zip.unlink()
+                    except Exception:
+                        pass
+                    continue
+                if expected_size > 0 and dest_zip.stat().st_size != expected_size:
+                    last_err = f"下载文件大小与官方元数据不符 ({dest_zip.stat().st_size} != {expected_size})"
+                    try:
+                        dest_zip.unlink()
+                    except Exception:
+                        pass
+                    continue
+                if expected_sha256:
+                    actual_sha = self._sha256_file(dest_zip)
+                    if actual_sha != expected_sha256.lower():
+                        last_err = "SHA-256 校验失败，文件可能已损坏或被篡改"
+                        try:
+                            dest_zip.unlink()
+                        except Exception:
+                            pass
+                        continue
+                return True
             except Exception as e:
                 last_err = str(e)
                 try:
@@ -344,6 +455,7 @@ class _RuntimeInstallWorker(QThread):
 
     def _extract_zip_with_progress(self, zip_path: Path, target_dir: Path, title_label: str, step_idx: int, total_steps: int):
         target_dir.mkdir(parents=True, exist_ok=True)
+        target_root = target_dir.resolve()
         self.status_signal.emit(f"[{step_idx}/{total_steps}] 正在解压安装 {title_label}...")
         with zipfile.ZipFile(zip_path, "r") as zf:
             members = zf.infolist()
@@ -351,7 +463,21 @@ class _RuntimeInstallWorker(QThread):
             for i, member in enumerate(members):
                 if self._cancelled:
                     return
-                zf.extract(member, target_dir)
+                mode = (member.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    raise RuntimeError(f"压缩包包含不安全的符号链接条目: {member.filename}")
+                norm_name = member.filename.replace("\\", "/")
+                if norm_name.startswith("/") or (len(norm_name) >= 2 and norm_name[1] == ":"):
+                    raise RuntimeError(f"压缩包包含非法绝对路径条目: {member.filename}")
+                dest_path = (target_root / norm_name).resolve()
+                if not dest_path.is_relative_to(target_root):
+                    raise RuntimeError(f"压缩包包含目录穿越条目 (Zip Slip): {member.filename}")
+                if member.is_dir():
+                    dest_path.mkdir(parents=True, exist_ok=True)
+                else:
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member, "r") as src_f, open(dest_path, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
                 if i % 25 == 0 or i == total_m - 1:
                     pct = 85 + int((i + 1) * 15 / total_m)
                     self.progress_signal.emit(
@@ -363,6 +489,7 @@ class _RuntimeInstallWorker(QThread):
         try:
             total_steps = len(self.components)
             step_idx = 0
+            asset_integrity = self._fetch_release_asset_integrity()
 
             for comp in self.components:
                 if self._cancelled:
@@ -373,9 +500,20 @@ class _RuntimeInstallWorker(QThread):
 
                 if comp == "ffmpeg":
                     title = "FFmpeg 音视频合成与极速转写引擎"
-                    tmp_zip = Path(tempfile.gettempdir()) / f"flowcue_ffmpeg_{os.getpid()}.zip"
+                    meta = asset_integrity.get(FFMPEG_ASSET_NAME) or {}
+                    fd, tmp_name = tempfile.mkstemp(prefix="flowcue_ffmpeg_", suffix=".zip")
+                    os.close(fd)
+                    tmp_zip = Path(tmp_name)
                     try:
-                        self._download_with_fallback(FFMPEG_DIRECT_URL, tmp_zip, title, step_idx, total_steps)
+                        self._download_with_fallback(
+                            FFMPEG_DIRECT_URL,
+                            tmp_zip,
+                            title,
+                            step_idx,
+                            total_steps,
+                            expected_sha256=str(meta.get("sha256") or ""),
+                            expected_size=int(meta.get("size") or 0),
+                        )
                         if self._cancelled:
                             self.finished_signal.emit(False, "已取消安装")
                             return
@@ -390,9 +528,20 @@ class _RuntimeInstallWorker(QThread):
 
                 elif comp == "videokit":
                     title = "批量Reels 与素材快速审核渲染引擎"
-                    tmp_zip = Path(tempfile.gettempdir()) / f"flowcue_videokit_runtime_{os.getpid()}.zip"
+                    meta = asset_integrity.get(VIDEOKIT_ASSET_NAME) or {}
+                    fd, tmp_name = tempfile.mkstemp(prefix="flowcue_videokit_runtime_", suffix=".zip")
+                    os.close(fd)
+                    tmp_zip = Path(tmp_name)
                     try:
-                        self._download_with_fallback(VIDEOKIT_DIRECT_URL, tmp_zip, title, step_idx, total_steps)
+                        self._download_with_fallback(
+                            VIDEOKIT_DIRECT_URL,
+                            tmp_zip,
+                            title,
+                            step_idx,
+                            total_steps,
+                            expected_sha256=str(meta.get("sha256") or ""),
+                            expected_size=int(meta.get("size") or 0),
+                        )
                         if self._cancelled:
                             self.finished_signal.emit(False, "已取消安装")
                             return

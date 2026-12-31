@@ -18,12 +18,17 @@ class ImportDialog(QDialog):
         "original": "原文",
         "link": "链接",
         "srt_lines": "断行文本",
+        "title_brief": "标题与备注",
+        "phone_card": "电话卡片",
         "empty": "空列",
     }
 
-    def __init__(self, storage_manager, parent=None, config_manager=None):
+    def __init__(self, storage_manager, parent=None, config_manager=None, workspace_page=None, *, defer_downloads: bool = False):
         super().__init__(parent)
         self.storage_manager = storage_manager
+        self.workspace_page = workspace_page
+        self.defer_downloads = bool(defer_downloads)
+        self.created_downloads = []
         from models.config_manager import ConfigManager
         self.config_manager = config_manager or getattr(parent, "config_manager", None)
         if not self.config_manager and getattr(storage_manager, "workspace_dir", None):
@@ -37,7 +42,14 @@ class ImportDialog(QDialog):
         self.init_ui()
 
     def init_ui(self):
-        self.setWindowTitle("新建导入 (Import Projects)")
+        ws_name = getattr(self.workspace_page, "workspace_name", "") or ""
+        bp = self.storage_manager.get_base_path() if self.storage_manager else None
+        if ws_name and bp:
+            self.setWindowTitle(f"新建导入 — 【{ws_name}】 ({bp})")
+        elif ws_name:
+            self.setWindowTitle(f"新建导入 — 【{ws_name}】")
+        else:
+            self.setWindowTitle("新建导入 (Import Projects)")
         self.resize(900, 600)
         
         # Apply stylesheet matching the warm theme
@@ -99,7 +111,8 @@ class ImportDialog(QDialog):
             for i, t in enumerate(self.import_columns)
         )
         self.lbl_info = QLabel(
-            f"请在 Excel/Google Sheets 中复制要导入的行（当前规则共 {len(self.import_columns)} 列：{col_desc}），然后点击下方按钮读取剪贴板："
+            f"请在 Excel/Google Sheets 中复制要导入的行（当前规则共 {len(self.import_columns)} 列：{col_desc}），然后点击下方按钮读取剪贴板：\n"
+            "💡 提示：「链接」列同时支持谷歌云盘链接与本地文件夹/图片路径（可混合多行填写），导入后会自动复制图片到任务文件夹并按规则统一重命名。"
         )
         self.lbl_info.setWordWrap(True)
         layout.addWidget(self.lbl_info)
@@ -115,26 +128,34 @@ class ImportDialog(QDialog):
         orig_cols = [i + 1 for i, t in enumerate(self.import_columns) if t == "original"]
         link_cols = [i + 1 for i, t in enumerate(self.import_columns) if t == "link"]
         srt_cols = [i + 1 for i, t in enumerate(self.import_columns) if t == "srt_lines"]
+        title_cols = [i + 1 for i, t in enumerate(self.import_columns) if t == "title_brief"]
+        phone_cols = [i + 1 for i, t in enumerate(self.import_columns) if t == "phone_card"]
 
         h_name1 = f"{name_cols[0]}: 名称前缀" if len(name_cols) > 1 else f"{name_cols[0] if name_cols else 1}: 名字"
         h_zh = f"{','.join(map(str, zh_cols))}: 中文文案"
         h_orig = f"{','.join(map(str, orig_cols))}: 原文文案"
-        h_link = f"{','.join(map(str, link_cols))}: 链接"
+        h_link = f"{','.join(map(str, link_cols))}: 链接 / 本地路径"
         h_name2 = f"{','.join(map(str, name_cols[1:]))}: 名字补充/后缀" if len(name_cols) > 1 else "名字补充 (无)"
         h_srt = f"{','.join(map(str, srt_cols))}: ✂️ 断行文本 (SRT)" if srt_cols else "断行文本 (无)"
+        h_title = f"{','.join(map(str, title_cols))}: 🏷️ 标题与备注" if title_cols else "标题与备注 (无)"
+        h_phone = f"{','.join(map(str, phone_cols))}: 📞 电话卡片" if phone_cols else "电话卡片 (无)"
 
         self.table = QTableWidget()
-        self.table.setColumnCount(7)
+        self.table.setColumnCount(9)
         self.table.setHorizontalHeaderLabels([
-            "序号", h_name1, h_zh, h_orig, h_link, h_name2, h_srt
+            "序号", h_name1, h_zh, h_orig, h_link, h_name2, h_srt, h_title, h_phone
         ])
         self.table.setColumnHidden(5, len(name_cols) <= 1)
         self.table.setColumnHidden(6, not bool(srt_cols))
+        self.table.setColumnHidden(7, not bool(title_cols))
+        self.table.setColumnHidden(8, not bool(phone_cols))
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         if srt_cols:
             self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        if title_cols:
+            self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table)
         
         # Action Buttons
@@ -281,6 +302,8 @@ class ImportDialog(QDialog):
         orig_indices = [i for i, t in enumerate(self.import_columns) if t == "original"]
         link_indices = [i for i, t in enumerate(self.import_columns) if t == "link"]
         srt_indices = [i for i, t in enumerate(self.import_columns) if t == "srt_lines"]
+        title_indices = [i for i, t in enumerate(self.import_columns) if t == "title_brief"]
+        phone_indices = [i for i, t in enumerate(self.import_columns) if t == "phone_card"]
                 
         for row_idx, row in enumerate(self.imported_rows):
             proj_idx = next_idx + row_idx
@@ -305,7 +328,8 @@ class ImportDialog(QDialog):
             orig_text = "\n".join(row[i]["text"] for i in orig_indices if i < len(row) and row[i]["text"])
             self.table.setItem(row_idx, 3, QTableWidgetItem(orig_text))
             
-            # Link column(s)
+            # Link column(s) — supports Google Drive cloud links AND/OR local folder/file paths
+            from services.downloader import looks_like_local_resource
             collected_links = []
             for i in link_indices:
                 if i < len(row):
@@ -313,8 +337,15 @@ class ImportDialog(QDialog):
                         for lk in row[i]["links"]:
                             if lk not in collected_links:
                                 collected_links.append(lk)
+                        # Preserve local path lines if the same cell mixes cloud URLs and local paths
+                        for raw_ln in str(row[i]["text"] or "").splitlines():
+                            ln = raw_ln.strip()
+                            if ln and not re.search(r"https?://", ln, re.IGNORECASE) and looks_like_local_resource(ln):
+                                if ln not in collected_links:
+                                    collected_links.append(ln)
                     elif row[i]["text"]:
-                        collected_links.append(row[i]["text"])
+                        if row[i]["text"] not in collected_links:
+                            collected_links.append(row[i]["text"])
             drive_url = "\n".join(collected_links)
             self.table.setItem(row_idx, 4, QTableWidgetItem(drive_url))
             
@@ -325,6 +356,14 @@ class ImportDialog(QDialog):
             srt_text = "\n".join(row[i]["text"] for i in srt_indices if i < len(row) and row[i]["text"]).strip()
             self.table.setItem(row_idx, 6, QTableWidgetItem(srt_text))
 
+            # Optional Reels Title & Design Brief
+            title_text = "\n".join(row[i]["text"] for i in title_indices if i < len(row) and row[i]["text"]).strip()
+            self.table.setItem(row_idx, 7, QTableWidgetItem(title_text))
+
+            # Optional Local Phone Card Name
+            phone_text = " ".join(row[i]["text"].strip() for i in phone_indices if i < len(row) and row[i]["text"]).strip()
+            self.table.setItem(row_idx, 8, QTableWidgetItem(phone_text))
+
     def confirm_import(self):
         """Creates project directories and stores metadata.json."""
         if not self.storage_manager.get_base_path():
@@ -333,8 +372,12 @@ class ImportDialog(QDialog):
             return
             
         success_count = 0
+        self.created_downloads = []
         from models.project_model import ProjectModel
         from services.text_processor import TextProcessor
+        config_mgr = self.config_manager or getattr(self.parent(), "config_manager", None)
+        if config_mgr:
+            config_mgr.load()
         
         for row_idx in range(self.table.rowCount()):
             try:
@@ -347,6 +390,10 @@ class ImportDialog(QDialog):
                 col7 = self.table.item(row_idx, 5).text()
                 srt_item = self.table.item(row_idx, 6)
                 col_srt = srt_item.text().strip() if srt_item else ""
+                title_item = self.table.item(row_idx, 7)
+                col_title_brief = title_item.text().strip() if title_item else ""
+                phone_item = self.table.item(row_idx, 8)
+                col_phone_card = phone_item.text().strip() if phone_item else ""
                 
                 # 1. Create project folder
                 proj_dir, proj_id = self.storage_manager.create_project_dir(idx_val, col1, col7)
@@ -360,20 +407,30 @@ class ImportDialog(QDialog):
                 proj.chinese_text = col4
                 proj.spanish_text = col5
                 proj.custom_srt_text = col_srt
+                if col_title_brief:
+                    from services.reels_card_helper import extract_title_spoken_text
+                    proj.title_brief = col_title_brief
+                    proj.title_spoken_text = extract_title_spoken_text(col_title_brief)
+                if col_phone_card:
+                    proj.phone_card_name = col_phone_card
                 # Auto clean and segment Spanish text on import using config_manager rules if available
-                config_mgr = self.config_manager or getattr(self.parent(), "config_manager", None)
-                if config_mgr:
-                    config_mgr.load()
                 proj.spanish_segments = TextProcessor.segment_spanish_text(col5, config_mgr)
                 proj.save()
                 
-                # 3. Trigger automatic background download via parent MainWindow
-                if col6 and hasattr(self.parent(), "start_background_download"):
-                    self.parent().start_background_download(proj_id, col6, proj_dir)
+                # 3. Record download task (dispatched in a throttled queue AFTER import finishes to avoid thread storm)
+                if col6:
+                    self.created_downloads.append((proj_id, col6, proj_dir))
                 
                 success_count += 1
             except Exception as e:
                 print(f"Error importing row {row_idx}: {e}")
                 
+        if not self.defer_downloads and self.created_downloads and hasattr(self.parent(), "start_background_download"):
+            for proj_id, col6, proj_dir in self.created_downloads:
+                try:
+                    self.parent().start_background_download(proj_id, col6, proj_dir, workspace_page=self.workspace_page)
+                except TypeError:
+                    self.parent().start_background_download(proj_id, col6, proj_dir)
+
         QMessageBox.information(self, "成功", f"成功导入并创建了 {success_count} 个工程项目！")
         self.accept()

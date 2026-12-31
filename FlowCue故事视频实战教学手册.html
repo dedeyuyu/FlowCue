@@ -1,0 +1,2917 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>🎬 FlowCue × Antigravity AI 故事视频实战教学手册</title>
+  <style>
+    :root {
+      --bg: #F8FAFC;
+      --surface: #FFFFFF;
+      --surface-2: #F1F5F9;
+      --surface-3: #E2E8F0;
+      --text: #0F172A;
+      --text-2: #334155;
+      --muted: #64748B;
+      --border: #E2E8F0;
+      --border-strong: #CBD5E1;
+
+      --indigo: #2563EB;
+      --indigo-soft: rgba(37, 99, 235, 0.10);
+      --violet: #7C3AED;
+      --violet-soft: rgba(124, 58, 237, 0.10);
+      --emerald: #059669;
+      --emerald-soft: rgba(5, 150, 105, 0.10);
+      --amber: #D97706;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --cyan: #0891B2;
+      --cyan-soft: rgba(8, 145, 178, 0.10);
+      --rose: #E11D48;
+      --rose-soft: rgba(225, 29, 72, 0.10);
+
+      --code-bg: #0F172A;
+      --code-text: #E2E8F0;
+      --code-border: #1E293B;
+
+      --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.08);
+      --radius-lg: 16px;
+      --radius-md: 12px;
+      --radius-sm: 8px;
+
+      --font-sans: 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      --font-mono: 'Cascadia Code', 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0B1120;
+      --surface: #111827;
+      --surface-2: #1E293B;
+      --surface-3: #334155;
+      --text: #F1F5F9;
+      --text-2: #CBD5E1;
+      --muted: #94A3B8;
+      --border: #1E293B;
+      --border-strong: #334155;
+
+      --indigo: #60A5FA;
+      --indigo-soft: rgba(96, 165, 250, 0.14);
+      --violet: #A78BFA;
+      --violet-soft: rgba(167, 139, 250, 0.14);
+      --emerald: #34D399;
+      --emerald-soft: rgba(52, 211, 153, 0.14);
+      --amber: #FBBF24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --cyan: #22D3EE;
+      --cyan-soft: rgba(34, 211, 238, 0.14);
+      --rose: #FB7185;
+      --rose-soft: rgba(251, 113, 133, 0.14);
+
+      --code-bg: #020617;
+      --code-text: #E2E8F0;
+      --code-border: #1E293B;
+
+      --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+      --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.35);
+      --shadow-md: 0 14px 34px rgba(0, 0, 0, 0.45);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.75;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--indigo); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.88em;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 6px;
+      color: var(--violet);
+    }
+
+    /* Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 60;
+      background: rgba(255, 255, 255, 0.88);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    html[data-theme="dark"] .topbar {
+      background: rgba(17, 24, 39, 0.88);
+    }
+    .topbar-inner {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 10px 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+    .brand-logo {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #2563EB, #7C3AED);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-size: 18px;
+      flex-shrink: 0;
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
+    }
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .brand-badges {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text-2);
+      white-space: nowrap;
+    }
+    .badge.indigo { background: var(--indigo-soft); color: var(--indigo); border-color: transparent; }
+    .badge.violet { background: var(--violet-soft); color: var(--violet); border-color: transparent; }
+    .badge.emerald { background: var(--emerald-soft); color: var(--emerald); border-color: transparent; }
+    .badge.amber { background: var(--amber-soft); color: var(--amber); border-color: transparent; }
+    .badge.cyan { background: var(--cyan-soft); color: var(--cyan); border-color: transparent; }
+    .badge.rose { background: var(--rose-soft); color: var(--rose); border-color: transparent; }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-2);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .icon-btn:hover {
+      border-color: var(--indigo);
+      color: var(--indigo);
+      background: var(--indigo-soft);
+    }
+    .mobile-menu-btn { display: none; }
+
+    .read-progress {
+      height: 3px;
+      width: 100%;
+      background: transparent;
+      overflow: hidden;
+    }
+    .read-progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #2563EB, #7C3AED, #059669);
+      transition: width 0.08s linear;
+    }
+
+    /* Layout */
+    .shell {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 24px 22px 72px;
+      display: grid;
+      grid-template-columns: 278px minmax(0, 1fr);
+      gap: 28px;
+      align-items: start;
+    }
+
+    /* Sidebar */
+    .sidebar {
+      position: sticky;
+      top: 76px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 16px;
+      box-shadow: var(--shadow-sm);
+      max-height: calc(100vh - 96px);
+      overflow-y: auto;
+    }
+    .sidebar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .sidebar-head-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .sidebar-progress-pill {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--emerald);
+      background: var(--emerald-soft);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    .toc-group { margin-bottom: 6px; }
+    .toc-link {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-2);
+      transition: all 0.14s ease;
+    }
+    .toc-link:hover {
+      background: var(--surface-2);
+      color: var(--text);
+      text-decoration: none;
+    }
+    .toc-link.active {
+      background: var(--indigo-soft);
+      color: var(--indigo);
+    }
+    .toc-sub {
+      padding-left: 16px;
+      margin-top: 2px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .toc-sub .toc-link {
+      font-size: 12.2px;
+      font-weight: 500;
+      padding: 4px 10px;
+      color: var(--muted);
+    }
+    .toc-sub .toc-link.active {
+      color: var(--indigo);
+      font-weight: 600;
+    }
+
+    /* Main Content */
+    .main { min-width: 0; display: flex; flex-direction: column; gap: 28px; }
+
+    /* Hero */
+    .hero {
+      position: relative;
+      overflow: hidden;
+      background: linear-gradient(135deg, #0F172A 0%, #1E293B 55%, #1E1B4B 100%);
+      color: #F8FAFC;
+      border-radius: 20px;
+      padding: 32px;
+      box-shadow: var(--shadow-md);
+    }
+    .hero::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 85% 20%, rgba(124, 58, 237, 0.35), transparent 45%),
+                  radial-gradient(circle at 15% 85%, rgba(37, 99, 235, 0.30), transparent 45%);
+      pointer-events: none;
+    }
+    .hero > * { position: relative; z-index: 1; }
+    .hero-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .hero-pill-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .hero-pill {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 11px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      color: #E2E8F0;
+    }
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: clamp(22px, 3vw, 32px);
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+    .hero-sub {
+      margin: 0 0 22px;
+      color: #CBD5E1;
+      font-size: 15px;
+      max-width: 840px;
+    }
+    .hero-meta-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+    .hero-meta-card {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .hero-meta-label {
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #93C5FD;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    .hero-meta-val { font-size: 13.5px; color: #F8FAFC; font-weight: 500; }
+
+    .milestone-strip {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+      background: rgba(15, 23, 42, 0.5);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 14px;
+      padding: 12px;
+    }
+    .milestone-item {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.06);
+      color: #F1F5F9;
+      font-size: 12.5px;
+      font-weight: 600;
+      transition: background 0.15s;
+    }
+    .milestone-item:hover { background: rgba(255, 255, 255, 0.14); text-decoration: none; }
+    .milestone-num {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #3B82F6, #8B5CF6);
+      display: grid;
+      place-items: center;
+      font-size: 11.5px;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+
+    /* Section Card */
+    .section-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 28px;
+      box-shadow: var(--shadow-sm);
+      scroll-margin-top: 84px;
+    }
+    .section-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .section-kicker {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--indigo);
+      margin-bottom: 4px;
+    }
+    .section-header h2 {
+      margin: 0;
+      font-size: 22px;
+      line-height: 1.3;
+    }
+    h3 {
+      font-size: 17.5px;
+      margin: 24px 0 10px;
+      color: var(--text);
+      scroll-margin-top: 84px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    h4 { font-size: 15px; margin: 16px 0 8px; }
+    p { margin: 0 0 12px; color: var(--text-2); }
+    ul, ol { margin: 0 0 14px; padding-left: 22px; color: var(--text-2); }
+    li { margin-bottom: 6px; }
+    strong { color: var(--text); }
+
+    /* Callouts */
+    .callout {
+      border-radius: var(--radius-md);
+      padding: 14px 18px;
+      margin: 16px 0;
+      border: 1px solid var(--border);
+      border-left-width: 4px;
+      background: var(--surface-2);
+    }
+    .callout-title {
+      font-weight: 700;
+      font-size: 14.5px;
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .callout.amber { background: var(--amber-soft); border-color: rgba(217, 119, 6, 0.25); border-left-color: var(--amber); }
+    .callout.amber .callout-title { color: var(--amber); }
+    .callout.indigo { background: var(--indigo-soft); border-color: rgba(37, 99, 235, 0.22); border-left-color: var(--indigo); }
+    .callout.indigo .callout-title { color: var(--indigo); }
+    .callout.emerald { background: var(--emerald-soft); border-color: rgba(5, 150, 105, 0.22); border-left-color: var(--emerald); }
+    .callout.emerald .callout-title { color: var(--emerald); }
+    .callout.violet { background: var(--violet-soft); border-color: rgba(124, 58, 237, 0.22); border-left-color: var(--violet); }
+    .callout.violet .callout-title { color: var(--violet); }
+
+    /* UI Button Pills */
+    .ui-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 8px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      font-weight: 700;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--text);
+      vertical-align: baseline;
+      white-space: nowrap;
+      box-shadow: var(--shadow-xs);
+    }
+    .ui-pill.blue { background: var(--indigo-soft); color: var(--indigo); border-color: rgba(37, 99, 235, 0.3); }
+    .ui-pill.purple { background: var(--violet-soft); color: var(--violet); border-color: rgba(124, 58, 237, 0.3); }
+    .ui-pill.green { background: var(--emerald-soft); color: var(--emerald); border-color: rgba(5, 150, 105, 0.3); }
+    .ui-pill.orange { background: var(--amber-soft); color: var(--amber); border-color: rgba(217, 119, 6, 0.35); }
+    .ui-pill.cyan { background: var(--cyan-soft); color: var(--cyan); border-color: rgba(8, 145, 178, 0.3); }
+    .ui-pill.rose { background: var(--rose-soft); color: var(--rose); border-color: rgba(225, 29, 72, 0.3); }
+
+    /* Interactive 8-Step Pipeline Diagram */
+    .diagram-shell {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+      margin: 16px 0 20px;
+    }
+    .diagram-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .diagram-hint { font-size: 12.5px; color: var(--muted); font-weight: 600; }
+    .diagram-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); }
+    .legend-dot {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .legend-swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      display: inline-block;
+    }
+
+    .pipeline-svg-wrap {
+      overflow-x: auto;
+      padding-bottom: 6px;
+    }
+    .pipeline-svg {
+      width: 100%;
+      min-width: 780px;
+      height: auto;
+      display: block;
+    }
+    .p-node { cursor: pointer; transition: transform 0.15s ease, filter 0.15s ease; }
+    .p-node:hover .p-box { filter: brightness(0.98); stroke-width: 2.4; }
+    .p-node.is-selected .p-box { stroke-width: 3; filter: drop-shadow(0 6px 14px rgba(37, 99, 235, 0.22)); }
+
+    .inspector-card {
+      margin-top: 14px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      padding: 16px 18px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto;
+      gap: 16px;
+      align-items: center;
+      box-shadow: var(--shadow-xs);
+    }
+    .inspector-label { font-size: 11.5px; font-weight: 700; color: var(--indigo); text-transform: uppercase; letter-spacing: 0.04em; }
+    .inspector-title { font-size: 16px; font-weight: 700; color: var(--text); margin: 2px 0 4px; }
+    .inspector-desc { font-size: 13.5px; color: var(--text-2); margin: 0; }
+    .inspector-why { font-size: 13px; color: var(--text-2); background: var(--surface-2); padding: 10px 12px; border-radius: 9px; border-left: 3px solid var(--amber); }
+    .inspector-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 9px 14px;
+      border-radius: 10px;
+      background: var(--indigo);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .inspector-cta:hover { filter: brightness(1.08); text-decoration: none; }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin: 14px 0;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      text-align: left;
+    }
+    thead th {
+      background: var(--surface-2);
+      color: var(--text);
+      font-weight: 700;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    tbody td {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      color: var(--text-2);
+      vertical-align: top;
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: rgba(148, 163, 184, 0.06); }
+
+    /* Bidirectional Architecture Visual */
+    .arch-grid {
+      display: grid;
+      grid-template-columns: 1fr 148px 1fr;
+      gap: 14px;
+      align-items: stretch;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+      margin: 16px 0 22px;
+    }
+    .arch-node {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: var(--shadow-xs);
+    }
+    .arch-node-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .arch-node-title { font-weight: 800; font-size: 16px; }
+    .arch-channels {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 14px;
+    }
+    .channel-arrow {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      text-align: center;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .channel-arrow.mcp { border-color: rgba(37, 99, 235, 0.35); color: var(--indigo); }
+    .channel-arrow.cli { border-color: rgba(124, 58, 237, 0.35); color: var(--violet); }
+
+    /* Numbered Timeline Steps */
+    .timeline { display: flex; flex-direction: column; gap: 14px; margin: 14px 0; }
+    .tl-item {
+      display: grid;
+      grid-template-columns: 34px minmax(0, 1fr);
+      gap: 12px;
+      align-items: start;
+    }
+    .tl-num {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: var(--indigo-soft);
+      color: var(--indigo);
+      font-weight: 800;
+      font-size: 14px;
+      display: grid;
+      place-items: center;
+      margin-top: 2px;
+    }
+    .tl-body {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px 16px;
+    }
+    .tl-body > :last-child { margin-bottom: 0; }
+
+    /* Grid cards */
+    .card-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin: 12px 0;
+    }
+    .card-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin: 12px 0;
+    }
+    .mini-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      box-shadow: var(--shadow-xs);
+    }
+    .mini-card-title { font-weight: 700; font-size: 14px; margin-bottom: 6px; display: flex; align-items: center; gap: 6px; }
+    .mini-card p { font-size: 13px; margin: 0; }
+
+    /* Copyable Code / Prompt Box */
+    .prompt-box {
+      background: var(--code-bg);
+      color: var(--code-text);
+      border: 1px solid var(--code-border);
+      border-radius: 14px;
+      overflow: hidden;
+      margin: 14px 0;
+      box-shadow: var(--shadow-sm);
+    }
+    .prompt-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .prompt-bar-bottom {
+      border-bottom: none;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      justify-content: flex-end;
+    }
+    .prompt-label {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #93C5FD;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .copy-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      background: rgba(37, 99, 235, 0.22);
+      color: #EFF6FF;
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .copy-btn:hover { background: #2563EB; border-color: #60A5FA; }
+    .copy-btn.copied { background: #059669; border-color: #34D399; color: #fff; }
+    .copy-btn.light-surface {
+      background: var(--indigo-soft);
+      color: var(--indigo);
+      border-color: rgba(37, 99, 235, 0.28);
+    }
+    .copy-btn.light-surface:hover { background: var(--indigo); color: #fff; }
+    .copy-btn.light-surface.copied { background: var(--emerald); color: #fff; border-color: var(--emerald); }
+
+    .prompt-pre {
+      margin: 0;
+      padding: 16px 18px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.72;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #E2E8F0;
+    }
+
+    /* Brain Diagram (Six Skills) */
+    .brain-diagram {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+      margin: 16px 0;
+    }
+    .master-skill-card {
+      background: linear-gradient(135deg, rgba(37, 99, 235, 0.12), rgba(124, 58, 237, 0.12));
+      border: 2px solid rgba(99, 102, 241, 0.4);
+      border-radius: 14px;
+      padding: 16px 18px;
+      margin-bottom: 14px;
+    }
+    .master-skill-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .brain-connector {
+      display: flex;
+      justify-content: center;
+      margin: -4px 0 10px;
+    }
+    .skill-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .skill-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 3px solid var(--indigo);
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      box-shadow: var(--shadow-xs);
+    }
+    .skill-card.s2 { border-top-color: var(--emerald); }
+    .skill-card.s3 { border-top-color: var(--violet); }
+    .skill-card.s4 { border-top-color: var(--cyan); }
+    .skill-card.s5 { border-top-color: var(--amber); }
+    .skill-name { font-family: var(--font-mono); font-size: 11.5px; font-weight: 700; color: var(--text); word-break: break-all; }
+    .skill-role { font-size: 12px; font-weight: 700; color: var(--indigo); }
+    .skill-card.s2 .skill-role { color: var(--emerald); }
+    .skill-card.s3 .skill-role { color: var(--violet); }
+    .skill-card.s4 .skill-role { color: var(--cyan); }
+    .skill-card.s5 .skill-role { color: var(--amber); }
+    .skill-desc { font-size: 12.2px; color: var(--text-2); line-height: 1.55; }
+
+    /* Template Cards */
+    .template-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .template-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .template-title { font-weight: 700; font-size: 14px; color: var(--text); }
+    .template-quote {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 13.5px;
+      color: var(--text-2);
+      line-height: 1.68;
+    }
+    .slot {
+      background: var(--amber-soft);
+      color: var(--amber);
+      font-weight: 700;
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+
+    /* Section 4: FlowCue Settings Explorer */
+    .settings-explorer {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      margin: 16px 0 20px;
+    }
+    .settings-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .settings-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .settings-tab-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-2);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .settings-tab-btn:hover {
+      border-color: var(--indigo);
+      color: var(--indigo);
+    }
+    .settings-tab-btn.active {
+      background: var(--indigo);
+      border-color: var(--indigo);
+      color: #fff;
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+    }
+    .settings-panel {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 14px;
+      scroll-margin-top: 90px;
+      box-shadow: var(--shadow-xs);
+    }
+    .settings-panel.active,
+    .settings-explorer.show-all .settings-panel {
+      display: block;
+    }
+    .settings-panel:last-child { margin-bottom: 0; }
+    .settings-panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .settings-panel-head h3 { margin: 0; font-size: 17px; }
+    .def-chip {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .def-chip.on { background: var(--emerald-soft); color: var(--emerald); border-color: rgba(5, 150, 105, 0.3); }
+    .def-chip.off { background: var(--rose-soft); color: var(--rose); border-color: rgba(225, 29, 72, 0.28); }
+    .def-chip.req { background: var(--indigo-soft); color: var(--indigo); border-color: rgba(37, 99, 235, 0.28); }
+
+    /* Section 5 Stepper & Practice Steps */
+    .stepper-bar {
+      display: grid;
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+      gap: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px;
+      margin: 14px 0 18px;
+    }
+    .stepper-chip {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 3px;
+      padding: 8px 4px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-2);
+      transition: all 0.15s;
+    }
+    .stepper-chip:hover { border-color: var(--indigo); color: var(--indigo); text-decoration: none; }
+    .stepper-chip.is-done { background: var(--emerald-soft); border-color: rgba(5, 150, 105, 0.35); color: var(--emerald); }
+    .stepper-chip span.s-num { font-size: 10.5px; color: var(--muted); }
+    .stepper-chip.is-done span.s-num { color: var(--emerald); }
+
+    .practice-step {
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px 22px;
+      margin-bottom: 18px;
+      background: var(--surface);
+      box-shadow: var(--shadow-xs);
+      scroll-margin-top: 84px;
+      transition: border-color 0.2s ease;
+    }
+    .practice-step.is-checked { border-color: rgba(5, 150, 105, 0.45); }
+    .practice-step-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px dashed var(--border);
+    }
+    .practice-step-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 0;
+      font-size: 17px;
+      font-weight: 800;
+    }
+    .step-badge {
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 800;
+      background: var(--indigo);
+      color: #fff;
+    }
+    .step-check-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text-2);
+      cursor: pointer;
+      user-select: none;
+    }
+    .step-check-label input { accent-color: var(--emerald); width: 15px; height: 15px; cursor: pointer; }
+    .practice-step.is-checked .step-check-label {
+      background: var(--emerald-soft);
+      color: var(--emerald);
+      border-color: rgba(5, 150, 105, 0.35);
+    }
+
+    /* Dual Engine & Review Matrix */
+    .split-card {
+      border-radius: 14px;
+      padding: 16px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .split-card.h3 { border-top: 4px solid var(--indigo); }
+    .split-card.flow { border-top: 4px solid var(--emerald); }
+    .split-card.rework { border-top: 4px solid var(--rose); }
+    .split-card.edit { border-top: 4px solid var(--cyan); }
+
+    /* FAQ Accordion */
+    .faq-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .faq-list { display: flex; flex-direction: column; gap: 10px; }
+    .faq-item {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface-2);
+      overflow: hidden;
+    }
+    .faq-q {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14.5px;
+      font-weight: 700;
+      padding: 14px 18px;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      cursor: pointer;
+    }
+    .faq-q:hover { background: rgba(148, 163, 184, 0.08); }
+    .faq-chevron { transition: transform 0.2s ease; color: var(--muted); font-size: 13px; flex-shrink: 0; }
+    .faq-item.open .faq-chevron { transform: rotate(180deg); }
+    .faq-a {
+      display: none;
+      padding: 0 18px 15px;
+      color: var(--text-2);
+      font-size: 14px;
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      padding-top: 12px;
+    }
+    .faq-item.open .faq-a { display: block; }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      z-index: 90;
+      background: #0F172A;
+      color: #F8FAFC;
+      border: 1px solid #334155;
+      padding: 10px 16px;
+      border-radius: 12px;
+      font-size: 13.5px;
+      font-weight: 600;
+      box-shadow: var(--shadow-md);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: all 0.2s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    /* Responsive */
+    @media (max-width: 1120px) {
+      .skill-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .stepper-bar { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .milestone-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .inspector-card { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 1024px) {
+      .shell { grid-template-columns: 1fr; }
+      .mobile-menu-btn { display: inline-flex; }
+      .sidebar {
+        position: fixed;
+        top: 64px;
+        left: 16px;
+        right: 16px;
+        z-index: 70;
+        display: none;
+        max-height: 75vh;
+        box-shadow: var(--shadow-md);
+      }
+      .sidebar.open { display: block; }
+    }
+    @media (max-width: 768px) {
+      .hero { padding: 22px 18px; }
+      .section-card { padding: 20px 16px; }
+      .hero-meta-grid,
+      .milestone-strip,
+      .card-grid-3,
+      .card-grid-2,
+      .arch-grid,
+      .skill-grid { grid-template-columns: 1fr; }
+      .stepper-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .brand-badges { display: none; }
+    }
+
+    /* Print */
+    @media print {
+      .topbar, .sidebar, .copy-btn, .toast, .step-check-label, .faq-controls, .settings-bar { display: none !important; }
+      .shell { display: block; padding: 0; }
+      .section-card, .practice-step, .settings-panel { box-shadow: none; break-inside: avoid; }
+      .settings-panel { display: block !important; }
+      .faq-a { display: block !important; }
+      body { background: #fff; color: #000; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-logo">🎬</div>
+        <div style="min-width:0">
+          <div class="brand-title">FlowCue × Antigravity AI 故事视频实战教学手册</div>
+        </div>
+        <div class="brand-badges">
+          <span class="badge indigo">FlowCue v1.9.12+</span>
+          <span class="badge violet">StoryFlow 六大技能 v2.1.0</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="icon-btn mobile-menu-btn" id="mobileMenuBtn" type="button">📑 目录</button>
+        <button class="icon-btn" id="themeToggleBtn" type="button" title="切换明暗主题">🌙 夜间模式</button>
+        <button class="icon-btn" id="printBtn" type="button" title="打印或另存为 PDF">🖨️ 导出 PDF</button>
+      </div>
+    </div>
+    <div class="read-progress"><div class="read-progress-fill" id="readProgressFill"></div></div>
+  </header>
+
+  <div class="shell">
+    <!-- Left Sidebar TOC -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-head">
+        <span class="sidebar-head-title">教学导航</span>
+        <span class="sidebar-progress-pill" id="sidebarStepProgress">实操 0/8</span>
+      </div>
+      <nav id="tocNav">
+        <div class="toc-group">
+          <a class="toc-link" href="#sec-1">一、懂原理与每一步价值</a>
+          <div class="toc-sub">
+            <a class="toc-link" href="#sec-1-1">1.1 真实制作 8 步全景图</a>
+            <a class="toc-link" href="#sec-1-2">1.2 每一步的核心价值</a>
+          </div>
+        </div>
+        <div class="toc-group">
+          <a class="toc-link" href="#sec-2">二、两步打通双向连接</a>
+          <div class="toc-sub">
+            <a class="toc-link" href="#sec-2-1">2.1 连接 FlowCue MCP</a>
+            <a class="toc-link" href="#sec-2-2">2.2 连接 Antigravity CLI</a>
+          </div>
+        </div>
+        <div class="toc-group">
+          <a class="toc-link" href="#sec-3">三、装上六大故事视频技能</a>
+          <div class="toc-sub">
+            <a class="toc-link" href="#sec-3-1">3.1 六大技能分工与标准</a>
+            <a class="toc-link" href="#sec-3-2">3.2 新手一键安装指令</a>
+            <a class="toc-link" href="#sec-3-3">3.3 进阶：大白话改技能</a>
+          </div>
+        </div>
+        <div class="toc-group">
+          <a class="toc-link" href="#sec-4">四、FlowCue 基础设置全景</a>
+          <div class="toc-sub">
+            <a class="toc-link" href="#cfg-paths" data-jump-tab="paths">4.1 📁 目录路径</a>
+            <a class="toc-link" href="#cfg-ai" data-jump-tab="ai">4.2 🤖 AI 引擎与 MCP</a>
+            <a class="toc-link" href="#cfg-gpt" data-jump-tab="gpt">4.3 🎨 GPT 生图参数</a>
+            <a class="toc-link" href="#cfg-story" data-jump-tab="story">4.4 🎬 故事视频与剪辑</a>
+            <a class="toc-link" href="#cfg-appearance" data-jump-tab="appearance">4.5 🎨 外观与口播规则</a>
+            <a class="toc-link" href="#sec-4-browser">4.6 🌐 浏览器管理检查</a>
+          </div>
+        </div>
+        <div class="toc-group">
+          <a class="toc-link" href="#sec-5">五、全流程保姆级实操</a>
+          <div class="toc-sub">
+            <a class="toc-link" href="#step-1">Step 1 整理 4 列表格导入</a>
+            <a class="toc-link" href="#step-2">Step 2 AI 分析与写资产</a>
+            <a class="toc-link" href="#step-3">Step 3 批量生成资产图</a>
+            <a class="toc-link" href="#step-4">Step 4 检查资产 &amp; AI返修</a>
+            <a class="toc-link" href="#step-5">Step 5 写并检查关键帧</a>
+            <a class="toc-link" href="#step-6">Step 6 双引擎生成视频</a>
+            <a class="toc-link" href="#step-7">Step 7 看片标返修/剪辑备注</a>
+            <a class="toc-link" href="#step-8">Step 8 极速精剪与归位交付</a>
+          </div>
+        </div>
+        <div class="toc-group">
+          <a class="toc-link" href="#sec-6">六、新手常见踩坑 FAQ</a>
+        </div>
+      </nav>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main">
+      <!-- Hero -->
+      <section class="hero">
+        <div class="hero-top">
+          <div class="hero-pill-row">
+            <span class="hero-pill">🎬 实战教学手册</span>
+            <span class="hero-pill">FlowCue v1.9.12+</span>
+            <span class="hero-pill">StoryFlow 六大技能套件 v2.1.0</span>
+          </div>
+          <span class="hero-pill">离线单页可视化版 · 含基础设置详解与一键复制指令</span>
+        </div>
+        <h1>FlowCue × Antigravity AI 故事视频实战教学手册</h1>
+        <p class="hero-sub">
+          听懂底层原理与每一步价值 → 一次打通双向连接 → 装好并调教六大技能 → 摸透 FlowCue 五大基础设置 → 独立跑通「从 4 列表格到爆款成品视频」全流程。
+        </p>
+
+        <div class="hero-meta-grid">
+          <div class="hero-meta-card">
+            <div class="hero-meta-label">适用对象</div>
+            <div class="hero-meta-val">首次接触 FlowCue 与 Antigravity 的团队成员 / 新手剪辑与编导同学</div>
+          </div>
+          <div class="hero-meta-card">
+            <div class="hero-meta-label">适用版本</div>
+            <div class="hero-meta-val">FlowCue <code>v1.9.12+</code> ｜ StoryFlow 六大技能套件 <code>v2.1.0</code></div>
+          </div>
+          <div class="hero-meta-card">
+            <div class="hero-meta-label">核心心法</div>
+            <div class="hero-meta-val">定妆 → 分镜 → 视频逐层锁死，每关设人工闸门，精剪抹平瑕疵</div>
+          </div>
+        </div>
+
+        <div class="milestone-strip">
+          <a class="milestone-item" href="#sec-1"><span class="milestone-num">1</span><span>原理与每步价值</span></a>
+          <a class="milestone-item" href="#sec-2"><span class="milestone-num">2</span><span>打通双向连接</span></a>
+          <a class="milestone-item" href="#sec-3"><span class="milestone-num">3</span><span>装六大核心技能</span></a>
+          <a class="milestone-item" href="#sec-4"><span class="milestone-num">4</span><span>摸透基础设置</span></a>
+          <a class="milestone-item" href="#sec-5"><span class="milestone-num">5</span><span>跑通 8 步实操</span></a>
+        </div>
+      </section>
+
+      <!-- Section 1 -->
+      <section class="section-card" id="sec-1">
+        <div class="section-header">
+          <div>
+            <div class="section-kicker">Section 01 · 核心原理与步骤价值</div>
+            <h2>一、先懂原理与每一步价值：一条 AI 故事视频是怎么做出来的？</h2>
+          </div>
+          <span class="badge indigo">8 步工业化闭环</span>
+        </div>
+
+        <p>
+          很多新手一上来就去记“先点哪个按钮、再点哪个按钮”，结果换个场景就忘了。其实 <strong>FlowCue 并不是什么复杂的黑盒工具，它只是把“真实制作一条爆款 AI 故事短视频”的标准工业流程，1:1 原封不动地搬进了软件界面里。</strong>
+        </p>
+        <p>只要你理解了真实制作一条故事视频需要经历哪几步、每一步在守什么关，FlowCue 里的每一个页签和按钮，你一眼就能看懂！</p>
+
+        <h3 id="sec-1-1">1.1 真实制作全流程全景图</h3>
+
+        <div class="diagram-shell">
+          <div class="diagram-toolbar">
+            <span class="diagram-hint">👆 点击下方任意节点，查看对应阶段通俗解析、价值与软件入口</span>
+            <div class="diagram-legend">
+              <span class="legend-dot"><span class="legend-swatch" style="background:#2563EB"></span>AI 创作与生成</span>
+              <span class="legend-dot"><span class="legend-swatch" style="background:#D97706"></span>人工质量闸门</span>
+              <span class="legend-dot"><span class="legend-swatch" style="background:#059669"></span>精剪交付成品</span>
+              <span class="legend-dot"><span class="legend-swatch" style="background:#E11D48"></span>返修闭环回路</span>
+            </div>
+          </div>
+
+          <div class="pipeline-svg-wrap">
+            <svg class="pipeline-svg" viewBox="0 0 980 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="真实制作全流程全景图">
+              <defs>
+                <marker id="arrowBlue" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
+                  <path d="M0,0 L8,3.5 L0,7 z" fill="#2563EB"/>
+                </marker>
+                <marker id="arrowGreen" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
+                  <path d="M0,0 L8,3.5 L0,7 z" fill="#059669"/>
+                </marker>
+                <marker id="arrowRose" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
+                  <path d="M0,0 L8,3.5 L0,7 z" fill="#E11D48"/>
+                </marker>
+              </defs>
+
+              <line x1="210" y1="88" x2="255" y2="88" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+              <line x1="450" y1="88" x2="495" y2="88" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+              <line x1="700" y1="88" x2="752" y2="88" stroke="#059669" stroke-width="2.4" marker-end="url(#arrowGreen)"/>
+              <text x="726" y="76" text-anchor="middle" font-size="11" font-weight="700" fill="#059669">合格放行</text>
+
+              <path d="M 600 44 C 600 12, 355 12, 355 44" fill="none" stroke="#E11D48" stroke-width="2.2" stroke-dasharray="5,4" marker-end="url(#arrowRose)"/>
+              <rect x="415" y="6" width="128" height="22" rx="11" fill="#FFF1F2" stroke="#FDA4AF"/>
+              <text x="479" y="21" text-anchor="middle" font-size="11" font-weight="700" fill="#E11D48">不合格：写返修备注</text>
+
+              <path d="M 855 130 L 855 162 L 118 162 L 118 205" fill="none" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+
+              <line x1="220" y1="252" x2="262" y2="252" stroke="#059669" stroke-width="2.4" marker-end="url(#arrowGreen)"/>
+              <text x="241" y="240" text-anchor="middle" font-size="11" font-weight="700" fill="#059669">放行</text>
+              <line x1="468" y1="252" x2="510" y2="252" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+              <line x1="712" y1="252" x2="756" y2="252" stroke="#059669" stroke-width="2.4" marker-end="url(#arrowGreen)"/>
+              <text x="734" y="240" text-anchor="middle" font-size="11" font-weight="700" fill="#059669">小瑕疵</text>
+
+              <path d="M 118 296 C 118 338, 955 338, 955 186 C 955 148, 932 126, 916 126" fill="none" stroke="#E11D48" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrowRose)"/>
+              <rect x="442" y="320" width="160" height="22" rx="11" fill="#FFF1F2" stroke="#FDA4AF"/>
+              <text x="522" y="335" text-anchor="middle" font-size="11" font-weight="700" fill="#E11D48">不合格：返修 / 补插镜头</text>
+
+              <path d="M 611 210 C 611 178, 365 178, 365 210" fill="none" stroke="#E11D48" stroke-width="2.2" stroke-dasharray="5,4" marker-end="url(#arrowRose)"/>
+              <rect x="424" y="172" width="128" height="22" rx="11" fill="#FFF1F2" stroke="#FDA4AF"/>
+              <text x="488" y="187" text-anchor="middle" font-size="11" font-weight="700" fill="#E11D48">大崩坏：标记返修</text>
+
+              <g class="p-node is-selected" data-stage="1">
+                <rect class="p-box" x="20" y="46" width="190" height="84" rx="14" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+                <text x="34" y="72" font-size="12" font-weight="800" fill="#2563EB">STEP 01 · AI分析</text>
+                <text x="34" y="95" font-size="14" font-weight="800" fill="#0F172A">1. 分析与改编</text>
+                <text x="34" y="115" font-size="11.5" fill="#475569">拆参考视频 + 老板备注</text>
+              </g>
+
+              <g class="p-node" data-stage="2">
+                <rect class="p-box" x="260" y="46" width="190" height="84" rx="14" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+                <text x="274" y="72" font-size="12" font-weight="800" fill="#2563EB">STEP 02 · GPT资产</text>
+                <text x="274" y="95" font-size="14" font-weight="800" fill="#0F172A">2. 生成资产图</text>
+                <text x="274" y="115" font-size="11.5" fill="#475569">人物 / 场景 / 道具定妆照</text>
+              </g>
+
+              <g class="p-node" data-stage="3">
+                <rect class="p-box" x="500" y="46" width="200" height="84" rx="14" fill="#FFFBEB" stroke="#D97706" stroke-width="2"/>
+                <text x="514" y="72" font-size="12" font-weight="800" fill="#D97706">GATE 03 · 第一道闸门</text>
+                <text x="514" y="95" font-size="14" font-weight="800" fill="#0F172A">◆ 3. 人工检查资产</text>
+                <text x="514" y="115" font-size="11.5" fill="#475569">看脸/服色/绿幕合格吗？</text>
+              </g>
+
+              <g class="p-node" data-stage="4">
+                <rect class="p-box" x="756" y="46" width="196" height="84" rx="14" fill="#F5F3FF" stroke="#7C3AED" stroke-width="2"/>
+                <text x="770" y="72" font-size="12" font-weight="800" fill="#7C3AED">STEP 04 · 剧情分镜</text>
+                <text x="770" y="95" font-size="14" font-weight="800" fill="#0F172A">4. 生成剧情关键帧</text>
+                <text x="770" y="115" font-size="11.5" fill="#475569">9:16 电影级分镜画面</text>
+              </g>
+
+              <g class="p-node" data-stage="5">
+                <rect class="p-box" x="20" y="210" width="200" height="84" rx="14" fill="#FFFBEB" stroke="#D97706" stroke-width="2"/>
+                <text x="34" y="236" font-size="12" font-weight="800" fill="#D97706">GATE 05 · 第二道闸门</text>
+                <text x="34" y="259" font-size="14" font-weight="800" fill="#0F172A">◆ 5. 人工检查关键帧</text>
+                <text x="34" y="279" font-size="11.5" fill="#475569">构图/连贯/漏镜合格吗？</text>
+              </g>
+
+              <g class="p-node" data-stage="6">
+                <rect class="p-box" x="266" y="210" width="202" height="84" rx="14" fill="#ECFEFF" stroke="#0891B2" stroke-width="2"/>
+                <text x="280" y="236" font-size="12" font-weight="800" fill="#0891B2">STEP 06 · 双引擎出片</text>
+                <text x="280" y="259" font-size="14" font-weight="800" fill="#0F172A">6. 编排并生成视频</text>
+                <text x="280" y="279" font-size="11.5" fill="#475569">正片 H3 + 口播 Flow</text>
+              </g>
+
+              <g class="p-node" data-stage="7">
+                <rect class="p-box" x="514" y="210" width="198" height="84" rx="14" fill="#FFFBEB" stroke="#D97706" stroke-width="2"/>
+                <text x="528" y="236" font-size="12" font-weight="800" fill="#D97706">GATE 07 · 第三道闸门</text>
+                <text x="528" y="259" font-size="14" font-weight="800" fill="#0F172A">◆ 7. 逐段看片检查</text>
+                <text x="528" y="279" font-size="11.5" fill="#475569">大问题返修 / 小瑕疵剪辑</text>
+              </g>
+
+              <g class="p-node" data-stage="8">
+                <rect class="p-box" x="760" y="210" width="196" height="84" rx="14" fill="#ECFDF5" stroke="#059669" stroke-width="2"/>
+                <text x="774" y="236" font-size="12" font-weight="800" fill="#059669">STEP 08 · 交付成片</text>
+                <text x="774" y="259" font-size="14" font-weight="800" fill="#0F172A">8. AI 极速精剪合拼</text>
+                <text x="774" y="279" font-size="11.5" fill="#475569">裁剪/调色/音效/水印→成品</text>
+              </g>
+            </svg>
+          </div>
+
+          <div class="inspector-card" id="stageInspector">
+            <div>
+              <div class="inspector-label" id="inspKicker">第 1 步 · FlowCue 入口：🎨 GPT 生图 → 📥 4列导入 / 🤖 AI分析+写资产</div>
+              <div class="inspector-title" id="inspTitle">第 1 步：分析与改编（拆参考视频 + 老板备注）</div>
+              <p class="inspector-desc" id="inspDesc">通俗理解：看参考视频 + 老板修改备注，拆解原片每个镜头并写出新剧本。</p>
+            </div>
+            <div class="inspector-why" id="inspWhy">
+              <strong>为什么不能跳步？（核心价值）</strong><br/>不拆透镜头直接写，很容易丢镜头、节奏散架。
+            </div>
+            <a class="inspector-cta" id="inspLink" href="#step-1">跳到实操 Step 1 →</a>
+          </div>
+        </div>
+
+        <h3 id="sec-1-2">1.2 每一步的核心价值（为什么必须按这 8 步走？）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>制作阶段</th>
+                <th>通俗理解（你在做什么）</th>
+                <th>为什么不能跳步？（核心价值）</th>
+                <th>在 FlowCue 中的位置</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>第 1 步：分析</strong></td>
+                <td>看参考视频 + 老板修改备注，拆解原片每个镜头并写出新剧本</td>
+                <td>不拆透镜头直接写，很容易丢镜头、节奏散架</td>
+                <td><span class="ui-pill">🎨 GPT 生图</span> → <span class="ui-pill blue">📥 4列导入</span> / <span class="ui-pill purple">🤖 AI分析+写资产</span></td>
+              </tr>
+              <tr>
+                <td><strong>第 2 步：出资产图</strong></td>
+                <td>先把角色、场景空景、关键道具做成“标准定妆照”（纯绿幕/空景）</td>
+                <td>没有定妆照直接画故事图，角色下一秒就会换脸、换衣服</td>
+                <td><span class="ui-pill">🎨 GPT 生图</span> → <span class="ui-pill green">🟢 1.绿幕/资产库</span></td>
+              </tr>
+              <tr>
+                <td><strong>第 3 步：检查资产</strong></td>
+                <td>人工把第一道关：看脸像不像、衣服对不对、背景干不干净</td>
+                <td>资产错了不修，后面几十张关键帧和视频全都会跟着错</td>
+                <td><span class="ui-pill">🎨 GPT 生图</span> → <span class="ui-pill purple">🖼️ 看图与返修</span> / <span class="ui-pill">🤖 AI返修资产</span></td>
+              </tr>
+              <tr>
+                <td><strong>第 4 步：出关键帧</strong></td>
+                <td>用过审的资产图作参考，把剧本每个镜头拍成 9:16 电影级静态图</td>
+                <td>关键帧是视频的“定海神针”，画面质量决定了成片上限</td>
+                <td><span class="ui-pill">🎨 GPT 生图</span> → <span class="ui-pill">🎬 2.剧情关键帧</span> / <span class="ui-pill">🤖 AI写关键帧</span></td>
+              </tr>
+              <tr>
+                <td><strong>第 5 步：检查关键帧</strong></td>
+                <td>人工逐帧把关构图、服装连贯性、是否漏镜；缺过渡可补插新镜头</td>
+                <td>发现小穿帮在图片阶段修成本最低，不要拖到烧积分出视频后再后悔</td>
+                <td><span class="ui-pill">🎨 GPT 生图</span> → <span class="ui-pill purple">🖼️ 看图与返修</span> / <span class="ui-pill">🤖 AI返修关键帧</span></td>
+              </tr>
+              <tr>
+                <td><strong>第 6 步：生成视频</strong></td>
+                <td>确定每段视频用哪几张关键帧、写运镜与对白词，双引擎自动出片</td>
+                <td>正片剧情交 <strong>RunningHub (MiniMax H3)</strong>，结尾成人站立口播交 <strong>Google Flow (首尾帧)</strong>，各取所长</td>
+                <td><span class="ui-pill cyan">🤖 AI编排视频</span> → <span class="ui-pill">🎬 故事视频</span> → <span class="ui-pill blue">🚀 去生成</span></td>
+              </tr>
+              <tr>
+                <td><strong>第 7 步：检查视频</strong></td>
+                <td>逐段播放成片：<strong>大问题标返修</strong>，<strong>小瑕疵写剪辑备注</strong></td>
+                <td>把“需要重拍的”和“剪一刀就能救的”分开处理，效率最高</td>
+                <td><span class="ui-pill">🎬 故事视频</span> → <span class="ui-pill">🎬 审核与成片播放</span></td>
+              </tr>
+              <tr>
+                <td><strong>第 8 步：最终剪辑</strong></td>
+                <td>AI 结合全局通用要求与单片备注，自动裁剪、拉齐音量、打码、加水印合并</td>
+                <td>一键自动化完成后期粗剪+精剪，直接产出可发布成片</td>
+                <td><span class="ui-pill green">🤖 AI极速精剪合拼</span> → <span class="ui-pill">▶ 看成片</span> → <span class="ui-pill orange">📦 移入今日上传夹</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout indigo">
+          <div class="callout-title">💡 一句话总结原理</div>
+          <div><strong>前面一步步把“人物定妆 → 分镜画面 → 动态视频”锁死，每一步都设一道人工检查闸门，最后用剪辑抹平细微瑕疵。</strong> 这就是 FlowCue 稳定量产爆款视频的底层逻辑。</div>
+        </div>
+      </section>
+
+      <!-- Section 2 -->
+      <section class="section-card" id="sec-2">
+        <div class="section-header">
+          <div>
+            <div class="section-kicker">Section 02 · 基础设施连接</div>
+            <h2>二、开始使用前：两步打通双向连接（必须最先做！）</h2>
+          </div>
+          <span class="badge violet">MCP + CLI 双向打通</span>
+        </div>
+
+        <p>在正式干活前，我们需要把 <strong>Antigravity（AI 大脑）</strong> 和 <strong>FlowCue（桌面流水线）</strong> 双向接通：</p>
+
+        <div class="arch-grid">
+          <div class="arch-node">
+            <div class="arch-node-head">
+              <span class="arch-node-title">🧠 Antigravity</span>
+              <span class="badge indigo">AI 导演大脑</span>
+            </div>
+            <p style="font-size:13px; margin:0;">负责参考视频全切镜分析、爆款剧本改编、写资产/关键帧任务单、看图审片、编排双引擎视频与提交剪辑方案。</p>
+          </div>
+
+          <div class="arch-channels">
+            <div class="channel-arrow mcp">
+              通道 ① 连接 MCP<br/>
+              <span style="font-size:11px; font-weight:600;">Antigravity ➔ FlowCue</span><br/>
+              <span style="font-size:10.5px; color:var(--muted);">写任务 / 读备注 / 刷界面</span>
+            </div>
+            <div class="channel-arrow cli">
+              通道 ② 连接 CLI (agy)<br/>
+              <span style="font-size:11px; font-weight:600;">FlowCue ⬅ Antigravity</span><br/>
+              <span style="font-size:10.5px; color:var(--muted);">点按钮后台自动排队</span>
+            </div>
+          </div>
+
+          <div class="arch-node">
+            <div class="arch-node-head">
+              <span class="arch-node-title">🖥️ FlowCue 桌面流水线</span>
+              <span class="badge emerald">生产与浏览器调度</span>
+            </div>
+            <p style="font-size:13px; margin:0;">负责 4 列导入、驱动多浏览器并发出 GPT 图与双平台视频、高清看图/看片审修、GPU 极速精剪合拼与按日期归位。</p>
+          </div>
+        </div>
+
+        <ul>
+          <li><strong>通道 ①（连接 MCP）</strong>：让 <strong>Antigravity 能主动操作 FlowCue</strong>（写任务单、读审图备注、写分镜、提交剪辑计划、实时刷新软件界面）。</li>
+          <li><strong>通道 ②（连接 CLI）</strong>：让 <strong>FlowCue 能主动喊 Antigravity 干活</strong>（以后在 FlowCue 里直接点 <span class="ui-pill">🤖 AI...</span> 按钮就能后台排队自动跑，甚至不用切去 Antigravity 窗口！）。</li>
+        </ul>
+
+        <h3 id="sec-2-1">2.1 第一步：让 Antigravity 连接 FlowCue 的 MCP（务必最先完成！）</h3>
+
+        <div class="callout amber">
+          <div class="callout-title">⚠️ 【特别提醒 · 教学必讲踩坑点】</div>
+          <div>
+            为什么一定要把「连接 MCP」放在所有操作的最前面？<br/>
+            因为 Antigravity 在刚配置完 MCP 时，<strong>往往需要新开一个对话窗口、刷新 MCP 列表，甚至重启一次 Antigravity 才能真正连上</strong>。如果你已经开始分析视频、聊了一堆内容再中途去连 MCP，一重开窗口上下文就断了，非常折腾！所以<strong>第一步先把 MCP 彻底连通并自检通过，最省事。</strong>
+          </div>
+        </div>
+
+        <div class="timeline">
+          <div class="tl-item">
+            <div class="tl-num">1</div>
+            <div class="tl-body">打开 <strong>FlowCue</strong> 软件，点击窗口顶部菜单栏的 <span class="ui-pill">🔌 MCP</span> 按钮。</div>
+          </div>
+          <div class="tl-item">
+            <div class="tl-num">2</div>
+            <div class="tl-body">在弹出的「FlowCue MCP 连接配置」窗口中，点击蓝色按钮 <span class="ui-pill blue">📋 复制通用 MCP JSON</span>（软件已经自动填好了你电脑上的真实路径，<strong>不需要手动改任何路径</strong>）。</div>
+          </div>
+          <div class="tl-item">
+            <div class="tl-num">3</div>
+            <div class="tl-body">
+              <p>打开 <strong>Antigravity</strong> 的 MCP 配置文件（<code>mcp_config.json</code> 或软件内的 MCP Servers 配置页），将刚才复制的 JSON 粘贴合并进去并保存。</p>
+              <p style="margin-bottom:8px;"><em>懒人办法</em>：也可以直接把复制的 JSON 发给 Antigravity，附上下面这句：</p>
+              <div class="prompt-box" style="margin:6px 0 0;">
+                <div class="prompt-bar">
+                  <span class="prompt-label">⚡ 懒人配置话术（搭配刚才复制的 JSON 一起发送）</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-mcp-lazy">📋 一键复制</button>
+                </div>
+                <pre class="prompt-pre" id="cmd-mcp-lazy">请帮我把这个 flowcue MCP 配置写入 Antigravity 的 MCP 配置文件中。</pre>
+              </div>
+            </div>
+          </div>
+          <div class="tl-item">
+            <div class="tl-num">4</div>
+            <div class="tl-body">
+              <p><strong>重启 / 重开新窗口验证（关键步骤！）</strong>：配置保存后，<strong>在 Antigravity 中点击新建一个对话窗口</strong>（如果依然看不到 <code>flowcue</code> 工具，请完全退出并重启一次 Antigravity）。在新窗口中发送测试指令：</p>
+              <div class="prompt-box" style="margin:8px 0;">
+                <div class="prompt-bar">
+                  <span class="prompt-label">🧪 MCP 连通性自检测试指令</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-mcp-test">📋 一键复制</button>
+                </div>
+                <pre class="prompt-pre" id="cmd-mcp-test">请调用 flowcue_get_status 检查一下 FlowCue MCP 是否已经成功连接。</pre>
+              </div>
+              <p>只要 Antigravity 成功返回了你的 FlowCue 版本号、数据目录和工作区信息，就说明 <strong>MCP 连接 100% 成功</strong>！</p>
+            </div>
+          </div>
+          <div class="tl-item">
+            <div class="tl-num">5</div>
+            <div class="tl-body">（可选）回到 FlowCue 的 <span class="ui-pill">🔌 MCP</span> 弹窗左下角，点一下 <span class="ui-pill">🧪 自检 MCP 工具</span>，确认本地同步状态为绿色 <span class="ui-pill green">🟢 本地实时同步已启用</span>。</div>
+          </div>
+        </div>
+
+        <h3 id="sec-2-2">2.2 第二步：在 FlowCue 中连接 Antigravity 的 CLI（<code>agy</code>）</h3>
+        <p>MCP 连好后，现在反过来让 FlowCue 连上 Antigravity CLI，这样以后在 FlowCue 里点按钮就能全自动排队调度 AI！</p>
+
+        <div class="timeline">
+          <div class="tl-item">
+            <div class="tl-num">1</div>
+            <div class="tl-body">在 FlowCue 顶部栏点击 <span class="ui-pill">⚙️ 统一设置</span>（切到 <span class="ui-pill">🤖 AI 引擎与 MCP</span> 标签页，或直接点 <span class="ui-pill">⚙️ AI配置</span> 快捷入口），打开 <strong>「🤖 Antigravity AI 引擎与 MCP」</strong> 设置区。</div>
+          </div>
+          <div class="tl-item">
+            <div class="tl-num">2</div>
+            <div class="tl-body">
+              <p><strong>安装并接入 <code>agy</code>（根据你电脑的情况三选一）</strong>：</p>
+              <div class="card-grid-3">
+                <div class="mini-card">
+                  <div class="mini-card-title"><span class="badge indigo">情况 A</span> 还没装过 agy（最推荐新手）</div>
+                  <p>直接点蓝色按钮 <span class="ui-pill blue">⬇️ 一键自动安装并接入</span>，软件会自动后台安装 CLI 并顺手绑定 FlowCue MCP。</p>
+                </div>
+                <div class="mini-card">
+                  <div class="mini-card-title"><span class="badge violet">情况 B</span> 自动安装失败</div>
+                  <p>网络或环境受阻时，点紫色按钮 <span class="ui-pill purple">🤖 复制发给 Antigravity 帮我装</span>，直接粘贴发给 Antigravity 聊天框让 AI 自动搞定。</p>
+                </div>
+                <div class="mini-card">
+                  <div class="mini-card-title"><span class="badge emerald">情况 C</span> 电脑已装过 agy</div>
+                  <p>先点 <span class="ui-pill">🔍 探测</span>，再点 <span class="ui-pill">🔌 一键接入 FlowCue MCP</span>。</p>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="tl-item">
+            <div class="tl-num">3</div>
+            <div class="tl-body"><strong>首次登录授权（必做）</strong>：点击橙色按钮 <span class="ui-pill orange">🔑 一键登录授权</span>，会弹出一个黑色命令行引导窗口。按屏幕提示在浏览器中完成 Google 账号登录授权；登录成功后直接关掉这个黑框即可。</div>
+          </div>
+          <div class="tl-item">
+            <div class="tl-num">4</div>
+            <div class="tl-body"><strong>一键体检验收</strong>：回到 FlowCue 弹窗，点击 <span class="ui-pill">🩺 一键体检 (版本 / MCP / 模型)</span>。看到提示：<strong>版本正常 + FlowCue MCP 已启用 + 已拉取到模型列表</strong>，双向连接工作就全部完成了！<em>（关于模型、并发数、超时、Cookies/代理等默认参数含义，将在 <a href="#sec-4">第四章《FlowCue 基础设置全景详解》</a> 统一讲透。）</em></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3 -->
+      <section class="section-card" id="sec-3">
+        <div class="section-header">
+          <div>
+            <div class="section-kicker">Section 03 · 导演大脑部署</div>
+            <h2>三、核心灵魂：给 Antigravity 装上“六大故事视频技能”</h2>
+          </div>
+          <span class="badge emerald">1 总控 + 5 专精分技能</span>
+        </div>
+
+        <p>双向通道接通后，<strong>先别急着导入任务！</strong> 此时 Antigravity 只是接上了操作 FlowCue 的“手和脚”，还不知道我们团队的爆款标准、画风铁律、审图标准和双引擎分工。这一步先把训练好的 <strong>六大故事视频技能（1 个总控技能 + 5 个专精分技能）</strong> 装进 Antigravity 的大脑里，随后再一起配好 FlowCue 的基础设置，就可以直接开干了！</p>
+
+        <h3 id="sec-3-1">3.1 这六个技能分别负责什么？为什么它们是质量核心？</h3>
+        <p>这套技能就是<strong>决定你最终视频质量上限的核心“导演大脑”</strong>：</p>
+
+        <div class="brain-diagram">
+          <div class="master-skill-card">
+            <div class="master-skill-top">
+              <div>
+                <span class="badge indigo" style="margin-right:6px;">总控调度中枢</span>
+                <strong style="font-family:var(--font-mono); font-size:15px;">StoryFlow-全流程总控</strong>
+              </div>
+              <span class="badge violet">角色：总导演 / 调度中枢</span>
+            </div>
+            <p style="font-size:13.5px; margin:0 0 8px;">掌管全局八大铁律，并自动按串行闸门调度下方 5 个专精分技能。</p>
+            <div style="display:flex; flex-wrap:wrap; gap:6px;">
+              <span class="badge">🇨🇳 中文汇报</span>
+              <span class="badge">🇪🇸 默认西班牙人/场景/西语对白</span>
+              <span class="badge amber">👑 老板备注永远最高优先</span>
+              <span class="badge">🎞️ 原片镜头只能多不能少</span>
+              <span class="badge">🚫 绿幕绝不进视频模型</span>
+              <span class="badge">👶 含小孩一律走 H3</span>
+            </div>
+          </div>
+
+          <div class="brain-connector">
+            <svg width="640" height="28" viewBox="0 0 640 28" xmlns="http://www.w3.org/2000/svg" style="max-width:100%;">
+              <line x1="320" y1="0" x2="320" y2="14" stroke="#6366F1" stroke-width="2"/>
+              <line x1="60" y1="14" x2="580" y2="14" stroke="#6366F1" stroke-width="2"/>
+              <line x1="60" y1="14" x2="60" y2="28" stroke="#2563EB" stroke-width="2"/>
+              <line x1="190" y1="14" x2="190" y2="28" stroke="#059669" stroke-width="2"/>
+              <line x1="320" y1="14" x2="320" y2="28" stroke="#7C3AED" stroke-width="2"/>
+              <line x1="450" y1="14" x2="450" y2="28" stroke="#0891B2" stroke-width="2"/>
+              <line x1="580" y1="14" x2="580" y2="28" stroke="#D97706" stroke-width="2"/>
+            </svg>
+          </div>
+
+          <div class="skill-grid">
+            <div class="skill-card">
+              <div class="skill-role">技能 1 · 拉片编剧</div>
+              <div class="skill-name">StoryFlow-1-参考拆解与爆款剧本</div>
+              <div class="skill-desc">切镜脚本逐镜拆解（远景切特写、反打、插入镜一个不漏），结合老板备注重构高反转新剧本，提前划好 H3 (<code>15s</code>) 与 Flow (<code>10s</code>) 节拍表。</div>
+            </div>
+            <div class="skill-card s2">
+              <div class="skill-role">技能 2 · 美术服化道</div>
+              <div class="skill-name">StoryFlow-2-FlowCue资产与服色档案</div>
+              <div class="skill-desc">盘点全片人物、场景正反空景与道具，推反卡通纯绿幕四宫格/资产单至 FlowCue；审核后建《角色固定外貌与全身服色档案卡》锁死不换脸。</div>
+            </div>
+            <div class="skill-card s3">
+              <div class="skill-role">技能 3 · 摄影指导</div>
+              <div class="skill-name">StoryFlow-3-导演运镜分镜与关键帧</div>
+              <div class="skill-desc">锚定原片全镜头基石与 180° 空间轴线，生成 9:16 电影级实景关键帧（严格 ≤3 张参考图、只锁在场角色防串味），通过 100% 覆镜校验。</div>
+            </div>
+            <div class="skill-card s4">
+              <div class="skill-role">技能 4 · 执行导演</div>
+              <div class="skill-name">StoryFlow-4-双引擎视频编排</div>
+              <div class="skill-desc">一键写入 FlowCue「🎬 故事视频」：正片走 <strong>MiniMax H3 (<code>15s</code>)</strong> 三层七栏提示词；结尾纯成人站立口播走 <strong>Google Flow (<code>10s</code>)</strong> 首尾帧仅传首帧。</div>
+            </div>
+            <div class="skill-card s5">
+              <div class="skill-role">技能 5 · 质检救火</div>
+              <div class="skill-name">StoryFlow-5-审片诊断与内置生图快修</div>
+              <div class="skill-desc">读审图/审片备注按 4 级故障精准分流：能重抽重抽，单张关键帧小穿帮直接调用内置生图局部快修（不再回炉 GPT 排队），太挤拆段重配。</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout violet">
+          <div class="callout-title">🌟 重要认知</div>
+          <div>这套六大技能已经过大量实战打磨，开箱效果就非常稳；但<strong>它不是一成不变的，而是完全可控的</strong>——你随时可以根据业务需要、目标市场或审美变化去微调它！</div>
+        </div>
+
+        <h3 id="sec-3-2">3.2 新手首次配置：一键把 6 个技能交给 Antigravity（附完整复制指令）</h3>
+        <ol>
+          <li>拿到团队发给你的 <strong>6 个技能文件夹</strong>（或打包好的压缩包，包含 <code>StoryFlow-全流程总控</code> 以及 <code>StoryFlow-1</code> ~ <code>StoryFlow-5</code>）。</li>
+          <li>新开一个 <strong>已连通 FlowCue MCP</strong> 的 Antigravity 对话窗口，<strong>直接把这 6 个技能文件夹（或压缩包）拖拽进对话框</strong>，然后<strong>完整复制下面这段指令</strong>一起发送：</li>
+        </ol>
+
+        <div class="prompt-box">
+          <div class="prompt-bar">
+            <span class="prompt-label">📋 新手必拷 · 安装并教导「StoryFlow 六大技能」完整指令</span>
+            <button class="copy-btn" type="button" data-copy-target="prompt-install-skills">📋 一键复制完整指令</button>
+          </div>
+          <pre class="prompt-pre" id="prompt-install-skills">你好！请先停下来认真接收并学习我发给你的这套「StoryFlow 六大故事视频技能」（包含 1 个总控技能 + 5 个分技能），并完全理解我们团队接下来的整体工作方式。
+
+【一、安装技能要求】
+1. 请把这 6 个技能完整安装/部署到你本机的全局技能目录（~/.gemini/config/skills/）中，保留各自完整的文件夹结构、SKILL.md、脚本（scripts）和参考文档（references）：
+   - StoryFlow-全流程总控
+   - StoryFlow-1-参考拆解与爆款剧本
+   - StoryFlow-2-FlowCue资产与服色档案
+   - StoryFlow-3-导演运镜分镜与关键帧
+   - StoryFlow-4-双引擎视频编排
+   - StoryFlow-5-审片诊断与内置生图快修
+2. 请逐一通读这 6 个技能的 SKILL.md，完全掌握里面的规则、铁律、校验要求与交接协议。
+
+【二、请你完全理解我们的整体工作协作流程】
+我们是使用「Antigravity + FlowCue 桌面软件」协同制作 AI 故事短视频，所有任务推送、状态查询、审图备注读取与视频写入，全部通过已经连接好的 FlowCue MCP 完成，具体闭环如下：
+1. 参考拆解与剧本创作（StoryFlow-1）：
+   - 我会在 FlowCue 里用「4列导入」录入项目（任务编号、管理员、参考视频链接、老板备注）。
+   - 你通过 FlowCue MCP 读取项目导入信息与参考视频，执行全切镜拆解并结合老板备注改编剧本，再自动重命名项目文件夹。
+2. 绿幕/资产图建档与 GPT 生图（StoryFlow-2）：
+   - 写完剧本后，你生成 Batch 1 资产任务单，通过 FlowCue MCP 推送到 FlowCue 的「🎨 GPT 生图 → 1.绿幕/资产库」。
+   - 注意：实际出图是由我在 FlowCue 里启动浏览器调用 ChatGPT 自动批量生图，不要你自己盲目代替跑整批 GPT 出图！
+   - 出完图后我会人工看图检查，有问题的会在 FlowCue 里写返修备注；你需要用 MCP 读取我的返修备注，改词并重置任务，直到资产全部过关。
+3. 剧情关键帧规划与 GPT 生图（StoryFlow-3）：
+   - 资产图过审后，你先逐张看图审定并建立服色档案卡，再锚定原片全镜头基石写出 Batch 2 剧情关键帧任务单，通过 FlowCue MCP 推送到 FlowCue「🎨 GPT 生图 → 2.剧情关键帧」，由 FlowCue 调用 GPT 批量生成。
+   - 出完图后我同样会人工检查，并可能填写返修备注或「补插新镜头」需求，你通过 MCP 读取后执行返修/补插。
+4. 双引擎视频编排与生成（StoryFlow-4）：
+   - 关键帧全部过审后，你严格按照双引擎规则（正片剧情走 RunningHub MiniMax H3 15s；结尾纯成人站立口播单独分出走 Google Flow 首尾帧单首帧 10s；画面含小孩一律走 H3），通过 FlowCue MCP 一键写入 FlowCue 的「🎬 故事视频」，由 FlowCue 自动驱动浏览器批量出片。
+5. 视频审片返修与 AI 极速精剪合拼（StoryFlow-5 + 剪辑引擎）：
+   - 我会在 FlowCue「🎬 故事视频」里逐段看片审核，分别标记「需返修」或填写「剪辑备注」。
+   - 若有返修项，你通过 MCP 读取审片备注并按四级故障分流快速修复（单张关键帧小问题可用你的内置生图直接快修替换，不必整批回炉 GPT 排队）。
+   - 全部片段合格后，你通过 MCP 一次性读齐「全局剪辑通用要求 + 单片备注 + 成品复审备注」，提交标准化剪辑方案给 FlowCue 本地极速剪辑引擎合拼成最终成品。
+
+【三、完成后请向我做三项确认】
+1. 列出 6 个技能的安装路径，确认全部已正确落位且可读；
+2. 调用 flowcue_get_status 确认 FlowCue MCP 连接畅通；
+3. 用简明中文向我复述一遍我们的分工协作闭环，确认你已经完全明白，随时可以开始接单干活！</pre>
+          <div class="prompt-bar prompt-bar-bottom">
+            <button class="copy-btn" type="button" data-copy-target="prompt-install-skills">📋 一键复制完整指令</button>
+          </div>
+        </div>
+
+        <p>当 Antigravity 回复确认 <strong>“6 个技能全部装好 + FlowCue MCP 连通 + 流程已完全明白”</strong>，AI 大脑就正式上线了！</p>
+
+        <h3 id="sec-3-3">3.3 进阶教学：以后想调整风格或规避踩坑，怎么修改技能？</h3>
+        <p>修改技能<strong>完全不需要写代码</strong>，也不需要你自己去翻复杂的配置文件！就像平时给员工更新工作规范一样，<strong>直接在 Antigravity 对话框里用大白话告诉它你想怎么改</strong>就行。</p>
+
+        <div class="card-grid-2">
+          <div class="template-card">
+            <div class="template-head">
+              <span class="template-title">1. 调整默认人物/国家/画风偏好</span>
+              <button class="copy-btn light-surface" type="button" data-copy-target="tpl-1">📋 复制话术</button>
+            </div>
+            <div class="template-quote" id="tpl-1">请帮我修改 StoryFlow 技能：以后默认人物和场景改为<span class="slot">【美国现代家庭风格 / 英语美式对白】</span>（除非老板备注另有指定），同时在 StoryFlow-2 里强调服装必须日常朴素，不要过度光鲜。改完告诉我改了哪几个文件。</div>
+          </div>
+
+          <div class="template-card">
+            <div class="template-head">
+              <span class="template-title">2. 调整剧本开头钩子或反转节奏</span>
+              <button class="copy-btn light-surface" type="button" data-copy-target="tpl-2">📋 复制话术</button>
+            </div>
+            <div class="template-quote" id="tpl-2">请帮我更新 StoryFlow-1-参考拆解与爆款剧本：要求<span class="slot">【每条剧本前 3 秒必须出现强冲突特写镜头，并且结尾反转前一定要在前文埋下明确道具伏笔】</span>。改完请汇报改动内容。</div>
+          </div>
+
+          <div class="template-card">
+            <div class="template-head">
+              <span class="template-title">3. 解决反复出现的出图/构图毛病</span>
+              <button class="copy-btn light-surface" type="button" data-copy-target="tpl-3">📋 复制话术</button>
+            </div>
+            <div class="template-quote" id="tpl-3">最近出关键帧经常出现<span class="slot">【室内灯光偏暗 / 人物站太近容易手部穿帮】</span>，请帮我在 StoryFlow-3-导演运镜分镜与关键帧 里新增一条硬规范，以后生成关键帧提示词时自动规避这个问题。</div>
+          </div>
+
+          <div class="template-card">
+            <div class="template-head">
+              <span class="template-title">4. 沉淀审片返修经验（越用越聪明）</span>
+              <button class="copy-btn light-surface" type="button" data-copy-target="tpl-4">📋 复制话术</button>
+            </div>
+            <div class="template-quote" id="tpl-4">刚才我们修了一个<span class="slot">【视频里人物口型和说话停顿对不上】</span>的问题，解决方法是<span class="slot">【把单段对白字数压短并提前截断末尾 0.5 秒】</span>。请帮我把这条经验写进 StoryFlow-5-审片诊断与内置生图快修 的排错规范里，以后遇到类似返修自动按这个标准修！</div>
+          </div>
+        </div>
+
+        <div class="callout indigo">
+          <div class="callout-title">💡 团队协作小贴士</div>
+          <div>某位同学把技能调优得特别好用之后，可以把 <code>~/.gemini/config/skills/</code> 下更新后的 <code>StoryFlow-*</code> 文件夹打包分享给全队覆盖同步，让全团队的出片质量同步升级！</div>
+        </div>
+      </section>
+
+      <!-- Section 4 (NEW: FlowCue Unified Settings Guide) -->
+      <section class="section-card" id="sec-4">
+        <div class="section-header">
+          <div>
+            <div class="section-kicker">Section 04 · 软件默认设置全景详解</div>
+            <h2>四、FlowCue 基础设置全景详解（默认设置都在干啥 + 必知注意事项）</h2>
+          </div>
+          <span class="badge cyan">5 大核心标签页</span>
+        </div>
+
+        <p>
+          双向连接和六大技能都准备好之后，开工前最后一件准备工作就是<strong>把 FlowCue 的基础设置看一遍、配好目录</strong>！点击 FlowCue 顶部菜单栏的 <span class="ui-pill blue">⚙️ 统一设置</span>，就会弹出包含 <strong>5 个核心标签页</strong> 的「⚙️ FlowCue 统一设置中心」。下面带你把每个默认设置的用途与避坑注意事项一次性搞清楚（修改完记得点击弹窗右下角的 <span class="ui-pill blue">💾 保存全部设置</span>）。
+        </p>
+
+        <div class="settings-explorer" id="settingsExplorer">
+          <div class="settings-bar">
+            <div class="settings-tabs" role="tablist">
+              <button class="settings-tab-btn active" type="button" data-tab="paths">📁 4.1 目录路径</button>
+              <button class="settings-tab-btn" type="button" data-tab="ai">🤖 4.2 AI 引擎与 MCP</button>
+              <button class="settings-tab-btn" type="button" data-tab="gpt">🎨 4.3 GPT 生图参数</button>
+              <button class="settings-tab-btn" type="button" data-tab="story">🎬 4.4 故事视频与剪辑</button>
+              <button class="settings-tab-btn" type="button" data-tab="appearance">🎨 4.5 外观与口播规则</button>
+            </div>
+            <button class="icon-btn" id="toggleAllSettingsBtn" type="button">📖 全部展开查看</button>
+          </div>
+
+          <!-- Panel 1: Paths -->
+          <div class="settings-panel active" id="cfg-paths" data-tab-panel="paths">
+            <div class="settings-panel-head">
+              <h3>4.1 Tab 1：<code>📁 目录路径</code>（全软件文件存哪儿 — 首次必配）</h3>
+              <span class="badge indigo">首次设置长期复用</span>
+            </div>
+            <p>把整个软件所有输入素材、中间工程和成品输出路径收拢在一处管理，避免每次操作都要手动选文件夹：</p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>设置项</th>
+                    <th>默认状态</th>
+                    <th>它是干啥的？</th>
+                    <th>建议配置与使用说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong><code>📋 口播项目目录</code></strong></td>
+                    <td><span class="def-chip">初次为空</span></td>
+                    <td>传统「项目管理 / 批量生成 / 全局托管 / 快速审核 / 批量 Reels」模块的总存储目录</td>
+                    <td>仅做故事短视频的同学可暂不填；若同时做传统口播切片再单独指定目录</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>🎨 GPT 生图根目录</code></strong></td>
+                    <td><span class="def-chip req">故事视频必配</span></td>
+                    <td>存放所有 4 列导入项目的剧本分析、资产图、关键帧原图</td>
+                    <td>建议建在空间大的盘，如 <code>D:\FlowCueData\GPT生图项目</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>🎬 故事视频根目录</code></strong></td>
+                    <td><span class="def-chip req">故事视频必配</span></td>
+                    <td>存放编排后的分镜配置、<code>videos/</code> 原始分镜与 <code>merged/</code> 成品</td>
+                    <td>建议单独建目录，如 <code>D:\FlowCueData\故事视频项目</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>📦 成片归位上传目录</code></strong></td>
+                    <td><span class="def-chip req">推荐必配</span></td>
+                    <td>在 Step 8 点「📦 移入今日上传夹」时，自动按 <code>YYYY-MM-DD</code> 建日期子夹汇总所有完工成片</td>
+                    <td>如 <code>D:\FlowCueData\今日待上传</code>，每天归位完软件会自动帮你打开今天文件夹</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>📥 浏览器下载回收目录</code></strong></td>
+                    <td><span class="def-chip">可选留空</span></td>
+                    <td>当浏览器把分镜视频默认下到统一下载文件夹时，用来一键扫描回收进对应项目 <code>videos/</code></td>
+                    <td>平时用 FlowCue 托管下载会自动落盘；仅当手动点浏览器下载时才需填写</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="callout amber">
+              <div class="callout-title">⚠️ 必看注意事项</div>
+              <ol style="margin:0;">
+                <li><strong>硬盘空间与路径规范</strong>：视频和生图文件很占空间，<strong>优先放在 D 盘 / E 盘等非系统盘</strong>；路径尽量简短干净（不要放到桌面、OneDrive/百度网盘同步盘或带奇怪符号的深层文件夹里，防止 FFmpeg 或命令行路径报错）。</li>
+                <li><strong>两个根目录必须分开</strong>：<code>🎨 GPT 生图根目录</code> 和 <code>🎬 故事视频根目录</code> <strong>千万不要设成同一个文件夹</strong>，各自独立建文件夹最清爽。</li>
+              </ol>
+            </div>
+          </div>
+
+          <!-- Panel 2: AI Engine -->
+          <div class="settings-panel" id="cfg-ai" data-tab-panel="ai">
+            <div class="settings-panel-head">
+              <h3>4.2 Tab 2：<code>🤖 AI 引擎与 MCP</code>（AI 怎么跑、用哪个模型、开几路并发）</h3>
+              <span class="badge violet">后台队列调度核心</span>
+            </div>
+            <p>控制 FlowCue 在后台自动调用 Antigravity CLI（<code>agy</code>）干活时的调度规则与参考视频下载环境：</p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>设置项</th>
+                    <th>默认值</th>
+                    <th>它是干啥的？</th>
+                    <th>建议与说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong><code>agy 可执行路径</code></strong></td>
+                    <td><span class="def-chip">留空(自动探测)</span></td>
+                    <td>指定本机 <code>agy.exe</code> 的位置，用来跑后台 AI 队列</td>
+                    <td>默认留空即可，软件会自动去 <code>PATH</code> 和 <code>%LOCALAPPDATA%\agy\bin\agy.exe</code> 里找</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>统一使用模型</code></strong></td>
+                    <td><span class="def-chip">跟随 agy 默认</span></td>
+                    <td>强制规定全流程 8 步后台调用的 AI 模型</td>
+                    <td>点右侧 <span class="ui-pill">🔄 刷新模型</span> 拉取列表后可选定团队主力模型；不选则跟随当前 Antigravity 默认模型</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>最大并发数</code></strong></td>
+                    <td><span class="def-chip on">1 路并行</span></td>
+                    <td>最多同时允许多少个<strong>不同项目</strong>在后台跑 AI 任务（范围 1~5）</td>
+                    <td><strong>同项目内部自动排队防冲突</strong>；新手建议保持 <code>1 路</code> 观察产出，熟练批量赶工再调成 <code>2~3 路</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>单阶段超时</code></strong></td>
+                    <td><span class="def-chip on">不限时 (0s)</span></td>
+                    <td>限制单个 AI 阶段最长执行秒数（<code>0~14400</code> 秒，超时支持 <code>--resume</code> 断点续跑）</td>
+                    <td><strong>强烈建议保持默认 <code>0s</code>（不限时）</strong>，让 AI 稳妥拆镜与审图，避免中途误杀</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>无头自动放行工具权限</code></strong></td>
+                    <td><span class="def-chip on">✅ 默认开启</span></td>
+                    <td>对应 <code>--dangerously-skip-permissions</code>，让后台静默跑的 AI 直接读写项目与调用 MCP</td>
+                    <td><strong>必须保持勾选</strong>，否则后台排队任务会卡在等待确认而无法自动跑完</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>Cookies 文件</code></strong></td>
+                    <td><span class="def-chip">可选留空</span></td>
+                    <td>预下载参考视频时提供登录态（Netscape 格式 <code>cookies.txt</code>）</td>
+                    <td>仅当导入需要登录才能看的 <strong>Facebook / Instagram</strong> 链接报错时再指定；TikTok/YT/GDrive 公开链接通常不用</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>下载代理</code></strong></td>
+                    <td><span class="def-chip">留空(随系统)</span></td>
+                    <td>预下载参考视频的 HTTP 代理地址（如 <code>http://127.0.0.1:7890</code>）</td>
+                    <td>电脑已开系统代理时留空即可；若命令行下载拉不动外网视频，可在此明确填代理端口</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="callout amber">
+              <div class="callout-title">⚠️ 必看注意事项</div>
+              <ol style="margin:0;">
+                <li><strong>并发数别一上来拉到 5</strong>：每个项目拆镜、读图、写脚本都会高频消耗模型额度与 CPU/磁盘，新手从 <code>1</code> 开始，熟练后用 <code>2~3</code> 最平衡。</li>
+                <li><strong>不要取消勾选「无头自动放行工具权限」</strong>：取消后后台 AI 队列将无法自动操作文件与 FlowCue MCP。</li>
+              </ol>
+            </div>
+          </div>
+
+          <!-- Panel 3: GPT Settings -->
+          <div class="settings-panel" id="cfg-gpt" data-tab-panel="gpt">
+            <div class="settings-panel-head">
+              <h3>4.3 Tab 3：<code>🎨 GPT 生图参数</code>（配额风控、等待缓冲与 Pro 无限分组）</h3>
+              <span class="badge emerald">防限流 &amp; 防假失败</span>
+            </div>
+            <p>控制 ChatGPT 自动化批量生图时的账号保护策略、等待容错与辅助功能：</p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>设置项</th>
+                    <th>默认值</th>
+                    <th>它是干啥的？</th>
+                    <th>建议与说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong><code>普通账号每日上限</code></strong></td>
+                    <td><span class="def-chip">3 次/天</span></td>
+                    <td>限制单个免费/普通 ChatGPT 账号每天最多派多少张图</td>
+                    <td>防止免费号触发生图额度限制导致任务大片失败</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>手动全局并发</code></strong></td>
+                    <td><span class="def-chip">3 浏览器</span></td>
+                    <td>点击 <span class="ui-pill blue">🚀 开始</span>（手动全量派单）时默认同时跑几个窗口</td>
+                    <td>平时主要用推荐的 <span class="ui-pill cyan">🌐 分批</span> 模式，可在主界面的分批设置里单独设 <code>3~5</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>普通号连败冷却</code></strong></td>
+                    <td><span class="def-chip">3 次</span></td>
+                    <td>普通号连续失败几次后自动冷却停用，避免死磕报错号</td>
+                    <td>保持默认 <code>3 次</code> 即可，异常账号会被自动跳过</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>单任务出图超时</code></strong></td>
+                    <td><span class="def-chip">300 秒</span></td>
+                    <td>单张图提交后最长等待出图的时间（范围 <code>60~1800s</code>）</td>
+                    <td>网络稳定保持 <code>300 秒</code>；高峰期 GPT 生成慢时可调至 <code>420~600 秒</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>参考图上传等待上限</code></strong></td>
+                    <td><span class="def-chip">180 秒</span></td>
+                    <td>上传参考图阶段最长等图片传完的时间（传完即发，不空等）</td>
+                    <td>网速慢或参考图较大时可调大到 <code>300~900 秒</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>成图加载等待(防误补发)</code></strong></td>
+                    <td><span class="def-chip">45 秒</span></td>
+                    <td>GPT 回复文字后，判定“只回字不出图”前等待大图加载的缓冲时间</td>
+                    <td>若识别到图片卡片会自动加倍等待（<code>≥90s</code>）；慢网建议调大到 <code>60~120 秒</code> 防误判重发</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>付费 ChatGPT Pro 分组</code></strong></td>
+                    <td><span class="def-chip req">有 Plus/Pro 必勾</span></td>
+                    <td>勾选后，该分组内的账号<strong>不受每日 3 次上限限制</strong></td>
+                    <td>在「浏览器管理」建好 Pro/Plus 账号分组后，<strong>一定要回来这里勾选对应分组</strong></td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>Pro 账号连败冷却</code></strong></td>
+                    <td><span class="def-chip">5 次</span></td>
+                    <td>付费 Pro 号连续失败几次后才冷却</td>
+                    <td>比普通号更宽容，保持默认 <code>5 次</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>全流程后失败重试</code></strong></td>
+                    <td><span class="def-chip">1 遍</span></td>
+                    <td>一批生图跑完后，自动对失败项整体重跑几遍（<code>0~5 遍</code>）</td>
+                    <td>保持 <code>1 遍</code>，能自动捞回绝大多数偶发网络波动失败</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>超过 3 张自动拼接合并</code></strong></td>
+                    <td><span class="def-chip on">✅ 默认开启</span></td>
+                    <td>当任务参考图超过 3 张时，自动先拼成一张图再上传</td>
+                    <td><strong>保持开启</strong>：防止超出 ChatGPT 单次附件上传限制</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>仅回复文字不出图自动补发</code></strong></td>
+                    <td><span class="def-chip on">✅ 默认开启</span></td>
+                    <td>当 GPT 偷懒只回文字说明而不画图时，自动再补发一次生图指令</td>
+                    <td><strong>保持开启</strong>：显著提升无人值守出图成功率</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>启用网页搜索</code></strong></td>
+                    <td><span class="def-chip off">❌ 默认关闭</span></td>
+                    <td>是否打开 ChatGPT 的联网搜索功能</td>
+                    <td><strong>强烈建议保持关闭</strong>：画图任务开联网容易让 GPT 跑偏去搜网页而不是出图</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="callout amber">
+              <div class="callout-title">⚠️ 必看注意事项</div>
+              <ol style="margin:0;">
+                <li><strong>付费号不勾选 = 白浪费额度</strong>：如果你用的是 ChatGPT Plus/Pro 账号，<strong>务必在「付费 ChatGPT Pro 分组」里勾选对应分组</strong>，否则软件会按普通号每天 3 张给你卡停！</li>
+                <li><strong>「启用网页搜索」务必保持关闭</strong>，「自动拼接」与「自动补发」务必保持开启。</li>
+              </ol>
+            </div>
+          </div>
+
+          <!-- Panel 4: Story Video & Edit -->
+          <div class="settings-panel" id="cfg-story" data-tab-panel="story">
+            <div class="settings-panel-head">
+              <h3>4.4 Tab 4：<code>🎬 故事视频与剪辑</code>（双平台默认规格、防休眠巡航与全局剪辑规则）</h3>
+              <span class="badge cyan">出片规格 &amp; 剪辑铁律</span>
+            </div>
+            <p>控制 RunningHub + Google Flow 出片规格、浏览器挂机保活，以及 AI 极速精剪的全局统一标准：</p>
+
+            <div class="card-grid-2">
+              <div class="mini-card">
+                <div class="mini-card-title">1. RunningHub 国际站 (runow) 正片默认</div>
+                <ul style="font-size:13px; margin:0; padding-left:18px;">
+                  <li><strong>默认模型</strong>：<code>Minimax H3-RH Enhanced</code></li>
+                  <li><strong>参考模式</strong>：<code>多模态参考</code>（⚠️ 故事多帧必须保持此项）</li>
+                  <li><strong>画面比例</strong>：<code>9:16 (Portrait Widescreen)</code></li>
+                  <li><strong>导出分辨率</strong>：<code>1080p</code>（可选 768p / 480p）</li>
+                  <li><strong>H3 每浏览器上限</strong>：默认 <code>1 个</code></li>
+                </ul>
+              </div>
+              <div class="mini-card">
+                <div class="mini-card-title">2. Google Flow 故事口播默认</div>
+                <ul style="font-size:13px; margin:0; padding-left:18px;">
+                  <li><strong>Flow 模型</strong>：<code>omni_1_2_flash</code>（可选 <code>omni_1_1_flash</code>）</li>
+                  <li><strong>参考模式</strong>：<code>VIDEO_FRAMES</code>（首尾帧单首帧，由编排器自动锁定）</li>
+                  <li><strong>画面比例</strong>：<code>9:16</code> ｜ <strong>分辨率</strong>：默认 <code>720p</code>（可选 1080p）</li>
+                  <li><strong>单号最大积分</strong>：默认 <code>不限制 (0)</code>，可按需设单号限额</li>
+                </ul>
+              </div>
+              <div class="mini-card">
+                <div class="mini-card-title">3. 防休眠自动巡航设置</div>
+                <ul style="font-size:13px; margin:0; padding-left:18px;">
+                  <li><strong>前台停留</strong>：<code>1.5 秒</code> ｜ <strong>循环间隔</strong>：<code>5.0 分钟</code></li>
+                  <li><strong>自动启动定时巡航</strong>：<span class="def-chip on">✅ 默认开启</span></li>
+                  <li><strong>作用</strong>：点击生成后自动定时轮询各浏览器窗口，防止浏览器在后台休眠卡死，全部分镜完成自动停止。</li>
+                </ul>
+              </div>
+              <div class="mini-card">
+                <div class="mini-card-title">4. AI 极速剪辑通用要求（永久保存）</div>
+                <ul style="font-size:13px; margin:0; padding-left:18px;">
+                  <li>点 <span class="ui-pill green">📋 编辑剪辑通用要求...</span> 进入配置，存放在 <code>%APPDATA%\Flow口播工具\story_global_edit_rules.json</code>，<strong>软件升级永不丢失</strong>。</li>
+                  <li><strong>透明 PNG 水印</strong>：默认关，启用后可指定团队 PNG 水印图及不透明度（<code>1.0</code>）。</li>
+                  <li><strong>默认全部开启</strong>：自动响度均衡 <code>auto_lufs</code>（<code>-14 LUFS</code>）、色彩增强（饱和度 <code>1.12</code> / 对比度 <code>1.04</code>）、GPU 硬件加速（<code>NVENC</code>，无 N 卡自动回退 CPU）。</li>
+                  <li><strong>内置 6 条通用文字规范</strong>：穿帮裁切/模糊、去静音淡入淡出、模糊敏感标牌/车牌/国旗、拉齐口播音量、适度提色、严禁覆盖 <code>videos/</code> 原片。</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="callout amber">
+              <div class="callout-title">⚠️ 必看注意事项</div>
+              <ol style="margin:0;">
+                <li><strong>挂机出视频千万别锁屏</strong>：防休眠巡航依赖浏览器窗口正常交互，批量挂机出视频时请关闭 Windows 自动锁屏与自动休眠。</li>
+                <li><strong>首次花 1 分钟配好「剪辑通用要求」</strong>：提前把团队 PNG 水印和统一要求写进这里，以后做几十条视频都不用每次重复嘱咐 AI。</li>
+              </ol>
+            </div>
+          </div>
+
+          <!-- Panel 5: Appearance & Legacy -->
+          <div class="settings-panel" id="cfg-appearance" data-tab-panel="appearance">
+            <div class="settings-panel-head">
+              <h3>4.5 Tab 5：<code>🎨 外观与口播规则</code>（界面显示 + 传统口播功能入口）</h3>
+              <span class="badge">视觉适配 &amp; 传统口播</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>设置项</th>
+                    <th>默认值</th>
+                    <th>它是干啥的？</th>
+                    <th>注意事项</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong><code>外观主题</code></strong></td>
+                    <td><span class="def-chip">浅色模式</span></td>
+                    <td>切换 FlowCue 软件整体 <strong>浅色 / 深色</strong> 界面皮肤</td>
+                    <td>立即生效，按个人护眼习惯选择即可</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>整体缩放</code></strong></td>
+                    <td><span class="def-chip">100%</span></td>
+                    <td>全局缩放软件字体与按钮大小（适配 2K/4K 高分屏或小屏笔记本）</td>
+                    <td><strong>修改缩放比例后，需要重启一次 FlowCue 才能完全生效</strong></td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>⚙️ 打开口播断句/积分/API规则设置...</code></strong></td>
+                    <td><span class="def-chip">按需打开</span></td>
+                    <td>传统口播模块的断句字符数、积分表与 Gladia API Key 配置入口</td>
+                    <td><strong>仅做「故事短视频」的新手完全不用管这里</strong>；做传统口播切片再进去配</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>🎨 打开提示词与运镜预设...</code></strong></td>
+                    <td><span class="def-chip">按需打开</span></td>
+                    <td>管理传统口播的提示词与运镜模板预设</td>
+                    <td>同样主要服务传统口播与批量 Reels 模块</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="callout emerald">
+              <div class="callout-title">💡 新手极简结论</div>
+              <div>如果你只做「AI 故事短视频」，<code>🎨 外观与口播规则</code> 这一页基本只需要按自己的屏幕调一下 <strong>外观主题 / 整体缩放</strong> 即可，口播断句和 Gladia API Key 完全可以跳过！</div>
+            </div>
+          </div>
+        </div>
+
+        <h3 id="sec-4-browser">4.6 顺手完成：<code>🌐 浏览器管理</code> 1 分钟前置检查</h3>
+        <div class="callout emerald">
+          <div class="callout-title">🌐 开干前最后 1 分钟检查（仅首次配置）</div>
+          <ol style="margin:0;">
+            <li>配完以上 5 个设置页并点击右下角 <span class="ui-pill blue">💾 保存全部设置</span> 后，点击软件顶部栏 <span class="ui-pill">🌐 浏览器管理</span>。</li>
+            <li>导入 / 扫描你电脑上的多开浏览器，并按平台建好分组（推荐：<strong><code>ChatGPT普通组</code></strong>、<strong><code>ChatGPT Pro组</code></strong>、<strong><code>RunningHub组</code></strong>、<strong><code>Flow组</code></strong>）。</li>
+            <li>确保每个浏览器里都已经安装并启用了最新版的 <code>FlowCue 插件</code>，即可正式进入实战出片！</li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- Section 5 (Step 1..8 Walkthrough) -->
+      <section class="section-card" id="sec-5">
+        <div class="section-header">
+          <div>
+            <div class="section-kicker">Section 05 · 实战演练流水线</div>
+            <h2>五、全流程保姆级实操（日常在 FlowCue 内一站式完成！）</h2>
+          </div>
+          <button class="icon-btn" id="resetProgressBtn" type="button">🔄 重置实操进度</button>
+        </div>
+
+        <div class="callout emerald">
+          <div class="callout-title">✨ 超级省心提醒</div>
+          <div>
+            当「MCP + CLI + 六大技能 + 基础设置」都配好之后，<strong>日常生产视频的所有核心环节，都可以直接在 FlowCue 软件界面点按钮完成，甚至不用打开 Antigravity 窗口！</strong><br/>
+            软件顶部的 <span class="ui-pill">🤖 AI队列</span> 会实时显示 Antigravity 在后台干活的进度条和日志。只有当你想改技能、或者遇到极其复杂的自定义需求想跟 AI 深度聊时，才需要切回 Antigravity 聊天窗口。
+          </div>
+        </div>
+
+        <div class="stepper-bar" id="stepperBar">
+          <a class="stepper-chip" href="#step-1" data-step-chip="1"><span class="s-num">STEP 1</span><span>4列导入</span></a>
+          <a class="stepper-chip" href="#step-2" data-step-chip="2"><span class="s-num">STEP 2</span><span>分析写资产</span></a>
+          <a class="stepper-chip" href="#step-3" data-step-chip="3"><span class="s-num">STEP 3</span><span>批量出资产</span></a>
+          <a class="stepper-chip" href="#step-4" data-step-chip="4"><span class="s-num">STEP 4</span><span>查资产返修</span></a>
+          <a class="stepper-chip" href="#step-5" data-step-chip="5"><span class="s-num">STEP 5</span><span>出查关键帧</span></a>
+          <a class="stepper-chip" href="#step-6" data-step-chip="6"><span class="s-num">STEP 6</span><span>双引擎视频</span></a>
+          <a class="stepper-chip" href="#step-7" data-step-chip="7"><span class="s-num">STEP 7</span><span>看片标审修</span></a>
+          <a class="stepper-chip" href="#step-8" data-step-chip="8"><span class="s-num">STEP 8</span><span>精剪与交付</span></a>
+        </div>
+
+        <!-- Step 1 -->
+        <article class="practice-step" id="step-1" data-step-card="1">
+          <div class="practice-step-head">
+            <h3 class="practice-step-title"><span class="step-badge">Step 1</span> 整理 4 列表格并导入 FlowCue</h3>
+            <label class="step-check-label"><input type="checkbox" data-step-check="1" /> 标记已完成</label>
+          </div>
+          <p>首先在 Excel 或 Google 表格中，按以下<strong>固定 4 列顺序</strong>准备好要做的任务（可以一次准备 1 条，也可以一次准备 10~20 条批量导入）：</p>
+
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-top:8px;">
+            <span style="font-size:12.5px; color:var(--muted); font-weight:600;">📄 示例 4 列表格（可直接复制 TSV 测试粘贴到 FlowCue）</span>
+            <button class="copy-btn light-surface" type="button" id="copyTsvBtn">📋 复制示例表格 (TSV)</button>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>第 1 列：任务编号</th>
+                  <th>第 2 列：管理员</th>
+                  <th>第 3 列：参考视频链接</th>
+                  <th>第 4 列：老板备注（改编思路）</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>T000033</code></td>
+                  <td><code>慕辰</code></td>
+                  <td><code>https://www.instagram.com/reel/xxx</code></td>
+                  <td>改成西班牙乡村老奶奶，保留原片反转节奏，结尾温馨治愈</td>
+                </tr>
+                <tr>
+                  <td><code>T000034</code></td>
+                  <td><code>安沐晟</code></td>
+                  <td><code>https://drive.google.com/file/d/xxx</code></td>
+                  <td>主角换成外卖小哥，增强前半段受委屈的冲突感</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="callout indigo">
+            <div class="callout-title">📌 第 3 列支持的参考视频来源</div>
+            <div>Facebook、Instagram、TikTok、YouTube、Google Drive 公开分享链接，以及电脑上的本地视频绝对路径。</div>
+          </div>
+
+          <h4>FlowCue 操作步骤：</h4>
+          <ol>
+            <li>切到顶部 <span class="ui-pill">🎨 GPT 生图</span> 页签。</li>
+            <li>点击左上角蓝色按钮 <span class="ui-pill blue">📥 4列导入</span>。</li>
+            <li>复制表格中的这 4 列数据 → 在弹窗中点 <span class="ui-pill">📋 从剪贴板粘贴</span>（也可以点 <span class="ui-pill">📂 选择表格文件 (.xlsx/.csv/.tsv)</span> 直接导入文件）。</li>
+            <li>检查中间预览表格，软件会自动预览初始项目名：<code>&lt;编号&gt;-&lt;管理员&gt;-待分析-&lt;今天日期&gt;</code>。</li>
+            <li>保持左下角勾选 <span class="ui-pill blue">🚀 导入后立即启动 Antigravity AI 分析、改名并生成绿幕资产任务</span>。</li>
+            <li>点击 <span class="ui-pill green">✅ 确认导入项目</span>！</li>
+          </ol>
+        </article>
+
+        <!-- Step 2 -->
+        <article class="practice-step" id="step-2" data-step-card="2">
+          <div class="practice-step-head">
+            <h3 class="practice-step-title"><span class="step-badge">Step 2</span> AI 自动分析视频、改名并写资产任务单</h3>
+            <label class="step-check-label"><input type="checkbox" data-step-check="2" /> 标记已完成</label>
+          </div>
+          <ul>
+            <li>如果上一步勾选了自动启动，项目会自动进入顶部 <span class="ui-pill">🤖 AI队列</span> 排队执行（想看实时进度，点顶部 <span class="ui-pill">🤖 AI队列</span> 即可查看日志）。</li>
+            <li>如果导入时没勾选，也可以在左侧大任务列表勾选一个或多个项目 → 切到右侧 <span class="ui-pill green">🟢 1.绿幕/资产库</span> 标签 → 点击 <span class="ui-pill purple">🤖 AI分析+写资产</span> 批量加入队列。</li>
+            <li><strong>这一步完成后你会看到</strong>：
+              <ol>
+                <li>左侧大任务自动改名成正式名称（如 <code>T000033-慕辰-老太善报-2026-12-08</code>）；</li>
+                <li>右侧 <span class="ui-pill green">🟢 1.绿幕/资产库</span> 列表里自动出现了该项目的全套角色四宫格、场景空景与核心道具待生图任务！</li>
+              </ol>
+            </li>
+          </ul>
+        </article>
+
+        <!-- Step 3 -->
+        <article class="practice-step" id="step-3" data-step-card="3">
+          <div class="practice-step-head">
+            <h3 class="practice-step-title"><span class="step-badge">Step 3</span> 批量生成资产图（GPT 生图）</h3>
+            <label class="step-check-label"><input type="checkbox" data-step-check="3" /> 标记已完成</label>
+          </div>
+          <ol>
+            <li>在 <span class="ui-pill">🎨 GPT 生图</span> 顶栏选择：
+              <ul>
+                <li><strong>范围</strong>：选中你要跑的范围（例如「当前大任务」「勾选大任务」或「全部大任务」）；</li>
+                <li><strong>分组</strong>：选择你在浏览器管理里分好的 ChatGPT 账号分组。</li>
+              </ul>
+            </li>
+            <li><strong>推荐使用 <span class="ui-pill cyan">🌐 分批</span>（单窗动态并发模式）</strong>：
+              <ul>
+                <li>点击顶栏 <span class="ui-pill cyan">🌐 分批</span>（首次可点右侧 <span class="ui-pill">⚙️</span> 设好「最大同时在线浏览器数」，比如 <code>4</code> 个）。</li>
+                <li>软件会自动拉起设定数量的浏览器并派发任务：<strong>以单个浏览器为单位独立运行</strong>，任意一个浏览器生完或遇异常会立刻单独关闭并瞬间顶上下一个浏览器，绝不“一卡全卡”！</li>
+                <li><em>（如果你自己已经手动开好了几个 ChatGPT 浏览器，也可以直接点 <span class="ui-pill blue">🚀 开始</span> 派单。）</em></li>
+              </ul>
+            </li>
+            <li>等待这一批资产图全部生成落盘；如果有零星几张标红失败，点右侧 <span class="ui-pill">🔄 重试失败</span> 再补跑一遍即可。</li>
+          </ol>
+        </article>
+
+        <!-- Step 4 -->
+        <article class="practice-step" id="step-4" data-step-card="4">
+          <div class="practice-step-head">
+            <h3 class="practice-step-title"><span class="step-badge">Step 4</span> 人工检查资产图 &amp; AI 一键返修</h3>
+            <label class="step-check-label"><input type="checkbox" data-step-check="4" /> 标记已完成</label>
+          </div>
+          <p><strong>切记：资产图一定要看一眼再进下一步！</strong></p>
+          <ol>
+            <li>点击顶部紫色按钮 <span class="ui-pill purple">🖼️ 看图与返修</span>，打开高清看图与返修工作台。</li>
+            <li>逐张检查左侧缩略图对应的资产大图，重点关注：
+              <ul>
+                <li>人物四宫格（正/侧/背）是否像同一个人？五官和穿搭自然吗？</li>
+                <li>场景空景有没有误入多余的路人？构图风格符不符合剧本？</li>
+                <li>绿幕背景是否纯正干净？道具细节对不对？</li>
+              </ul>
+            </li>
+            <li>根据检查结果操作：
+              <ul>
+                <li><strong>满意</strong>：点击 <span class="ui-pill green">✅ 通过</span>；</li>
+                <li><strong>不满意</strong>：点击 <span class="ui-pill orange">🔧 需返修</span> → 在备注栏用中文写清怎么改（如：“老奶奶太年轻了，改成 70 岁白发、穿朴素深灰开衫”）→ 点击 <span class="ui-pill blue">💾 保存备注</span>；</li>
+                <li>如果整套资产有统一调整要求，写在「总备注」里点 <span class="ui-pill blue">💾 保存总备注</span>。</li>
+              </ul>
+            </li>
+            <li><strong>一键让 AI 返修</strong>：
+              <ul>
+                <li>全部看完后，如果存在返修项，直接在弹窗点击 <span class="ui-pill purple">🤖 提交 AI 自动返修</span>（或在主界面切到 <span class="ui-pill green">🟢 1.绿幕/资产库</span> 点 <span class="ui-pill">🤖 AI返修资产</span>，支持多项目批量返修）。</li>
+                <li>AI 会自动把旧图无损移入 <code>返修/</code> 文件夹（绝不乱删你的图）、重写更精准的提示词并把任务重置为待生成。</li>
+                <li>等 AI 返修入库后，再点 <span class="ui-pill cyan">🌐 分批</span> 重新把返修的几张图生出来，确认没问题即可进入下一步！</li>
+              </ul>
+            </li>
+          </ol>
+        </article>
+
+        <!-- Step 5 -->
+        <article class="practice-step" id="step-5" data-step-card="5">
+          <div class="practice-step-head">
+            <h3 class="practice-step-title"><span class="step-badge">Step 5</span> AI 审核资产并写关键帧 → 生成与检查关键帧</h3>
+            <label class="step-check-label"><input type="checkbox" data-step-check="5" /> 标记已完成</label>
+          </div>
+          <ol>
+            <li>确认资产图全部过关后，在 <span class="ui-pill">🎨 GPT 生图</span> 右侧切换到 <span class="ui-pill">🎬 2.剧情关键帧</span> 标签页（左侧可同时勾选多个资产已过关的大任务批量处理）。</li>
+            <li>点击 <span class="ui-pill purple">🤖 AI写关键帧</span> 加入 AI 队列。
+              <ul>
+                <li>后台 Antigravity 会自动逐张核查你的资产图、建立《角色固定外貌与全身服色档案卡》，并对照原片全镜头基石，自动把所有 <code>9:16</code> 关键帧任务（带精准参考图绑定）推送进 <span class="ui-pill">🎬 2.剧情关键帧</span> 列表。</li>
+              </ul>
+            </li>
+            <li>任务出现后，同样点击顶栏 <span class="ui-pill cyan">🌐 分批</span>（或 <span class="ui-pill blue">🚀 开始</span>）批量生成全部剧情关键帧。</li>
+            <li>全部出图后，再次点击 <span class="ui-pill purple">🖼️ 看图与返修</span> 逐帧验收：
+              <ul>
+                <li><strong>重点核查</strong>：① 角色有没有突然换脸或衣服变色；② 人物动作和表情是否符合剧本；③ 画面有没有多余文字/畸形手部；④ 相邻镜头衔接自然吗。</li>
+                <li><strong>有瑕疵要重画</strong>：点 <span class="ui-pill orange">🔧 需返修</span> 写清修改意见 → 点 <span class="ui-pill blue">💾 保存备注</span>；</li>
+                <li><strong>两帧之间太跳跃，想加一个过渡镜头</strong>：点击两张图中间的 <span class="ui-pill">＋ 补插新镜头/关键帧</span>，写明想要补的画面；</li>
+                <li><strong>纯废图想清空重跑</strong>：选中该图按 <code>Del</code> 或点 <span class="ui-pill rose">🗑️ 删除当前图（保留空占位待重生成）</span>。</li>
+              </ul>
+            </li>
+            <li>标完意见后，点击 <span class="ui-pill purple">🤖 提交 AI 自动返修</span>（或主界面 <span class="ui-pill">🤖 AI返修关键帧</span>）→ AI 自动归档旧图、改词或补插新槽位 → 再点 <span class="ui-pill cyan">🌐 分批</span> 补生即可。</li>
+          </ol>
+        </article>
+
+        <!-- Step 6 -->
+        <article class="practice-step" id="step-6" data-step-card="6">
+          <div class="practice-step-head">
+            <h3 class="practice-step-title"><span class="step-badge">Step 6</span> AI 双引擎编排视频 → 批量生成故事视频</h3>
+            <label class="step-check-label"><input type="checkbox" data-step-check="6" /> 标记已完成</label>
+          </div>
+          <ol>
+            <li>关键帧全部检查无误后，在 <span class="ui-pill">🎬 2.剧情关键帧</span> 阶段栏点击青色按钮 <span class="ui-pill cyan">🤖 AI编排视频</span>（支持多项目勾选批量入队）。</li>
+          </ol>
+
+          <div class="card-grid-2">
+            <div class="split-card h3">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                <strong>🎞️ 正片剧情分段</strong>
+                <span class="badge indigo">RunningHub · MiniMax H3 (15s)</span>
+              </div>
+              <p style="font-size:13px; margin:0;">自动挑好 4~6 张关键帧、设定 <code>15s</code> 时长与三层七栏导演提示词。<br/><strong>特殊保护：</strong>若结尾口播画面里出现小孩，也会自动保护性改派给 MiniMax H3。</p>
+            </div>
+            <div class="split-card flow">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                <strong>🗣️ 结尾纯成人站立口播分段</strong>
+                <span class="badge emerald">Google Flow (10s · 首尾帧单首帧)</span>
+              </div>
+              <p style="font-size:13px; margin:0;">在正片之后自动单独分出，使用 <code>VIDEO_FRAMES</code> 首尾帧模式<strong>仅上传 1 张 K1 完整实景首帧</strong>，搭配标准中文口播模板。</p>
+            </div>
+          </div>
+
+          <ol start="2">
+            <li>编排完成后，切换到软件顶部的 <span class="ui-pill">🎬 故事视频</span> 页签，就能看到刚推送过来的故事项目与每一段分镜！</li>
+            <li>点击右上角 <span class="ui-pill blue">🚀 去生成</span> 切入双平台托管面板 → 点击 <span class="ui-pill cyan">🌊 开始双平台分批启停</span>（可在弹窗中分别设置 RunningHub 和 Google Flow 的浏览器分组与并发数）。</li>
+            <li>FlowCue 会自动分批拉起浏览器、自动上传对应关键帧、自动填词提交并把生成的视频下载归位到项目的 <code>videos/</code> 文件夹中。
+              <br/><em>（如果曾手动在浏览器点了下载，可点 <span class="ui-pill">🧰 更多 ▾</span> → <span class="ui-pill">📥 从浏览器下载目录回收分镜视频</span> 一键归位。）</em>
+            </li>
+          </ol>
+        </article>
+
+        <!-- Step 7 -->
+        <article class="practice-step" id="step-7" data-step-card="7">
+          <div class="practice-step-head">
+            <h3 class="practice-step-title"><span class="step-badge">Step 7</span> 逐段看片审核（区分「返修」与「剪辑备注」）</h3>
+            <label class="step-check-label"><input type="checkbox" data-step-check="7" /> 标记已完成</label>
+          </div>
+          <p>当项目下所有分镜视频都生成完毕后，点击 <span class="ui-pill">🎬 审核与成片播放</span> 进入看片审片工作台，逐段播放检查！</p>
+
+          <div class="card-grid-2">
+            <div class="split-card rework">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                <strong>🔁 标 <code>返修</code>（需要重新生成视频）</strong>
+                <span class="badge rose">剪辑救不了的问题</span>
+              </div>
+              <p style="font-size:13px; margin:0;">画面严重崩坏、人物中途变脸、多长出一只手、动作完全没按剧本演、文字乱码铺满屏幕、口播对口型严重错乱等。</p>
+            </div>
+            <div class="split-card edit">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                <strong>✂️ 写「剪辑备注」（视频合格，留到精剪微调）</strong>
+                <span class="badge cyan">一刀就能救的小瑕疵</span>
+              </div>
+              <p style="font-size:13px; margin:0;">如“开头前 0.6 秒画面静止裁掉”“末尾多了一声杂音切掉”“第 3~5 秒右上角小物件高斯模糊打码”“声音偏小拉齐响度”“加轻缓 BGM”。</p>
+            </div>
+          </div>
+
+          <h4>操作流程：</h4>
+          <ol>
+            <li><strong>如果存在「需返修」的坏片</strong>：
+              <ul>
+                <li>先切到 <span class="ui-pill rose">🔁 返修</span> 模式，对有问题的片段写清具体哪一秒、哪里穿帮 → 保存备注。</li>
+                <li>点击 <span class="ui-pill purple">🤖 AI执行视频返修</span>（或在左侧项目列表右键加入 AI 队列）。</li>
+                <li>AI 会自动把坏片移到 <code>返修/</code> 文件夹、判断是“直接重抽”还是“先用内置生图秒修关键帧再重抽”，并更新好分镜词；随后再回到 Step 6 点 <span class="ui-pill blue">🚀 去生成</span> 只重跑这几段返修分镜即可！</li>
+              </ul>
+            </li>
+            <li><strong>确认全局剪辑通用要求已备妥</strong>：
+              <ul>
+                <li>如果你在第四章已经通过 <span class="ui-pill">⚙️ 统一设置</span> → <span class="ui-pill">🎬 故事视频与剪辑</span> → <span class="ui-pill green">📋 编辑剪辑通用要求...</span> 配好了透明水印、<code>auto_lufs</code> 与全局规则，这里直接沿用；如需临时调整也可点 <span class="ui-pill">🧰 更多 ▾</span> → <span class="ui-pill">⚙️ 故事视频与剪辑规则设置...</span> 修改。</li>
+              </ul>
+            </li>
+          </ol>
+        </article>
+
+        <!-- Step 8 -->
+        <article class="practice-step" id="step-8" data-step-card="8">
+          <div class="practice-step-head">
+            <h3 class="practice-step-title"><span class="step-badge">Step 8</span> AI 极速精剪合拼 → 验收与按日期归位导出</h3>
+            <label class="step-check-label"><input type="checkbox" data-step-check="8" /> 标记已完成</label>
+          </div>
+          <ol>
+            <li>确认全片所有分镜都已经合格（没有待返修项）且小瑕疵的剪辑备注都写好了。</li>
+            <li>点击 <span class="ui-pill green">🤖 AI极速精剪合拼</span>（也可在左侧项目列表多选右键批量加入 AI 队列）。</li>
+            <li>Antigravity 会一次性读取你的 <strong>「全局剪辑通用要求 + 每个片段的剪辑备注 + 成品复审备注」</strong>，自动生成专业剪辑方案并交给 FlowCue 本地 GPU 极速剪辑引擎渲染，绝不覆盖原片，在项目 <code>merged/</code> 目录下输出标准 <code>1080×1920</code> 高清成片！</li>
+            <li><strong>最终验收与交付</strong>：
+              <ul>
+                <li>点击 <span class="ui-pill">▶ 看成片</span>，在软件内置播放器中通看一遍最终成品。</li>
+                <li><strong>如果还想微调某处剪辑</strong>：点击 <span class="ui-pill orange">🔁 需 AI 重剪</span>，写明复审修改意见（如“第 12 秒转场稍微快半秒，BGM 声音再小一点”）→ 点击 <span class="ui-pill purple">🤖 立即 AI 重剪</span>，几秒钟就能出新版本。</li>
+                <li><strong>完全满意，准备发片</strong>：点击 <span class="ui-pill orange">📦 移入今日上传夹（按日期归位 + 留已完成标记）</span>！软件会自动把成品移动汇总到设定好的今日日期目录（<code>YYYY-MM-DD</code>），并在原项目留下完成标记，直接上传发布即可！</li>
+              </ul>
+            </li>
+          </ol>
+        </article>
+      </section>
+
+      <!-- Section 6 (FAQ) -->
+      <section class="section-card" id="sec-6">
+        <div class="section-header">
+          <div>
+            <div class="section-kicker">Section 06 · 排错速查</div>
+            <h2>六、新手第一天常见踩坑 FAQ（教学速查）</h2>
+          </div>
+          <div class="faq-controls">
+            <button class="icon-btn" id="faqExpandAllBtn" type="button">展开全部</button>
+            <button class="icon-btn" id="faqCollapseAllBtn" type="button">收起全部</button>
+          </div>
+        </div>
+
+        <div class="faq-list" id="faqList">
+          <div class="faq-item open">
+            <button class="faq-q" type="button">
+              <span>1. MCP 配置好了，但 Antigravity 说找不到 <code>flowcue</code> 工具？</span>
+              <span class="faq-chevron">▼</span>
+            </button>
+            <div class="faq-a">
+              改完配置后必须<strong>新开一个对话窗口</strong>；若仍未出现，完全退出并重启一次 Antigravity 即可加载生效。
+            </div>
+          </div>
+
+          <div class="faq-item open">
+            <button class="faq-q" type="button">
+              <span>2. 在 FlowCue 点 <span class="ui-pill">🤖 AI...</span> 按钮提示“尚未完成登录授权”？</span>
+              <span class="faq-chevron">▼</span>
+            </button>
+            <div class="faq-a">
+              点顶部 <span class="ui-pill">⚙️ 统一设置</span> → <span class="ui-pill">🤖 AI 引擎与 MCP</span> → 点橙色按钮 <span class="ui-pill orange">🔑 一键登录授权</span>，在浏览器完成 Google 账号登录授权后，再点 <span class="ui-pill">🩺 一键体检</span> 即可。
+            </div>
+          </div>
+
+          <div class="faq-item open">
+            <button class="faq-q" type="button">
+              <span>3. 为什么新手阶段 AI 并发数不要一上来就开到 5？</span>
+              <span class="faq-chevron">▼</span>
+            </button>
+            <div class="faq-a">
+              每个项目在拆镜、读图、写脚本时都会高频调用模型额度与本地 CPU/磁盘；新手开 <code>1</code> 最容易观察每一步产出，熟练后开 <code>2~3</code> 效率与稳定性最平衡。
+            </div>
+          </div>
+
+          <div class="faq-item open">
+            <button class="faq-q" type="button">
+              <span>4. 资产图刚生完，能不能跳过人工检查直接点「AI写关键帧」？</span>
+              <span class="faq-chevron">▼</span>
+            </button>
+            <div class="faq-a">
+              <strong>强烈不建议！</strong> 资产图是整条片子的脸和衣服模板，花 30 秒看一眼资产图修掉歪脸/错衣服，能帮你省下后面返修十几张关键帧和几段视频的时间与积分。
+            </div>
+          </div>
+
+          <div class="faq-item open">
+            <button class="faq-q" type="button">
+              <span>5. GPT 生图时“单窗并发数”是不是开越大越好？</span>
+              <span class="faq-chevron">▼</span>
+            </button>
+            <div class="faq-a">
+              不是。建议根据电脑内存与网络稳定度设为 <strong><code>3~5</code></strong>（例如 <code>4</code>）；新版 FlowCue 已经升级为<strong>单浏览器独立调度</strong>，开 4 个窗口互相独立，谁先做完谁先关窗并秒补下一个，既快又不卡电脑。
+            </div>
+          </div>
+
+          <div class="faq-item open">
+            <button class="faq-q" type="button">
+              <span>6. 平时干活必须一直开着 Antigravity 窗口吗？</span>
+              <span class="faq-chevron">▼</span>
+            </button>
+            <div class="faq-a">
+              <strong>不需要！</strong> 只要前期连好了 MCP、装好了 CLI 和六大技能，日常从「4 列导入」到「精剪出片」全部可以在 FlowCue 内点按钮自动完成；只有想<strong>修改技能规则</strong>或跟 AI 做深度一对一改稿时，再打开 Antigravity 窗口即可。
+            </div>
+          </div>
+
+          <div class="faq-item open">
+            <button class="faq-q" type="button">
+              <span>7. 为什么我的 ChatGPT Plus/Pro 账号画了 3 张图就停了？</span>
+              <span class="faq-chevron">▼</span>
+            </button>
+            <div class="faq-a">
+              忘记勾选 Pro 分组了！打开 <span class="ui-pill">⚙️ 统一设置</span> → <span class="ui-pill">🎨 GPT 生图参数</span>，在「2. 付费 ChatGPT Pro 分组」里把你的 Pro 浏览器分组勾上并保存，就能解除每日 3 张上限。
+            </div>
+          </div>
+
+          <div class="faq-item open">
+            <button class="faq-q" type="button">
+              <span>8. 故事视频挂机生成时，浏览器在后台卡住或漏下载怎么办？</span>
+              <span class="faq-chevron">▼</span>
+            </button>
+            <div class="faq-a">
+              检查 <span class="ui-pill">⚙️ 统一设置</span> → <span class="ui-pill">🎬 故事视频与剪辑</span> 中的 <strong>自动启动定时巡航</strong> 是否开启（默认每 5 分钟轮询保活），并确保挂机期间电脑未进入锁屏或休眠；如遇浏览器已出片但未自动归位，可点 <span class="ui-pill">🧰 更多 ▾</span> → <span class="ui-pill">📥 从浏览器下载目录回收分镜视频</span> 一键回收。
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast" id="toast">✅ 已复制到剪贴板</div>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const themeToggleBtn = document.getElementById('themeToggleBtn');
+      const printBtn = document.getElementById('printBtn');
+      const mobileMenuBtn = document.getElementById('mobileMenuBtn');
+      const sidebar = document.getElementById('sidebar');
+      const toastEl = document.getElementById('toast');
+      const readProgressFill = document.getElementById('readProgressFill');
+
+      // 1. Theme Switcher (persisted)
+      const THEME_KEY = 'flowcue_handbook_theme';
+      function applyTheme(theme) {
+        root.setAttribute('data-theme', theme);
+        themeToggleBtn.textContent = theme === 'dark' ? '☀️ 日间模式' : '🌙 夜间模式';
+      }
+      try {
+        const savedTheme = localStorage.getItem(THEME_KEY);
+        if (savedTheme === 'dark' || savedTheme === 'light') {
+          applyTheme(savedTheme);
+        }
+      } catch (e) {}
+
+      themeToggleBtn.addEventListener('click', function () {
+        const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        applyTheme(next);
+        try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
+      });
+
+      printBtn.addEventListener('click', function () {
+        window.print();
+      });
+
+      mobileMenuBtn.addEventListener('click', function () {
+        sidebar.classList.toggle('open');
+      });
+
+      sidebar.querySelectorAll('a').forEach(function (a) {
+        a.addEventListener('click', function () {
+          if (window.innerWidth <= 1024) {
+            sidebar.classList.remove('open');
+          }
+        });
+      });
+
+      // 2. Toast & Clipboard Copy (file:// safe)
+      let toastTimer = null;
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          toastEl.classList.remove('show');
+        }, 2000);
+      }
+
+      function fallbackCopy(text) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        ta.style.top = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+        document.body.removeChild(ta);
+        return ok;
+      }
+
+      function copyText(text, btnEl) {
+        const markSuccess = function () {
+          if (btnEl) {
+            const orig = btnEl.getAttribute('data-orig-text') || btnEl.textContent;
+            btnEl.setAttribute('data-orig-text', orig);
+            btnEl.textContent = '✅ 已复制';
+            btnEl.classList.add('copied');
+            setTimeout(function () {
+              btnEl.textContent = orig;
+              btnEl.classList.remove('copied');
+            }, 2000);
+          }
+          showToast('✅ 已复制到剪贴板，可以直接粘贴使用');
+        };
+
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(text).then(markSuccess).catch(function () {
+            if (fallbackCopy(text)) markSuccess();
+          });
+        } else {
+          if (fallbackCopy(text)) markSuccess();
+        }
+      }
+
+      document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const targetId = btn.getAttribute('data-copy-target');
+          const el = document.getElementById(targetId);
+          if (!el) return;
+          copyText(el.innerText.trim(), btn);
+        });
+      });
+
+      const copyTsvBtn = document.getElementById('copyTsvBtn');
+      const SAMPLE_TSV = [
+        'T000033\t慕辰\thttps://www.instagram.com/reel/xxx\t改成西班牙乡村老奶奶，保留原片反转节奏，结尾温馨治愈',
+        'T000034\t安沐晟\thttps://drive.google.com/file/d/xxx\t主角换成外卖小哥，增强前半段受委屈的冲突感'
+      ].join('\n');
+      copyTsvBtn.addEventListener('click', function () {
+        copyText(SAMPLE_TSV, copyTsvBtn);
+      });
+
+      // 3. Interactive 8-Stage Pipeline Inspector
+      const STAGES = {
+        1: {
+          kicker: '第 1 步 · FlowCue 入口：🎨 GPT 生图 → 📥 4列导入 / 🤖 AI分析+写资产',
+          title: '第 1 步：分析与改编（拆参考视频 + 老板备注）',
+          desc: '通俗理解：看参考视频 + 老板修改备注，拆解原片每个镜头并写出新剧本。',
+          why: '不拆透镜头直接写，很容易丢镜头、节奏散架。',
+          href: '#step-1',
+          cta: '跳到实操 Step 1 →'
+        },
+        2: {
+          kicker: '第 2 步 · FlowCue 入口：🎨 GPT 生图 → 🟢 1.绿幕/资产库',
+          title: '第 2 步：出资产图（人物 / 场景 / 道具定妆照）',
+          desc: '通俗理解：先把角色、场景空景、关键道具做成“标准定妆照”（纯绿幕/空景）。',
+          why: '没有定妆照直接画故事图，角色下一秒就会换脸、换衣服。',
+          href: '#step-3',
+          cta: '跳到实操 Step 3 →'
+        },
+        3: {
+          kicker: '第 3 步 · 第一道闸门：🎨 GPT 生图 → 🖼️ 看图与返修 / 🤖 AI返修资产',
+          title: '第 3 步：人工检查资产（不合格写返修，合格放行）',
+          desc: '通俗理解：人工把第一道关，看脸像不像、衣服对不对、绿幕背景干不干净。',
+          why: '资产错了不修，后面几十张关键帧和视频全都会跟着错。',
+          href: '#step-4',
+          cta: '跳到实操 Step 4 →'
+        },
+        4: {
+          kicker: '第 4 步 · FlowCue 入口：🎨 GPT 生图 → 🎬 2.剧情关键帧 / 🤖 AI写关键帧',
+          title: '第 4 步：出关键帧（9:16 电影级分镜画面）',
+          desc: '通俗理解：用过审的资产图作参考，把剧本每个镜头拍成 9:16 电影级静态图。',
+          why: '关键帧是视频的“定海神针”，画面质量决定了成片上限。',
+          href: '#step-5',
+          cta: '跳到实操 Step 5 →'
+        },
+        5: {
+          kicker: '第 5 步 · 第二道闸门：🎨 GPT 生图 → 🖼️ 看图与返修 / 🤖 AI返修关键帧',
+          title: '第 5 步：人工检查关键帧（返修 / 补插新镜头）',
+          desc: '通俗理解：人工逐帧把关构图、服装连贯性、是否漏镜；缺过渡可补插新镜头。',
+          why: '发现小穿帮在图片阶段修成本最低，不要拖到烧积分出视频后再后悔。',
+          href: '#step-5',
+          cta: '跳到实操 Step 5 →'
+        },
+        6: {
+          kicker: '第 6 步 · FlowCue 入口：🤖 AI编排视频 → 🎬 故事视频 → 🚀 去生成',
+          title: '第 6 步：生成视频（正片 H3 + 口播 Flow 双引擎）',
+          desc: '通俗理解：确定每段视频用哪几张关键帧、写运镜与对白词，双引擎自动出片。',
+          why: '正片剧情交 RunningHub (MiniMax H3)，结尾成人站立口播交 Google Flow (首尾帧)，各取所长。',
+          href: '#step-6',
+          cta: '跳到实操 Step 6 →'
+        },
+        7: {
+          kicker: '第 7 步 · 第三道闸门：🎬 故事视频 → 🎬 审核与成片播放',
+          title: '第 7 步：逐段看片检查（大崩坏标返修 / 小瑕疵写剪辑备注）',
+          desc: '通俗理解：逐段播放成片，大问题标返修，小瑕疵写剪辑备注。',
+          why: '把“需要重拍的”和“剪一刀就能救的”分开处理，效率最高。',
+          href: '#step-7',
+          cta: '跳到实操 Step 7 →'
+        },
+        8: {
+          kicker: '第 8 步 · FlowCue 入口：🤖 AI极速精剪合拼 → ▶ 看成片 → 📦 移入今日上传夹',
+          title: '第 8 步：最终剪辑与按日期归位交付',
+          desc: '通俗理解：AI 结合全局通用要求与单片备注，自动裁剪、拉齐音量、打码、加水印合并。',
+          why: '一键自动化完成后期粗剪+精剪，直接产出 1080×1920 可发布成片。',
+          href: '#step-8',
+          cta: '跳到实操 Step 8 →'
+        }
+      };
+
+      const inspKicker = document.getElementById('inspKicker');
+      const inspTitle = document.getElementById('inspTitle');
+      const inspDesc = document.getElementById('inspDesc');
+      const inspWhy = document.getElementById('inspWhy');
+      const inspLink = document.getElementById('inspLink');
+      const pipelineNodes = document.querySelectorAll('.p-node[data-stage]');
+
+      pipelineNodes.forEach(function (node) {
+        node.addEventListener('click', function () {
+          const id = node.getAttribute('data-stage');
+          const info = STAGES[id];
+          if (!info) return;
+          pipelineNodes.forEach(function (n) { n.classList.remove('is-selected'); });
+          node.classList.add('is-selected');
+          inspKicker.textContent = info.kicker;
+          inspTitle.textContent = info.title;
+          inspDesc.textContent = info.desc;
+          inspWhy.innerHTML = '<strong>为什么不能跳步？（核心价值）</strong><br/>' + info.why;
+          inspLink.setAttribute('href', info.href);
+          inspLink.textContent = info.cta;
+        });
+      });
+
+      // 4. Settings Explorer Tabs & Show-All Toggle
+      const settingsExplorer = document.getElementById('settingsExplorer');
+      const settingsTabBtns = document.querySelectorAll('.settings-tab-btn[data-tab]');
+      const settingsPanels = document.querySelectorAll('.settings-panel[data-tab-panel]');
+      const toggleAllSettingsBtn = document.getElementById('toggleAllSettingsBtn');
+
+      function activateSettingsTab(tabName) {
+        settingsTabBtns.forEach(function (b) {
+          b.classList.toggle('active', b.getAttribute('data-tab') === tabName);
+        });
+        settingsPanels.forEach(function (p) {
+          p.classList.toggle('active', p.getAttribute('data-tab-panel') === tabName);
+        });
+      }
+
+      settingsTabBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const tabName = btn.getAttribute('data-tab');
+          activateSettingsTab(tabName);
+          if (settingsExplorer.classList.contains('show-all')) {
+            const panel = document.querySelector('.settings-panel[data-tab-panel="' + tabName + '"]');
+            if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        });
+      });
+
+      toggleAllSettingsBtn.addEventListener('click', function () {
+        const showAll = settingsExplorer.classList.toggle('show-all');
+        toggleAllSettingsBtn.textContent = showAll ? '📑 切回页签模式' : '📖 全部展开查看';
+      });
+
+      document.querySelectorAll('[data-jump-tab]').forEach(function (link) {
+        link.addEventListener('click', function () {
+          const tabName = link.getAttribute('data-jump-tab');
+          activateSettingsTab(tabName);
+        });
+      });
+
+      // 5. Step 1-8 Progress Checkboxes
+      const STEP_KEY = 'flowcue_handbook_steps_v1';
+      const stepCheckboxes = document.querySelectorAll('[data-step-check]');
+      const sidebarStepProgress = document.getElementById('sidebarStepProgress');
+      const resetProgressBtn = document.getElementById('resetProgressBtn');
+
+      function loadStepState() {
+        try {
+          return JSON.parse(localStorage.getItem(STEP_KEY) || '{}') || {};
+        } catch (e) {
+          return {};
+        }
+      }
+
+      function saveStepState(state) {
+        try { localStorage.setItem(STEP_KEY, JSON.stringify(state)); } catch (e) {}
+      }
+
+      function syncStepUI() {
+        const state = loadStepState();
+        let doneCount = 0;
+        stepCheckboxes.forEach(function (cb) {
+          const stepNum = cb.getAttribute('data-step-check');
+          const checked = Boolean(state[stepNum]);
+          cb.checked = checked;
+          if (checked) doneCount += 1;
+          const card = document.querySelector('[data-step-card="' + stepNum + '"]');
+          const chip = document.querySelector('[data-step-chip="' + stepNum + '"]');
+          if (card) card.classList.toggle('is-checked', checked);
+          if (chip) chip.classList.toggle('is-done', checked);
+        });
+        sidebarStepProgress.textContent = '实操 ' + doneCount + '/8';
+      }
+
+      stepCheckboxes.forEach(function (cb) {
+        cb.addEventListener('change', function () {
+          const state = loadStepState();
+          state[cb.getAttribute('data-step-check')] = cb.checked;
+          saveStepState(state);
+          syncStepUI();
+        });
+      });
+
+      resetProgressBtn.addEventListener('click', function () {
+        saveStepState({});
+        syncStepUI();
+        showToast('🔄 已重置 Step 1–8 实操进度');
+      });
+
+      syncStepUI();
+
+      // 6. FAQ Accordion
+      const faqItems = document.querySelectorAll('.faq-item');
+      faqItems.forEach(function (item) {
+        const qBtn = item.querySelector('.faq-q');
+        qBtn.addEventListener('click', function () {
+          item.classList.toggle('open');
+        });
+      });
+
+      document.getElementById('faqExpandAllBtn').addEventListener('click', function () {
+        faqItems.forEach(function (item) { item.classList.add('open'); });
+      });
+      document.getElementById('faqCollapseAllBtn').addEventListener('click', function () {
+        faqItems.forEach(function (item) { item.classList.remove('open'); });
+      });
+
+      // 7. Reading Progress Bar & Active TOC Highlight
+      window.addEventListener('scroll', function () {
+        const scrollTop = window.scrollY || document.documentElement.scrollTop;
+        const docHeight = document.documentElement.scrollHeight - window.innerHeight;
+        const pct = docHeight > 0 ? Math.min(100, Math.max(0, (scrollTop / docHeight) * 100)) : 0;
+        readProgressFill.style.width = pct.toFixed(1) + '%';
+      }, { passive: true });
+
+      const tocLinks = Array.from(document.querySelectorAll('#tocNav a.toc-link'));
+      const observedTargets = tocLinks
+        .map(function (link) {
+          const id = (link.getAttribute('href') || '').replace(/^#/, '');
+          return { link: link, el: document.getElementById(id) };
+        })
+        .filter(function (pair) { return Boolean(pair.el); });
+
+      if ('IntersectionObserver' in window && observedTargets.length) {
+        const observer = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            if (entry.isIntersecting) {
+              const id = entry.target.id;
+              tocLinks.forEach(function (l) {
+                l.classList.toggle('active', l.getAttribute('href') === '#' + id);
+              });
+            }
+          });
+        }, { rootMargin: '-18% 0px -70% 0px', threshold: 0 });
+
+        observedTargets.forEach(function (pair) { observer.observe(pair.el); });
+      }
+    })();
+  </script>
+</body>
+</html>

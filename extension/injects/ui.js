@@ -7,22 +7,18 @@
   console.log("[FlowUI] 界面控制器正在初始化...");
 
   // ----------------------------------------------------
-  // 0. Trusted Types 兼容与安全 DOM 操作封装 (针对 flow.google.com CSP 限制)
+  // 0. Trusted Types 兼容与安全 DOM 操作封装 (仅放行 createHTML，绝不放行 createScript / createScriptURL)
   // ----------------------------------------------------
   let flowTrustedPolicy = null;
   if (typeof window !== "undefined" && window.trustedTypes && window.trustedTypes.createPolicy) {
     try {
       flowTrustedPolicy = window.trustedTypes.createPolicy("flow-ui-policy", {
         createHTML: (s) => s,
-        createScript: (s) => s,
-        createScriptURL: (s) => s,
       });
     } catch (e) {
       try {
         flowTrustedPolicy = window.trustedTypes.createPolicy("default", {
           createHTML: (s) => s,
-          createScript: (s) => s,
-          createScriptURL: (s) => s,
         });
       } catch (err) {
         flowTrustedPolicy = window.trustedTypes.defaultPolicy || null;
@@ -65,8 +61,13 @@
   const extensionCallbacks = new Map();
   const ackedCallbacks = new Set();
   let isolatedBridgeReady = false;
+  let desktopLocalImageReader = null;
+  let desktopFlowDownload = null;
+  let desktopFlowVideoChunk = null;
+  let isDesktopWsConnected = () => false;
+  let lastQuickRunTriggerAt = 0;
   const NON_RETRYABLE_ACTIONS = new Set([
-    "nativeFileDrag", "nativeClick", "nativeHover", "download", "closeBrowser", "focusMyTab", "keepTabAwake"
+    "nativeFileDrag", "nativeClick", "nativeKeyPress", "nativeHover", "download", "closeBrowser", "focusMyTab", "keepTabAwake", "fetchFlowVideoBase64"
   ]);
 
   function sendToExtension(action, data) {
@@ -76,11 +77,12 @@
 
       const postPayload = () => {
         if (!extensionCallbacks.has(callbackId)) return;
+        const targetOrigin = (typeof location !== "undefined" && location && location.origin && location.origin !== "null") ? location.origin : "*";
         window.postMessage({
           sender: "flow-main",
           callbackId: callbackId,
           payload: { action, ...data }
-        }, "*");
+        }, targetOrigin);
       };
 
       // 仅在页面刚启动、content-isolated.js 尚未就绪且为只读初始化请求时才做握手机制重发；
@@ -94,7 +96,7 @@
         }, 2500);
       }
 
-      const timeoutMs = action === "nativeFileDrag" ? 45000 : 15000;
+      const timeoutMs = action === "fetchFlowVideoBase64" ? 90000 : (action === "nativeFileDrag" ? 45000 : (action === "readLocalImage" ? 20000 : 15000));
       setTimeout(() => {
         ackedCallbacks.delete(callbackId);
         if (extensionCallbacks.has(callbackId)) {
@@ -143,6 +145,11 @@
               if (tBinding.downloadFailCount < 3 && state.isRunning) {
                 console.warn(`[FlowUI] ⚠️ 下载中断 (${event.data.data.error})，准备自动刷新签名直链重试 (${tBinding.downloadFailCount}/3)...`);
                 if (tBinding.urls && taskInfo.mediaId) delete tBinding.urls[taskInfo.mediaId];
+                if (Array.isArray(tBinding.mediaIds)) {
+                  for (const mid of tBinding.mediaIds) {
+                    if (mid) inFlightOrCompletedDownloads.delete(`media:${mid}`);
+                  }
+                }
                 updateLineStatus(r, l, "generating", `下载受阻 (${event.data.data.error})，正在刷新视频直链自动重试 (${tBinding.downloadFailCount}/3)...`);
                 saveState();
                 return;
@@ -179,6 +186,12 @@
   });
 
   const downloadedUrlsSet = new Set();
+  const seenVideoIdentitySet = new Set();
+  function markDownloadedUrl(url) {
+    if (!url || typeof url !== "string") return;
+    downloadedUrlsSet.add(url);
+    seenVideoIdentitySet.add(videoIdentity(url));
+  }
   const discoveredVideoUrlsById = new Map();
   const inFlightOrCompletedDownloads = new Set();
 
@@ -193,13 +206,15 @@
     settings: {
       interval: 5,         // 每次生成的间隔基数(秒，默认 5 秒，遵循软件规则设置)
       intervalRandom: 0,   // 随机抖动上限(秒，默认 0 秒，严格按设定间隔执行)
+      useFixedWait: false, // 是否开启固定等待时间（不等前一条完成，固定间隔提交下一条）
+      fixedWaitInterval: 20, // 固定等待时间(秒，默认 20 秒)
       maxLetterFor4s: 40,  // 4s视频最大字数
       maxLetterFor6s: 60,  // 6s视频最大字数
       defaultCount: 1,     // 默认生成数量
       footageType: "VIDEO_FRAMES", // 默认素材类型 (VIDEO_FRAMES 帧模式)
       resolution: "VIDEO_RESOLUTION_720P", // 默认分辨率 (720p)
       aspectRatio: "ASPECT_RATIO_9_16",    // 尺寸比例 (默认 9:16 竖屏)
-      videoModel: "omni_1_1_flash"       // 生成模型 (默认 Omni 1.1 Flash)
+      videoModel: "omni_1_2_flash"       // 生成模型 (默认 Omni 1.2 Flash)
     },
     presets: [             // 提示词模板预设 (首尾拼接)
       { name: "无模版(直接填入)", content: "\n\n" },
@@ -217,7 +232,7 @@
 
   // 检测当前是否为 Google Vids 页面
   function isVidsPage() {
-    return location.hostname === "docs.google.com" && location.pathname.includes("/videos/");
+    return location.hostname === "docs.google.com" && (location.pathname === "/videos" || location.pathname.includes("/videos/"));
   }
 
   // 生成缓存 KEY 规则：工程ID + 合集ID (或 Vids 文档 ID)
@@ -284,9 +299,16 @@
       const isLiveRunning = state.isRunning && Array.isArray(state.tasks) && state.tasks.length > 0;
       if (!isLiveRunning && saved[`tasks_${key}`]) state.tasks = saved[`tasks_${key}`];
       if (saved.settings) state.settings = { ...state.settings, ...saved.settings };
-      // 迁移: 旧默认值 VIDEO_REFERENCES / veo_fast 自动升级为标准模型 ID
-      if (state.settings.videoModel === "VIDEO_REFERENCES" || !state.settings.videoModel) {
-        state.settings.videoModel = "omni_1_1_flash";
+      // 迁移: 旧默认值 VIDEO_REFERENCES / veo_fast / 已下线的 omni_1_1_flash / 别名 veo-3.1-lite-no-watermark-public 统一规范化
+      if (state.settings.videoModel === "VIDEO_REFERENCES" || state.settings.videoModel === "omni_1_1_flash" || !state.settings.videoModel) {
+        state.settings.videoModel = "omni_1_2_flash";
+      } else if (
+        state.settings.videoModel === "veo-3.1-lite-no-watermark-public" ||
+        state.settings.videoModel === "veo_3_1_lite_no_watermark_public"
+      ) {
+        state.settings.videoModel = "veo_3_1_lite_low_priority";
+      } else if (state.settings.videoModel === "veo_3_1_lite_ultra") {
+        state.settings.videoModel = "veo_3_1_lite_ultra";
       } else if (state.settings.videoModel === "veo_fast") {
         state.settings.videoModel = "veo_3_1_fast";
       }
@@ -294,18 +316,28 @@
       if (!isLiveRunning && saved[`taskRecord_${key}`]) state.taskRecord = saved[`taskRecord_${key}`];
       if (saved[`downloadedUrls_${key}`] && Array.isArray(saved[`downloadedUrls_${key}`])) {
         state.downloadedUrls = saved[`downloadedUrls_${key}`];
-        saved[`downloadedUrls_${key}`].forEach(u => downloadedUrlsSet.add(u));
+        saved[`downloadedUrls_${key}`].forEach(u => markDownloadedUrl(u));
       }
       if (!isLiveRunning) {
         // 重新打开浏览器或刷新界面（含 Flow 与 Vids）时，严禁自动恢复运行未完成的任务
         state.isRunning = false;
+        state.isSuspended = false;
         if (Array.isArray(state.tasks)) {
           state.tasks.forEach(t => {
             if (!t) return;
+            // 统一关闭按换行符拆分多任务的历史状态：每个任务始终对应 1 条完整提示词
+            t.single_prompt = true;
             if (Array.isArray(t.status)) {
-              t.status = t.status.map(s => s === "running" ? "pending" : s);
+              const firstStatus = t.status[0] === "running" ? "pending" : (t.status[0] || "pending");
+              t.status = [firstStatus];
             } else if (t.status === "running") {
-              t.status = "pending";
+              t.status = ["pending"];
+            }
+            if (Array.isArray(t.message) && t.message.length > 1) {
+              t.message = [t.message[0] || ""];
+            }
+            if (Array.isArray(t.downloaded) && t.downloaded.length > 1) {
+              t.downloaded = [Boolean(t.downloaded[0])];
             }
           });
         }
@@ -318,7 +350,7 @@
           });
         }
         if (saved[`currentIndex_${key}`] !== undefined) state.currentIndex = saved[`currentIndex_${key}`];
-        if (saved[`currentLineIndex_${key}`] !== undefined) state.currentLineIndex = saved[`currentLineIndex_${key}`];
+        state.currentLineIndex = 0;
         if (saved[`retryCount_${key}`] !== undefined) state.retryCount = saved[`retryCount_${key}`];
       }
     }
@@ -330,7 +362,6 @@
   let fabEl = null;
   let overlayEl = null;
   let importDialogEl = null;
-  let alarmDialogEl = null;
 
   function createUI() {
     const targetParent = document.body || document.documentElement;
@@ -341,7 +372,16 @@
       existingFab = null;
     }
     const existingOverlay = document.getElementById("flow-batch-overlay");
+    const existingImport = document.getElementById("flow-import-dialog");
+    const existingAlarm = document.getElementById("flow-alarm-dialog");
+    if (existingAlarm) existingAlarm.remove();
+    const existingToast = document.getElementById("flow-batch-toast");
     if (existingFab && existingOverlay && targetParent && targetParent.contains(existingFab)) {
+      if (document.body) {
+        if (existingOverlay.parentNode !== document.body) document.body.appendChild(existingOverlay);
+        if (existingImport && existingImport.parentNode !== document.body) document.body.appendChild(existingImport);
+        if (existingToast && existingToast.parentNode !== document.body) document.body.appendChild(existingToast);
+      }
       return;
     }
 
@@ -411,7 +451,15 @@
       }
     }
 
-    if (document.getElementById("flow-batch-overlay")) return;
+    if (document.getElementById("flow-batch-overlay")) {
+      if (document.body) {
+        for (const id of ["flow-batch-overlay", "flow-import-dialog", "flow-batch-toast"]) {
+          const node = document.getElementById(id);
+          if (node && node.parentNode !== document.body) document.body.appendChild(node);
+        }
+      }
+      return;
+    }
 
     // 创建控制面板遮罩层 (使用 setSafeHTML 安全注入)
     overlayEl = document.createElement("div");
@@ -427,8 +475,11 @@
             ${panelTitleText}
             <span id="flow-ext-version-badge" style="font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: rgba(139, 92, 246, 0.22); color: #c4b5fd; border: 1px solid rgba(139, 92, 246, 0.4); margin-left: 8px; vertical-align: middle; display: none;"></span>
           </h2>
-          <div class="flow-close-btn" id="flow-panel-close">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+            <button class="flow-btn secondary" id="btn-toggle-drawer" style="padding:4px 10px; font-size:11px;" title="展开或折叠右侧自动化参数设置栏">⚙️ 设置栏</button>
+            <div class="flow-close-btn" id="flow-panel-close">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+            </div>
           </div>
         </div>
         
@@ -438,15 +489,15 @@
             <table class="flow-table" id="flow-tasks-table">
               <thead>
                 <tr>
-                  <th style="width: 145px; text-align: center;">任务序号 / 项目</th>
-                  <th style="width: 115px; text-align: center;">图片</th>
-                  <th>提示词文本 (分行分割)</th>
-                  <th style="width: 135px;">提示词模板</th>
-                  <th style="width: 125px;">素材类型</th>
-                  <th style="width: 80px;">时长（秒）</th>
-                  <th style="width: 65px;">生成数</th>
-                  <th style="width: 220px;">状态与日志</th>
-                  <th style="width: 155px; text-align: center;">操作</th>
+                  <th style="width: 10%; text-align: center;">序号/项目</th>
+                  <th style="width: 8%; text-align: center;">图片</th>
+                  <th style="width: 21%;">提示词文本</th>
+                  <th style="width: 9%;">模板</th>
+                  <th style="width: 8%;">素材类型</th>
+                  <th style="width: 7%;">时长/清晰</th>
+                  <th style="width: 5%; text-align: center;">数量</th>
+                  <th style="width: 21%;">状态与进度</th>
+                  <th style="width: 11%; text-align: center;">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -457,11 +508,19 @@
 
           <!-- 右侧：设置面板 -->
           <div id="flow-settings-drawer">
-            <h3 style="margin-top: 0; font-family: var(--flow-font-heading); font-size: 16px; border-bottom: 1px solid var(--flow-border-glass); padding-bottom: 10px;">自动化参数配置</h3>
+            <h3 style="margin-top: 0; margin-bottom: 4px; font-family: var(--flow-font-heading); font-size: 13px; border-bottom: 1px solid var(--flow-border-glass); padding-bottom: 6px;">自动化参数配置</h3>
             
             <div class="settings-group">
               <label>生成间隔基数 (秒)</label>
               <input type="number" class="settings-input" id="cfg-interval" min="0" value="5">
+            </div>
+
+            <div class="settings-group" style="background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.28); border-radius: 6px; padding: 6px 8px;">
+              <label style="display:flex; align-items:center; gap:5px; cursor:pointer; color:#38bdf8; font-weight:600;">
+                <input type="checkbox" id="cfg-use-fixed-wait" style="margin:0; cursor:pointer;">
+                <span>⏩ 固定等待时间</span>
+              </label>
+              <input type="number" class="settings-input" id="cfg-fixed-wait" min="1" max="600" value="20" title="开启后不等上一条完成，每间隔该秒数自动提交下一条（全部提交后再等待下载收尾）">
             </div>
             
             <div class="settings-group">
@@ -491,12 +550,10 @@
             <div class="settings-group">
               <label>视频生成模型</label>
               <select class="settings-input" id="cfg-model" style="background: rgba(255,255,255,0.05); color: var(--flow-text-primary);">
-                <option value="omni_1_1_flash" selected>Omni 1.1 Flash (默认)</option>
-                <option value="veo_3_1_lite">Veo 3.1 - Lite</option>
-                <option value="veo_3_1_fast">Veo 3.1 - Fast</option>
-                <option value="veo_3_1_quality">Veo 3.1 - Quality</option>
-                <option value="veo_3_1_lite_low_priority">Veo 3.1 - Lite [Lower Priority]</option>
-                <option value="veo_2">Veo 2</option>
+                <option value="omni_1_2_flash" selected>Omni 1.2 Flash (默认)</option>
+                <option value="veo_3_1_lite">Veo 3.1 - Lite (普通号 · 固定8秒 · 10积分)</option>
+                <option value="veo_3_1_lite_ultra">Veo 3.1 - Lite (Ultra号 · 4/6/8秒 · 5积分)</option>
+                <option value="veo_3_1_lite_low_priority">Veo 3.1 - Lite [Lower Priority] (Ultra免费 · 0积分)</option>
               </select>
             </div>
 
@@ -579,31 +636,6 @@
     `);
     targetParent.appendChild(importDialogEl);
 
-    // 创建异常活动报警弹窗
-    alarmDialogEl = document.createElement("div");
-    alarmDialogEl.id = "flow-alarm-dialog";
-    alarmDialogEl.style.cssText = "display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(220, 38, 38, 0.15); backdrop-filter: blur(12px); z-index: 2147483646 !important; align-items: center; justify-content: center;";
-    setSafeHTML(alarmDialogEl, `
-      <div class="import-box" style="border-color: rgba(220, 38, 38, 0.4); box-shadow: 0 20px 48px rgba(220, 38, 38, 0.25);">
-        <h3 class="import-title" style="color: #ef4444; display: flex; align-items: center; gap: 8px;">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
-          🚨 检测到安全限制（异常活动）
-        </h3>
-        <p style="font-size: 14px; line-height: 1.6; color: var(--flow-text-primary); margin: 8px 0;">
-          Google Flow 网页提示“我们发现了一些异常活动”安全拦截。
-        </p>
-        <p id="flow-alarm-message" style="font-size: 13px; color: #f59e0b; font-weight: 500; margin: 4px 0;">
-          系统将在 45 秒后自动刷新网页以尝试恢复，您也可以立即进行手动处理...
-        </p>
-        <div class="import-actions" style="margin-top: 16px;">
-          <button class="flow-btn secondary" id="btn-alarm-manual" style="border-color: rgba(245, 158, 11, 0.3); color: #f59e0b;">我来手动处理 (暂停倒计时)</button>
-          <button class="flow-btn danger" id="btn-alarm-reload">立即刷新网页</button>
-          <button class="flow-btn primary" id="btn-alarm-resume">消除限制，继续生成</button>
-        </div>
-      </div>
-    `);
-    targetParent.appendChild(alarmDialogEl);
-
     // 创建 Toast 元素
     const toast = document.createElement("div");
     toast.id = "flow-batch-toast";
@@ -634,13 +666,6 @@
       if (batchPromise) { showToast("请先停止队列，再手动上传图片"); return; }
       uploadLocalImagesToFlow({ respectRegistry: false });
     });
-    
-    safeOn("btn-alarm-manual", "click", () => pauseAlarmCountdown());
-    safeOn("btn-alarm-reload", "click", () => {
-      if (alarmTimer) clearInterval(alarmTimer);
-      saveState().then(() => location.reload());
-    });
-    safeOn("btn-alarm-resume", "click", () => resumeFromAlarm());
     
     safeOn("btn-clear-tasks", "click", () => {
       if (batchPromise) { showToast("请先停止队列，再清空任务列表"); return; }
@@ -680,6 +705,8 @@
       el.id = "flow-batch-toast";
       el.className = "flow-toast";
       (document.body || document.documentElement).appendChild(el);
+    } else if (document.body && el.parentNode !== document.body) {
+      document.body.appendChild(el);
     }
     el.innerText = message;
     el.style.cssText = "position: fixed !important; bottom: 24px !important; left: 24px !important; background: rgba(18, 18, 22, 0.95) !important; backdrop-filter: blur(8px) !important; border: 1px solid rgba(255, 255, 255, 0.15) !important; padding: 12px 24px !important; border-radius: 12px !important; color: #f3f4f6 !important; box-shadow: 0 8px 32px rgba(0,0,0,0.5) !important; font-size: 14px !important; z-index: 2147483647 !important; transform: translateY(0) !important; opacity: 1 !important; pointer-events: none !important; display: block !important;";
@@ -724,10 +751,17 @@
     };
     setVal("cfg-interval", state.settings.interval);
     setVal("cfg-random", state.settings.intervalRandom);
+    const fwChk = document.getElementById("cfg-use-fixed-wait");
+    const fwInp = document.getElementById("cfg-fixed-wait");
+    if (fwChk) fwChk.checked = !!state.settings.useFixedWait;
+    if (fwInp) {
+      fwInp.value = Math.max(1, Math.min(600, Number(state.settings.fixedWaitInterval) || 20));
+      fwInp.disabled = !state.settings.useFixedWait;
+    }
     setVal("cfg-max4s", state.settings.maxLetterFor4s);
     setVal("cfg-max6s", state.settings.maxLetterFor6s);
     setVal("cfg-aspect", state.settings.aspectRatio || "ASPECT_RATIO_9_16");
-    setVal("cfg-model", state.settings.videoModel || "omni_1_1_flash");
+    setVal("cfg-model", state.settings.videoModel || "omni_1_2_flash");
     setVal("cfg-resolution", state.settings.resolution || "VIDEO_RESOLUTION_720P");
     setVal("cfg-footagetype", state.settings.footageType || "VIDEO_FRAMES");
     
@@ -774,47 +808,59 @@
       await openPanel();
       await delay(500);
 
-      // 1.5. 在导入前先清空原本的任务列表
+      // 1.5. 在导入前先彻底清空原本的任务列表与执行游标（防止残留 currentIndex 跳过新任务）
       state.tasks = [];
       state.taskRecord = {};
+      state.activeTasksQueue = [];
+      state.currentIndex = 0;
+      state.currentLineIndex = 0;
+      state.retryCount = 0;
       state.globalProcessedTasks = 0;
+      lastQuickRunTriggerAt = Date.now();
       renderTable();
-      saveState();
+      await saveState();
       await delay(100);
 
       // 2. 点击「导入外部 JSON」
       const btnOpenImport = document.getElementById("btn-open-import");
       if (!btnOpenImport) { showToast("⚡ 未找到「导入外部 JSON」按钮"); return; }
       btnOpenImport.click();
-      await delay(500);
+      await delay(350);
 
       // 4. 粘贴到「导入外部数据配置 (多套 JSON)」
       const ta = document.getElementById("flow-import-textarea");
       if (!ta) { showToast("⚡ 未找到导入输入框"); return; }
       ta.value = text;
       ta.dispatchEvent(new Event("input", { bubbles: true }));
-      await delay(400);
+      await delay(250);
 
       // 5. 点击「确认导入」
       const before = state.tasks.length;
       const btnConfirm = document.getElementById("btn-import-confirm");
       if (!btnConfirm) { showToast("⚡ 未找到「确认导入」按钮"); return; }
       btnConfirm.click();
-      await delay(800);
+      await delay(500);
+      await saveState();
       const added = state.tasks.length - before;
       if (added <= 0) { showToast("⚡ 导入未成功，已停止，未开始生成", 5000); return; }
 
-      // 6. 点击「开始批量生成」
-      await delay(500);
+      // 6. 点击「开始批量生成」（预检待上传图片数，避免提示语覆盖上传进度或错误提示）
+      const pendingUploadsBeforeStart = isVidsPage()
+        ? []
+        : getTasksNeedingUpload(null, { respectRegistry: true, requireRegistryForLocalPath: false });
+      await delay(300);
       const btnStart = document.getElementById("btn-start-batch");
       if (!btnStart) { showToast("⚡ 未找到「开始批量生成」按钮"); return; }
+      lastQuickRunTriggerAt = Date.now();
       btnStart.click();
       if (isVidsPage()) {
         await delay(400);
         closePanel();
         showToast(`🎬 [Vids 模式] 已导入 ${added} 个任务，开始逐个上传图片并生成视频！`, 5000);
+      } else if (pendingUploadsBeforeStart.length > 0) {
+        showToast(`⚡ 已导入 ${added} 个任务，正在先上传 ${pendingUploadsBeforeStart.length} 张本地图片到 Flow...`, 4000);
       } else {
-        showToast(`⚡ 已导入 ${added} 个任务并开始批量生成`, 4000);
+        showToast(`⚡ 已导入 ${added} 个任务（所需图片已在当前项目中），开始批量生成`, 4000);
       }
     } catch (e) {
       console.error("[FlowUI] 一键执行异常:", e);
@@ -845,6 +891,7 @@
       } catch (e) {
         console.warn("[FlowUI] [Vids] 读取剪贴板提示:", e);
       }
+      console.log(`[FlowUI] [Vids] 🎬 一键执行触发：剪贴板长度=${text.length}，以[开头=${text.startsWith("[")}，当前列表任务数=${Array.isArray(state.tasks) ? state.tasks.length : 0}`);
 
       if (text && text.startsWith("[")) {
         let parsedList = null;
@@ -873,7 +920,7 @@
 
       // 若剪贴板不是新 JSON，但当前列表已有待执行任务，则直接启动 Vids 逐个生成
       const hasPending = Array.isArray(state.tasks) && state.tasks.some(t =>
-        splitTextToLines(t.text).length > 0 && (!Array.isArray(t.status) || t.status.some(s => s !== "success"))
+        getTaskPromptEntries(t).length > 0 && (!Array.isArray(t.status) || t.status.some(s => s !== "success"))
       );
       if (hasPending) {
         closePanel();
@@ -895,12 +942,22 @@
 
   function openImportDialog() {
     if (!importDialogEl) importDialogEl = document.getElementById("flow-import-dialog");
+    if (!importDialogEl) {
+      createUI();
+      importDialogEl = document.getElementById("flow-import-dialog");
+    }
     if (importDialogEl) {
+      if (document.body && importDialogEl.parentNode !== document.body) {
+        document.body.appendChild(importDialogEl);
+      }
       importDialogEl.style.cssText = "position: fixed !important; top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important; background: rgba(0, 0, 0, 0.75) !important; backdrop-filter: blur(12px) !important; z-index: 2147483647 !important; display: flex !important; align-items: center !important; justify-content: center !important; opacity: 1 !important; pointer-events: auto !important;";
       importDialogEl.classList.add("active");
     }
     const txt = document.getElementById("flow-import-textarea");
-    if (txt) txt.value = "";
+    if (txt) {
+      txt.value = "";
+      try { txt.focus(); } catch (_) {}
+    }
   }
 
   function closeImportDialog() {
@@ -929,6 +986,32 @@
     syncSetting("cfg-random", "intervalRandom");
     syncSetting("cfg-max4s", "maxLetterFor4s");
     syncSetting("cfg-max6s", "maxLetterFor6s");
+
+    const toggleDrawerBtn = document.getElementById("btn-toggle-drawer");
+    if (toggleDrawerBtn) {
+      toggleDrawerBtn.addEventListener("click", () => {
+        const drw = document.getElementById("flow-settings-drawer");
+        if (drw) drw.classList.toggle("collapsed");
+      });
+    }
+    const fwChkEl = document.getElementById("cfg-use-fixed-wait");
+    const fwInpEl = document.getElementById("cfg-fixed-wait");
+    if (fwChkEl) {
+      fwChkEl.addEventListener("change", (e) => {
+        state.settings.useFixedWait = !!e.target.checked;
+        if (fwInpEl) fwInpEl.disabled = !state.settings.useFixedWait;
+        saveState();
+      });
+    }
+    if (fwInpEl) {
+      fwInpEl.addEventListener("change", (e) => {
+        const v = parseInt(e.target.value, 10);
+        if (!Number.isNaN(v) && v >= 1) {
+          state.settings.fixedWaitInterval = Math.min(600, v);
+        }
+        saveState();
+      });
+    }
 
     const syncSelect = (elementId, settingKey) => {
       const el = document.getElementById(elementId);
@@ -964,11 +1047,17 @@
     state.presets.forEach((preset, index) => {
       const item = document.createElement("div");
       item.style.cssText = "display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.03); padding:6px 12px; border-radius:6px; border:1px solid var(--flow-border-glass);";
-      setSafeHTML(item, `
-        <span style="font-size:12px; font-weight:500;">${preset.name}</span>
-        <button class="flow-btn secondary" style="font-size:10px; padding:4px 8px; color:#ef4444; border-color:rgba(239,68,68,0.2);" data-idx="${index}">删除</button>
-      `);
-      item.querySelector("button").addEventListener("click", (e) => {
+      const nameSpan = document.createElement("span");
+      nameSpan.style.cssText = "font-size:12px; font-weight:500;";
+      nameSpan.textContent = String(preset?.name ?? "");
+      const delBtn = document.createElement("button");
+      delBtn.className = "flow-btn secondary";
+      delBtn.style.cssText = "font-size:10px; padding:4px 8px; color:#ef4444; border-color:rgba(239,68,68,0.2);";
+      delBtn.dataset.idx = String(index);
+      delBtn.textContent = "删除";
+      item.appendChild(nameSpan);
+      item.appendChild(delBtn);
+      delBtn.addEventListener("click", (e) => {
         const idx = parseInt(e.target.dataset.idx, 10);
         if (confirm(`确定删除模板 "${state.presets[idx].name}" 吗？`)) {
           state.presets.splice(idx, 1);
@@ -1002,23 +1091,30 @@
   // 精准提取媒体图块标题名称
   function extractTileDisplayName(container, imgEl) {
     if (!container) return "";
-    
-    // 1. 最优先：明确的卡片标题元素（Google Flow 底部浮层文件名）
-    const titleEl = typeof container.querySelector === "function" ? container.querySelector(".footer-title, .tile-name, .tile-title, input.editable-text-input, [data-tile-title]") : null;
+
+    const card = (typeof container.closest === "function"
+      ? container.closest("flow-grid-tile-container, [data-tile-id], flow-tile, flow-media-tile")
+      : null) || container;
+
+    // 1. 最优先：明确的卡片标题元素（Google Flow 底部浮层文件名，优先在完整卡片节点内查找）
+    const titleSel = ".footer-title, .tile-name, .tile-title, input.editable-text-input, [data-tile-title]";
+    const titleEl = (typeof card.querySelector === "function" ? card.querySelector(titleSel) : null) ||
+                    (typeof container.querySelector === "function" ? container.querySelector(titleSel) : null);
     if (titleEl) {
       const val = titleEl.value || titleEl.textContent?.trim();
       if (val && !isSystemHotbarLabel(val)) return val;
     }
 
     // 2. 宿主卡片的 aria-label（Google Flow 顶层容器通常带有完整文件名）
-    const card = (typeof container.closest === "function" ? container.closest("flow-grid-tile-container, [data-tile-id], flow-tile, flow-media-tile") : null) || container;
     const cardAria = card?.getAttribute?.("aria-label") || container.getAttribute?.("aria-label");
     if (cardAria && !isSystemHotbarLabel(cardAria)) {
       return cardAria.trim();
     }
 
-    // 3. footer-left 区域（移除 mat-icon 等图标后的纯文件名）
-    const footerLeft = typeof container.querySelector === "function" ? container.querySelector(".footer-left, .hover-footer, flow-tile-hover-footer") : null;
+    // 3. footer-left / hover-footer 区域（移除 mat-icon 等图标后的纯文件名）
+    const footerSel = ".footer-left, .hover-footer, flow-tile-hover-footer";
+    const footerLeft = (typeof card.querySelector === "function" ? card.querySelector(footerSel) : null) ||
+                       (typeof container.querySelector === "function" ? container.querySelector(footerSel) : null);
     if (footerLeft) {
       if (typeof footerLeft.cloneNode === "function") {
         const clone = footerLeft.cloneNode(true);
@@ -1069,8 +1165,10 @@
 
   function extractSequenceIndex(name) {
     if (!name) return null;
-    const norm = String(name).replace(/[\uff01-\uff5e]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
-    const m = norm.match(/(?:[(_\-\s]|^)(\d{1,3})(?:[)_\-\s]|\.\w+$|$)/);
+    const norm = String(name)
+      .replace(/[\uff01-\uff5e]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+      .replace(/\.(jpeg|jpg|png|webp|gif|bmp|mp4|mov)$/i, "");
+    const m = norm.match(/(?:[a-zA-Z]+|[(_\-\s]|^)(\d{1,6})(?:[)_\-\s]|$)/);
     return m ? parseInt(m[1], 10) : null;
   }
 
@@ -1120,12 +1218,24 @@
     return false;
   }
 
+  function scrollFlowGridToTop() {
+    try {
+      document.querySelectorAll(
+        "flow-project-page cdk-virtual-scroll-viewport, cdk-virtual-scroll-viewport.tiles-container, .tiles-container, .virtual-scroll-container, flow-project-page .page-container"
+      ).forEach(el => {
+        if (el && typeof el.scrollTop === "number" && el.scrollTop > 0) {
+          el.scrollTop = 0;
+        }
+      });
+    } catch (_) {}
+  }
+
   // 获取当前 Flow 合集/项目页面的所有已上传素材列表
   function getLoadedPageImages() {
     const images = [];
     const seenIds = new Set();
 
-    // 1. 优先从所有图块容器中扫描（排除视频图块 flow-video-tile）
+    // 1. 优先从所有图块容器中扫描（排除视频图块 flow-video-tile 与失败图块 flow-error-tile）
     const candidateContainers = document.querySelectorAll(
       "flow-grid-tile-container, " +
       "flow-image-tile, " +
@@ -1136,16 +1246,18 @@
     );
 
     const isIgnoredImg = (img, src) => {
-      if (!src || src.startsWith("data:image/svg") || src.includes(".svg") || src.includes("googlelogo") || src.includes("avatar") || src.includes("favicon") || src.includes("gb_")) return true;
+      if (!src || src.startsWith("data:image/svg") || src.includes(".svg") || src.includes("googlelogo") || src.includes("avatar") || src.includes("favicon")) return true;
       if (/googleusercontent\.com\/a[-/]/i.test(src) || /lh\d+\.google\.com\/u\//i.test(src)) return true;
+      if (img.classList?.contains?.("gb_4") || img.classList?.contains?.("gbii")) return true;
       if (img.closest("header, nav, flow-header, flow-header-user-icon, .header-user-button, .gb_X, .gbii, .cdk-overlay-container, #flow-batch-overlay, #flow-import-dialog")) return true;
       return false;
     };
 
     candidateContainers.forEach((container, idx) => {
       if (container.tagName === "FLOW-VIDEO-TILE" || container.querySelector?.("flow-video-tile") || container.closest?.("flow-video-tile")) return;
+      if (container.tagName === "FLOW-ERROR-TILE" || container.querySelector?.("flow-error-tile") || container.closest?.("flow-error-tile")) return;
       const img = container.querySelector("img");
-      if (!img || img.classList.contains("thumbnail")) return;
+      if (!img || img.classList?.contains?.("thumbnail")) return;
       const src = img.src || img.getAttribute("src") || "";
       if (isIgnoredImg(img, src)) return;
 
@@ -1165,10 +1277,10 @@
       }
     });
 
-    // 2. 降级兜底：扫描素材视口内的 img 元素（排除顶栏头像与小图标）
+    // 2. 降级兜底：扫描素材视口内的 img 元素（排除顶栏头像、视频与错误图块）
     if (!images.length) {
       document.querySelectorAll("cdk-virtual-scroll-viewport img, .tiles-container img, .virtual-scroll-container img").forEach((img, idx) => {
-        if (img.classList.contains("thumbnail") || img.closest("flow-video-tile")) return;
+        if (img.classList?.contains?.("thumbnail") || img.closest("flow-video-tile, flow-error-tile")) return;
         const src = img.src || "";
         if (isIgnoredImg(img, src)) return;
         const r = img.getBoundingClientRect();
@@ -1193,6 +1305,28 @@
     return images;
   }
 
+  // 按文件名优先匹配当前页面已有素材图块（带本地路径时严格按文件名匹配，无本地路径时允许回退模糊匹配）
+  function findPageImageMatchForSlot(pageImages, localPath = "", fallbackName = "") {
+    if (!Array.isArray(pageImages) || !pageImages.length) return null;
+    const localName = getFilenameFromPath(localPath);
+    const hasAbsLocalPath = /^([a-zA-Z]:[\\/]|\/|\\\\)/.test(String(localPath || ""));
+    const exactMatched = pageImages.find(img =>
+      (localName && (isExactAssetNameMatch(localName, img.displayName) || isStrictImageMatch(localName, img.displayName))) ||
+      (fallbackName && (isExactAssetNameMatch(fallbackName, img.displayName) || isStrictImageMatch(fallbackName, img.displayName)))
+    );
+    if (exactMatched || hasAbsLocalPath) return exactMatched || null;
+    return pageImages.find(img =>
+      (fallbackName && isImageNameMatch(fallbackName, img.displayName)) ||
+      (localName && isImageNameMatch(localName, img.displayName))
+    ) || null;
+  }
+
+  function getValidatedRegisteredMediaKey(localPath, pageImages, entries) {
+    const rawRegKey = getRegisteredMediaKey(localPath, entries);
+    if (!rawRegKey || !Array.isArray(pageImages)) return "";
+    return pageImages.some(i => i.id === rawRegKey || i.primaryMediaKey === rawRegKey) ? rawRegKey : "";
+  }
+
   function loadPageImages() {
     const images = getLoadedPageImages();
     if (!images.length) {
@@ -1200,50 +1334,70 @@
       return;
     }
 
-    // 对当前任务列表中未关联到缩略图的任务（含首帧与尾帧）进行自动匹配补齐
+    // 对当前任务列表中未关联到缩略图的任务（含首帧与尾帧）以文件名优先进行自动匹配补齐
+    const regEntries = getProjectUploadEntries();
     let autoResolvedCount = 0;
     state.tasks.forEach(task => {
       if (!task.image?.src) {
-        const taskName = task.image?.displayName || "";
-        const localName = getFilenameFromPath(task.image?.localImagePath || task.local_image_path);
-        const matched = images.find(img =>
-          (taskName && isExactAssetNameMatch(taskName, img.displayName)) ||
-          (localName && isExactAssetNameMatch(localName, img.displayName))
-        ) || images.find(img => 
-          (taskName && isImageNameMatch(taskName, img.displayName)) || 
-          (localName && isImageNameMatch(localName, img.displayName))
-        );
+        const localPath = task.image?.localImagePath || task.local_image_path || "";
+        const taskName = task.image?.targetName || task.image?.displayName || "";
+        const localName = getFilenameFromPath(localPath);
+        const matched = findPageImageMatchForSlot(images, localPath, taskName);
         if (matched) {
+          const validRegKey = getValidatedRegisteredMediaKey(localPath, images, regEntries);
           task.image = {
             ...matched,
+            id: validRegKey || matched.id,
+            primaryMediaKey: validRegKey || matched.primaryMediaKey,
             src: matched.src,
-            displayName: task.image?.displayName || matched.displayName,
-            localImagePath: task.image?.localImagePath || task.local_image_path,
-            targetName: task.image?.targetName || taskName || localName || ""
+            displayName: localName || task.image?.displayName || matched.displayName,
+            localImagePath: localPath,
+            targetName: task.image?.targetName || localName || taskName || ""
           };
           autoResolvedCount++;
         }
       }
       if (task.endImage && !task.endImage.src) {
-        const endName = task.endImage.displayName || "";
-        const endLocalName = getFilenameFromPath(task.endImage.localImagePath || task.end_local_image_path);
-        const matchedEnd = images.find(img =>
-          (endName && isExactAssetNameMatch(endName, img.displayName)) ||
-          (endLocalName && isExactAssetNameMatch(endLocalName, img.displayName))
-        ) || images.find(img =>
-          (endName && isImageNameMatch(endName, img.displayName)) ||
-          (endLocalName && isImageNameMatch(endLocalName, img.displayName))
-        );
+        const endLocalPath = task.endImage.localImagePath || task.end_local_image_path || "";
+        const endName = task.endImage.targetName || task.endImage.displayName || "";
+        const endLocalName = getFilenameFromPath(endLocalPath);
+        const matchedEnd = findPageImageMatchForSlot(images, endLocalPath, endName);
         if (matchedEnd) {
+          const validRegEndKey = getValidatedRegisteredMediaKey(endLocalPath, images, regEntries);
           task.endImage = {
             ...matchedEnd,
+            id: validRegEndKey || matchedEnd.id,
+            primaryMediaKey: validRegEndKey || matchedEnd.primaryMediaKey,
             src: matchedEnd.src,
-            displayName: task.endImage.displayName || matchedEnd.displayName,
-            localImagePath: task.endImage.localImagePath || task.end_local_image_path,
-            targetName: task.endImage.targetName || endName || endLocalName || ""
+            displayName: endLocalName || task.endImage.displayName || matchedEnd.displayName,
+            localImagePath: endLocalPath,
+            targetName: task.endImage.targetName || endLocalName || endName || ""
           };
           autoResolvedCount++;
         }
+      }
+      if (Array.isArray(task.referenceImages) && task.referenceImages.length) {
+        task.referenceImages.forEach(refImg => {
+          if (!refImg || refImg.src) return;
+          const rLocalPath = refImg.localImagePath || refImg.path || "";
+          const rName = refImg.targetName || refImg.displayName || "";
+          const rLocalName = getFilenameFromPath(rLocalPath);
+          const matchedRef = findPageImageMatchForSlot(images, rLocalPath, rName);
+          if (matchedRef) {
+            const validRegRefKey = getValidatedRegisteredMediaKey(rLocalPath, images, regEntries);
+            Object.assign(refImg, {
+              ...matchedRef,
+              id: validRegRefKey || matchedRef.id,
+              primaryMediaKey: validRegRefKey || matchedRef.primaryMediaKey,
+              src: matchedRef.src,
+              displayName: rLocalName || refImg.displayName || matchedRef.displayName,
+              localImagePath: rLocalPath,
+              path: rLocalPath,
+              targetName: refImg.targetName || rLocalName || rName || ""
+            });
+            autoResolvedCount++;
+          }
+        });
       }
     });
 
@@ -1255,6 +1409,7 @@
         newTasks.push({
           image: img,
           text: "",
+          single_prompt: true,
           preset: state.presets[0]?.name || "无模版(直接填入)",
           footageType: state.settings.footageType,
           count: state.settings.defaultCount,
@@ -1304,10 +1459,13 @@
     return getFilenameFromPath(asset?.localImagePath || fallbackPath || "") || asset?.targetName || asset?.displayName || "";
   }
 
+  // 严格只拿权威目标文件名（本地路径文件名 > targetName > 无路径时的 displayName）与页面图块比对，
+  // 彻底杜绝导入或渲染阶段的模糊匹配覆盖 displayName 后导致「自己和自己比对恒为 true」而漏传图片！
   function findStrictPageImageForAsset(asset, fallbackPath, pageImages) {
-    const names = [getAssetUploadName(asset, fallbackPath), asset?.targetName, asset?.displayName].filter(Boolean);
-    if (!names.length) return null;
-    return pageImages.find(img => names.some(n => isStrictImageMatch(n, img.displayName))) || null;
+    const authName = getFilenameFromPath(asset?.localImagePath || fallbackPath || "") || asset?.targetName || "";
+    const names = authName ? [authName] : [asset?.displayName].filter(Boolean);
+    if (!names.length || !Array.isArray(pageImages) || !pageImages.length) return null;
+    return pageImages.find(img => names.some(n => isExactAssetNameMatch(n, img.displayName) || isStrictImageMatch(n, img.displayName))) || null;
   }
 
   function getTaskUploadName(task) {
@@ -1319,15 +1477,15 @@
   }
 
   // ----------------------------------------------------
-  // 上传登记表（防重复上传）
-  //   问题：部分浏览器 / 英文界面下 Flow 素材卡片不显示文件名，按名称比对永远找不到，
-  //        于是「托管上传 → 重新上传失败 → 生成前自动补传」会把同一张图拖进去 2~3 次。
-  //   方案：按「项目 ID + 本地路径」登记每次拖放；
-  //        confirmed = 已确认进入 Flow，之后不再重复拖放；
-  //        pending   = 已拖放但未按名称确认，只要页面图片数达到拖放时的预期数量就视为已到达。
+  // 上传登记表（防重复上传 + 防跨项目同名旧图误跳过）
+  //   问题 1：部分浏览器 / 英文界面下 Flow 素材卡片不显示文件名，按名称比对找不到会导致重复拖放。
+  //   问题 2：每日多个不同项目的本地素材常使用相同编号（如 FC0001.jpg ~ FC0110.jpg），
+  //          在复用的旧 Flow 项目页面里若已有前一天遗留的同名 FC0033.jpg，仅靠文件名比对会误判为“已上传”而彻底跳过上传！
+  //   方案：按「Flow 项目 ID + 本地完整路径」登记每次上传（有效期 14 天）；
+  //        只有本完整路径已在当前 Flow 项目确认上传过（或全新空白项目手动拖入），才跳过上传！
   // ----------------------------------------------------
   const UPLOAD_REGISTRY_KEY = "flowcue_upload_registry_v1";
-  const UPLOAD_REGISTRY_TTL_MS = 12 * 60 * 60 * 1000;
+  const UPLOAD_REGISTRY_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
   function getProjectKey() {
     const m = location.pathname.match(/\/project\/([^/?#]+)/);
@@ -1360,7 +1518,13 @@
       const k = String(p || "").trim().toLowerCase();
       if (!k) return;
       if (info.state === "pending" && proj[k] && proj[k].state === "confirmed") return; // 不降级
-      proj[k] = { ...info, t: now };
+      const prevMediaKey = proj[k]?.mediaKey || "";
+      proj[k] = {
+        ...info,
+        name: info.name || getFilenameFromPath(p) || proj[k]?.name || "",
+        mediaKey: info.mediaKey || prevMediaKey,
+        t: now
+      };
     });
     reg[pk] = proj;
     writeUploadRegistry(reg);
@@ -1372,11 +1536,37 @@
     delete reg[pk];
     writeUploadRegistry(reg);
   }
-  // 登记表判断该路径是否已经在 Flow 中（无法按名称确认时的兜底）
-  function isRegisteredInFlow(path, currentCount, entries) {
+
+  // 检查当前 Flow 项目 DOM 是否仍存在任何实时媒体图块（兼顾虚拟滚动：可能当前视口全是视频图块而图片图块为 0）
+  function hasLiveDomMediaTiles(pageImages) {
+    if (Array.isArray(pageImages) && pageImages.length > 0) return true;
+    const countOrImgs = typeof pageImages === "number" ? pageImages : 0;
+    if (countOrImgs > 0) return true;
+    return document.querySelectorAll(
+      "flow-video-tile, flow-image-tile, flow-pending-tile, flow-tile, flow-media-tile, [data-tile-id], cdk-virtual-scroll-viewport video, .tiles-container video"
+    ).length > 0;
+  }
+
+  function getRegisteredMediaKey(path, entries) {
+    if (!path) return "";
+    const e = (entries || getProjectUploadEntries())[String(path || "").trim().toLowerCase()];
+    return (e && e.state === "confirmed" && e.mediaKey) ? String(e.mediaKey) : "";
+  }
+
+  // 当页面可能存在虚拟滚动未挂载图块或无文件名的旧图块时，才允许仅凭登记表跳过；只要页面图块可读，一律以文件名检测为准
+  function mayHaveUnmountedOrUnnamedTiles(pageImages) {
+    const list = Array.isArray(pageImages) ? pageImages : [];
+    if (list.length >= 12) return true;
+    if (list.some(i => /^(素材图片|页面素材)_\d+$/.test(String(i?.displayName || "")))) return true;
+    if (document.querySelectorAll("flow-video-tile, cdk-virtual-scroll-viewport video, .tiles-container video").length > 0) return true;
+    return false;
+  }
+
+  // 登记表判断该具体本地路径是否已经在当前 Flow 项目中确认上传过
+  function isRegisteredInFlow(path, pageImagesOrCount, entries) {
     const e = (entries || getProjectUploadEntries())[String(path || "").trim().toLowerCase()];
     if (!e) return false;
-    if (e.state === "confirmed") return currentCount > 0; // 页面媒体被清空后允许重新上传
+    if (e.state === "confirmed") return hasLiveDomMediaTiles(pageImagesOrCount); // 页面所有媒体被清空后允许重新上传
     return false; // pending：拖放过但未确认，不能当作已上传
   }
 
@@ -1394,180 +1584,846 @@
     return dispatchedCount > 0 && fresh >= dispatchedCount && (imgs.length - beforeLen) >= dispatchedCount;
   }
 
-  // 找出「有本地路径但 Flow 页面中还没有」的任务图片（同时覆盖首帧与尾帧）
-  // respectRegistry=true 时，会跳过之前已拖放过且已到达的图片（自动/托管流程使用，防止重复上传）
-  function getTasksNeedingUpload(rowFilter = null, { respectRegistry = true } = {}) {
+  // 严禁按换行符拆分多任务：无论任何模式，一条任务中的完整文本（含任意换行符）始终只作为 1 个任务执行
+  function getTaskPromptEntries(task) {
+    if (!task) return [];
+    const raw = String(task.text || "").trim();
+    return raw ? [raw] : [];
+  }
+
+  // 找出「有本地路径但当前 Flow 项目尚未确认上传该本地文件」的任务图片（支持多参考图数组及首尾帧）
+  // 以图片名字为主：只要当前 Flow 页面已存在同名图块，直接重新检测确认并跳过重复上传，不再重新上传第二份
+  function getTasksNeedingUpload(rowFilter = null, { respectRegistry = true, requireRegistryForLocalPath = false } = {}) {
+    scrollFlowGridToTop();
     const pageImages = getLoadedPageImages();
-    const regEntries = respectRegistry ? getProjectUploadEntries() : {};
+    const allRegEntries = getProjectUploadEntries();
+    const regEntries = respectRegistry ? allRegEntries : {};
     const out = [];
+    let skippedRegistryCount = 0;
+    let skippedManualPageCount = 0;
+    let noLocalPathCount = 0;
+
     state.tasks.forEach((task, idx) => {
       if (rowFilter !== null && idx !== rowFilter) return;
-      if (!splitTextToLines(task.text).length) return;
+      if (!getTaskPromptEntries(task).length) return;
       if ((task.status || []).length && task.status.every(s => s === "success")) return;
-      const slots = [
-        { asset: task.image, fallbackPath: task.local_image_path || "", role: "start" },
-        { asset: task.endImage, fallbackPath: task.end_local_image_path || "", role: "end" }
-      ];
+      const slots = (Array.isArray(task.referenceImages) && task.referenceImages.length > 0)
+        ? task.referenceImages.map((rImg, rIdx) => ({
+            asset: rImg,
+            fallbackPath: rImg?.localImagePath || rImg?.path || "",
+            role: `ref_${rIdx + 1}`
+          }))
+        : [
+            { asset: task.image, fallbackPath: task.local_image_path || "", role: "start" },
+            { asset: task.endImage, fallbackPath: task.end_local_image_path || "", role: "end" }
+          ];
+      if (Array.isArray(task.referenceImages) && task.referenceImages.length > 0 && (task.endImage || task.end_local_image_path)) {
+        slots.push({ asset: task.endImage, fallbackPath: task.end_local_image_path || "", role: "end" });
+      }
       slots.forEach(({ asset, fallbackPath, role }) => {
-        const path = asset?.localImagePath || fallbackPath || "";
-        if (!path || !/^([a-zA-Z]:[\\/]|\/|\\\\)/.test(path)) return; // 必须是绝对路径
-        if (findStrictPageImageForAsset(asset, fallbackPath, pageImages)) return;
-        if (respectRegistry && isRegisteredInFlow(path, pageImages.length, regEntries)) {
-          console.log(`[FlowUpload] 登记表显示已上传过(${role})，跳过重复拖放: ${path}`);
+        if (!asset && !fallbackPath) return;
+        const path = String(asset?.localImagePath || fallbackPath || "").trim();
+        if (!path || !/^([a-zA-Z]:[\\/]|\/|\\\\)/.test(path)) {
+          noLocalPathCount++;
+          return; // 必须是本地绝对路径
+        }
+        const matchedOnPage = findStrictPageImageForAsset(asset, fallbackPath, pageImages);
+        if (matchedOnPage) {
+          if (asset && !asset.src) {
+            asset.src = matchedOnPage.src;
+            asset.id = asset.id || matchedOnPage.id;
+            asset.primaryMediaKey = asset.primaryMediaKey || matchedOnPage.primaryMediaKey;
+          }
+          registerUploads([path], {
+            state: "confirmed",
+            mediaKey: matchedOnPage.primaryMediaKey || matchedOnPage.id || ""
+          });
+          skippedManualPageCount++;
+          console.log(`[FlowUpload] 页面已检测到同名素材 "${matchedOnPage.displayName}"(${role})，直接确认跳过重复上传: ${path}`);
+          return;
+        }
+        if (respectRegistry && mayHaveUnmountedOrUnnamedTiles(pageImages) && isRegisteredInFlow(path, pageImages, regEntries)) {
+          skippedRegistryCount++;
+          console.log(`[FlowUpload] 登记表确认当前项目已上传过本路径(${role})，跳过重复上传: ${path}`);
           return;
         }
         out.push({ idx, task, asset, fallbackPath, role, path, name: getAssetUploadName(asset, fallbackPath) });
       });
     });
+
     // 同一张图被多个任务或首尾帧共用时只上传一次
     const seen = new Set();
-    return out.filter(x => { const k = x.path.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
+    const deduped = out.filter(x => { const k = x.path.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
+    console.log(`[FlowUpload] 上传预检汇总: 待上传=${deduped.length} 张, 登记表已传跳过=${skippedRegistryCount}, 页面同名跳过=${skippedManualPageCount}, 无本地路径=${noLocalPathCount}`);
+    return deduped;
   }
 
-  // 定位 Flow 的拖放区域（「开始创建或拖放媒体」/ 素材网格，兼容简中/繁中/英文）
-  function findFlowDropPoint() {
-    const phrases = [
-      "开始创建或拖放媒体", "拖放媒体", "开始创建",
-      "開始建立或拖放媒體", "拖放媒體", "新增媒體", "上傳項目",
-      "drop media", "drag media", "drop files", "drag files", "start creating"
-    ];
-    let best = null;
-    document.querySelectorAll("div,section,main,[role='main'],[role='button'],span,p").forEach(el => {
-      if (el.closest("#flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog, #flow-batch-fab")) return;
-      const r = el.getBoundingClientRect();
-      if (r.width < 80 || r.height < 30 || r.bottom <= 0 || r.top >= innerHeight) return;
-      const txt = String((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").toLowerCase();
-      if (!phrases.some(p => txt.includes(p))) return;
-      const area = r.width * r.height;
-      if (!best || area > best.area) best = { r, area };
-    });
-    if (best) {
-      return {
-        x: Math.max(10, Math.min(innerWidth - 10, Math.round(best.r.left + best.r.width / 2))),
-        y: Math.max(10, Math.min(innerHeight - 10, Math.round(best.r.top + best.r.height / 2))),
-        source: "flow_drop_zone"
-      };
+  // 将 DataURL 转为浏览器 File 对象（供 chrome.debugger 被占用/限制时的备用文件选择器上传使用）
+  function dataUrlToFileObj(dataUrl, fileName) {
+    if (!dataUrl || !String(dataUrl).startsWith("data:")) return null;
+    const parts = String(dataUrl).split(",");
+    if (parts.length < 2) return null;
+    const mimeMatch = parts[0].match(/data:([^;]+)/i);
+    const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+    const bin = atob(parts[1]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new File([bytes], fileName || "image.jpg", { type: mime });
+  }
+
+  // 依次从：任务内嵌 DataURL → 桌面端软件 WebSocket → 插件后台 file:// 读取本地图片字节并构造 File
+  async function loadLocalImageAsFile(path, fallbackName = "", existingSrc = "") {
+    const fileName = fallbackName || getFilenameFromPath(path) || "image.jpg";
+    if (existingSrc && String(existingSrc).startsWith("data:image/")) {
+      const f = dataUrlToFileObj(existingSrc, fileName);
+      if (f) return f;
     }
-    // 素材网格区域
-    const grid = document.querySelector("flow-project-page cdk-virtual-scroll-viewport, cdk-virtual-scroll-viewport, .tiles-container, flow-project-page");
-    if (grid) {
-      const r = grid.getBoundingClientRect();
-      if (r.width > 100 && r.height > 100) {
-        return { x: Math.round(r.left + r.width / 2), y: Math.round(Math.max(r.top + 60, Math.min(r.bottom - 60, r.top + r.height * 0.4))), source: "media_grid" };
+    if (typeof desktopLocalImageReader === "function") {
+      try {
+        const wsRes = await desktopLocalImageReader(path);
+        if (wsRes && wsRes.success && wsRes.data_url) {
+          const f = dataUrlToFileObj(wsRes.data_url, wsRes.name || fileName);
+          if (f) return f;
+        }
+      } catch (_) {}
+    }
+    try {
+      const bgRes = await sendToExtension("readLocalImage", { path });
+      if (bgRes && bgRes.ok && bgRes.dataUrl) {
+        const f = dataUrlToFileObj(bgRes.dataUrl, bgRes.name || fileName);
+        if (f) return f;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  const FLOW_UPLOAD_INPUT_ATTR = "data-flowcue-upload-target";
+
+  function clearFlowUploadInputMarkers() {
+    document.querySelectorAll(`input[${FLOW_UPLOAD_INPUT_ATTR}]`).forEach(el => {
+      try { el.removeAttribute(FLOW_UPLOAD_INPUT_ATTR); } catch (_) {}
+    });
+  }
+
+  function findPageFileInput() {
+    const inputs = Array.from(document.querySelectorAll("input[type='file']"))
+      .filter(inp => !inp.closest("#flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog, #flow-batch-fab"));
+    return inputs.find(inp => !inp.accept || /image|jpg|jpeg|png|webp|\*/i.test(inp.accept)) || inputs[0] || null;
+  }
+
+  function dismissOpenFlowMenus() {
+    try {
+      const backdrop = document.querySelector(".cdk-overlay-container .cdk-overlay-backdrop");
+      if (backdrop && typeof backdrop.click === "function") backdrop.click();
+    } catch (_) {}
+    try {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    } catch (_) {}
+  }
+
+  // 获取 Flow 或 Vids 页面真实 <input type="file"> 控件（兼容新版顶部「添加媒体菜单」与 xapFileSelectorTrigger 懒挂载）
+  async function acquireFlowPageFileInput() {
+    clearFlowUploadInputMarkers();
+    let openedMenu = false;
+    let fileInput = findPageFileInput();
+
+    if (!fileInput) {
+      let capturedInput = null;
+      const origClick = HTMLInputElement.prototype.click;
+      HTMLInputElement.prototype.click = function () {
+        if (this && this.type === "file" && !this.closest?.("#flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog, #flow-batch-fab")) {
+          capturedInput = this;
+          return;
+        }
+        return origClick.apply(this, arguments);
+      };
+
+      try {
+        // 1. 新版 Google Flow 顶部栏「添加媒体菜单」触发器 -> 打开 mat-menu -> 触发 xapFileSelectorTrigger 或 上传菜单项
+        const addMediaTrigger =
+          document.querySelector("flow-tile-view-header button[aria-label*='添加媒体'], flow-tile-view-header button[mattooltip*='添加媒体'], flow-tile-view-header button[aria-label*='新增媒體'], flow-tile-view-header button[mattooltip*='新增媒體'], flow-tile-view-header button[aria-label*='Add media' i], flow-tile-view-header button[mattooltip*='Add media' i]") ||
+          document.querySelector("button[aria-label='添加媒体菜单'], button[mattooltip='添加媒体']") ||
+          Array.from(document.querySelectorAll("flow-tile-view-header button[aria-haspopup='menu']")).find(b => {
+            const ic = (b.querySelector("mat-icon")?.textContent || "").trim().toLowerCase();
+            return ic === "add";
+          });
+        if (addMediaTrigger) {
+          simulateClick(addMediaTrigger);
+          openedMenu = true;
+          await delay(280);
+
+          const menuItem =
+            document.querySelector(".cdk-overlay-container flow-menu-item[xapfileselectortrigger], .cdk-overlay-container [xapfileselectortrigger]") ||
+            document.querySelector(".cdk-overlay-container flow-menu-item[icon='upload']") ||
+            Array.from(document.querySelectorAll(".cdk-overlay-container flow-menu-item, .cdk-overlay-container [role='menuitem'], .cdk-overlay-container button")).find(el => {
+              const t = ((el.textContent || "") + " " + (el.getAttribute("aria-label") || "") + " " + (el.getAttribute("label") || "") + " " + (el.getAttribute("icon") || "")).trim();
+              if (/(粘贴|paste|文件夹|folder|集合|collection|角色|character)/i.test(t)) return false;
+              return /(上传|上傳|upload|from\s*computer|device)/i.test(t);
+            });
+
+          if (menuItem) {
+            // xapFileSelectorTrigger (W8/Yod) 仅在 mouseover 或 focus 后才创建并挂载隐藏 <input type="file">
+            try { menuItem.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, cancelable: true, view: window })); } catch (_) {}
+            try { menuItem.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false, cancelable: true, view: window })); } catch (_) {}
+            try { menuItem.dispatchEvent(new FocusEvent("focus", { bubbles: false })); } catch (_) {}
+            await delay(100);
+            fileInput = capturedInput || findPageFileInput();
+
+            if (!fileInput) {
+              // flow-menu-item (_.rT) 仅在 target === currentTarget 时触发 itemClick -> _.zR
+              try {
+                menuItem.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+              } catch (_) {
+                simulateClick(menuItem);
+              }
+              await delay(160);
+              fileInput = capturedInput || findPageFileInput();
+            }
+            if (!fileInput && typeof menuItem.querySelector === "function") {
+              const innerBtn = menuItem.querySelector("button, [role='menuitem']");
+              if (innerBtn) {
+                simulateClick(innerBtn);
+                await delay(160);
+                fileInput = capturedInput || findPageFileInput();
+              }
+            }
+          }
+        }
+
+        // 2. 兼容输入框左下角 flow-add-menu 或页面上直接可见的非菜单类上传按钮（如 Vids）
+        if (!fileInput) {
+          const addBtn = document.querySelector("flow-add-menu button.add-menu-trigger, flow-add-menu button, button.add-menu-trigger");
+          if (addBtn) {
+            simulateClick(addBtn);
+            openedMenu = true;
+            await delay(350);
+            const menuUpload = Array.from(document.querySelectorAll(".cdk-overlay-container [role='menuitem'], .cdk-overlay-container flow-menu-item, .cdk-overlay-container button")).find(b => {
+              const t = ((b.textContent || "") + " " + (b.getAttribute("aria-label") || "") + " " + (b.getAttribute("label") || "")).trim();
+              if (/(粘贴|paste|文件夹|folder|集合|collection)/i.test(t)) return false;
+              return /(上传|上傳|upload|computer|device|本地)/i.test(t);
+            });
+            if (menuUpload) {
+              try { menuUpload.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, cancelable: true, view: window })); } catch (_) {}
+              try { menuUpload.dispatchEvent(new FocusEvent("focus", { bubbles: false })); } catch (_) {}
+              await delay(80);
+              fileInput = capturedInput || findPageFileInput();
+              if (!fileInput) {
+                try {
+                  menuUpload.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+                } catch (_) {
+                  simulateClick(menuUpload);
+                }
+                await delay(180);
+              }
+            }
+          }
+        }
+
+        if (!fileInput) {
+          const directUploadBtns = Array.from(document.querySelectorAll("button, [role='button'], [role='menuitem']")).filter(b => {
+            if (b.closest("#flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog, #flow-batch-fab, flow-tile-view-header")) return false;
+            if (b.hasAttribute("aria-haspopup")) return false;
+            const t = ((b.textContent || "") + " " + (b.getAttribute("aria-label") || "")).trim();
+            return /(上传|上傳|新增媒体|新增媒體|upload|add\s*media|from\s*computer|device)/i.test(t);
+          });
+          if (directUploadBtns.length) {
+            simulateClick(directUploadBtns[0]);
+            await delay(300);
+          }
+        }
+      } finally {
+        HTMLInputElement.prototype.click = origClick;
+      }
+
+      fileInput = fileInput || capturedInput || findPageFileInput();
+    }
+
+    if (fileInput) {
+      if (!fileInput.isConnected && document.body) {
+        try {
+          fileInput.style.setProperty("display", "none", "important");
+          document.body.appendChild(fileInput);
+        } catch (_) {}
+      }
+      try { fileInput.setAttribute(FLOW_UPLOAD_INPUT_ATTR, "1"); } catch (_) {}
+    } else if (openedMenu) {
+      dismissOpenFlowMenus();
+    }
+
+    let cleaned = false;
+    const cleanup = async () => {
+      if (cleaned) return;
+      cleaned = true;
+      try { fileInput?.removeAttribute?.(FLOW_UPLOAD_INPUT_ATTR); } catch (_) {}
+      clearFlowUploadInputMarkers();
+      if (openedMenu) {
+        await delay(100);
+        dismissOpenFlowMenus();
+      }
+    };
+
+    return { fileInput, cleanup, openedMenu };
+  }
+
+  // 向新版 Flow 全局拖放服务 (_.TY + flow-project-page) 同步派发带真实 File 的拖放事件（零菜单、零异步间隔、不被用户鼠标打断）
+  function tryUploadFilesViaSyntheticFlowDrop(files) {
+    if (!Array.isArray(files) || !files.length) return { ok: false, error: "无待拖放文件" };
+    const pageEl = document.querySelector("flow-project-page");
+    if (!pageEl) return { ok: false, error: "未找到 flow-project-page 拖放宿主" };
+    try {
+      // 先重置 Flow _.TY 拖放状态机可能残留的悬停状态，避免前一次拖拽或用户鼠标移动留下脏状态
+      try {
+        const resetEv = (typeof DragEvent === "function")
+          ? new DragEvent("dragleave", { bubbles: true, cancelable: true, composed: true, relatedTarget: null })
+          : Object.assign(new Event("dragleave", { bubbles: true, cancelable: true, composed: true }), { relatedTarget: null });
+        document.dispatchEvent(resetEv);
+      } catch (_) {}
+
+      const dt = new DataTransfer();
+      files.forEach(f => dt.items.add(f));
+      const pt = findFlowDropPoint();
+      const baseInit = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        dataTransfer: dt,
+        clientX: pt.x,
+        clientY: pt.y
+      };
+      const mkDrag = (type) => {
+        let ev = null;
+        if (typeof DragEvent === "function") {
+          try { ev = new DragEvent(type, baseInit); } catch (_) { ev = null; }
+        }
+        if (!ev || !ev.dataTransfer || !ev.dataTransfer.files || ev.dataTransfer.files.length !== files.length) {
+          ev = new Event(type, { bubbles: true, cancelable: true, composed: true });
+          try {
+            Object.defineProperty(ev, "dataTransfer", { value: dt, configurable: true });
+            Object.defineProperty(ev, "clientX", { value: pt.x, configurable: true });
+            Object.defineProperty(ev, "clientY", { value: pt.y, configurable: true });
+          } catch (_) {
+            ev.dataTransfer = dt;
+            ev.clientX = pt.x;
+            ev.clientY = pt.y;
+          }
+        }
+        return ev;
+      };
+      pageEl.dispatchEvent(mkDrag("dragenter"));
+      pageEl.dispatchEvent(mkDrag("dragover"));
+      pageEl.dispatchEvent(mkDrag("drop"));
+      console.log(`[FlowUpload] ✅ 已向 <flow-project-page> 同步派发 ${files.length} 张图片 DragEvent @(${pt.x}, ${pt.y})`);
+      return { ok: true, count: files.length, method: "synthetic_flow_page_drop" };
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e) };
+    }
+  }
+
+  // 零 debugger 备用上传通道：通过页面 <input type="file"> 或 <flow-project-page> 同步拖放注入真实文件字节
+  async function tryUploadFilesViaPageInput(items, { allowSyntheticDropFallback = true } = {}) {
+    if (!Array.isArray(items) || !items.length) return { ok: false, error: "无待上传文件" };
+    const files = [];
+    for (const it of items) {
+      const p = typeof it === "string" ? it : it.path;
+      const nm = typeof it === "string" ? getFilenameFromPath(it) : (it.name || getFilenameFromPath(it.path));
+      const src = typeof it === "object" ? (it.asset?.src || "") : "";
+      const f = await loadLocalImageAsFile(p, nm, src);
+      if (!f) {
+        return { ok: false, error: `无法读取本地图片字节 (${nm})，请确认 FlowCue 软件已连接或在扩展详情开启「允许访问文件网址」` };
+      }
+      files.push(f);
+    }
+
+    const acquired = await acquireFlowPageFileInput();
+    const cleanups = [acquired.cleanup];
+    const { fileInput } = acquired;
+
+    if (fileInput) {
+      try {
+        if (fileInput.multiple || files.length === 1) {
+          const dt = new DataTransfer();
+          files.forEach(f => dt.items.add(f));
+          fileInput.files = dt.files;
+          fileInput.dispatchEvent(new Event("input", { bubbles: true }));
+          fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+          // 等待 Flow 菜单指令的 _.TR 文件读取/校验完成后再关闭菜单，避免多图在校验中途因菜单销毁而仅传第 1 张
+          await delay(1200);
+        } else {
+          for (let fi = 0; fi < files.length; fi++) {
+            let targetInp = fileInput;
+            if (fi > 0) {
+              targetInp = findPageFileInput();
+              if (!targetInp) {
+                const nextAcq = await acquireFlowPageFileInput();
+                cleanups.push(nextAcq.cleanup);
+                targetInp = nextAcq.fileInput;
+              }
+              targetInp = targetInp || fileInput;
+            }
+            const dt = new DataTransfer();
+            dt.items.add(files[fi]);
+            targetInp.files = dt.files;
+            targetInp.dispatchEvent(new Event("input", { bubbles: true }));
+            targetInp.dispatchEvent(new Event("change", { bubbles: true }));
+            await delay(450);
+          }
+          await delay(800);
+        }
+        console.log(`[FlowUpload] ✅ 已通过页面文件控件注入 ${files.length} 张图片`);
+        return { ok: true, count: files.length, method: "page_file_input_fallback" };
+      } catch (e) {
+        for (const fn of cleanups) {
+          try { await fn(); } catch (_) {}
+        }
+        if (allowSyntheticDropFallback && document.querySelector("flow-project-page")) {
+          const dropRes = tryUploadFilesViaSyntheticFlowDrop(files);
+          if (dropRes.ok) return dropRes;
+        }
+        return { ok: false, error: String(e?.message || e) };
+      } finally {
+        for (const fn of cleanups) {
+          try { await fn(); } catch (_) {}
+        }
       }
     }
-    return { x: Math.round(Math.max(420, innerWidth * 0.58)), y: Math.round(Math.max(330, innerHeight * 0.46)), source: "workspace_fallback" };
+
+    for (const fn of cleanups) {
+      try { await fn(); } catch (_) {}
+    }
+    if (allowSyntheticDropFallback && document.querySelector("flow-project-page")) {
+      const dropRes = tryUploadFilesViaSyntheticFlowDrop(files);
+      if (dropRes.ok) return dropRes;
+      return { ok: false, error: `页面未找到文件上传控件且同步拖放失败: ${dropRes.error || ""}` };
+    }
+    return { ok: false, error: "页面未找到可用的文件上传控件 (<input type='file'>)" };
   }
 
-  // 上传期间必须隐藏插件的全屏遮罩，否则原生拖放会落在插件面板上而不是 Flow 页面
+  // 定位 Flow 安全且不受顶栏/提示框/侧边栏遮挡的拖放坐标（确保 elementFromPoint 命中 flow-project-page 内的 HTMLElement）
+  function findFlowDropPoint() {
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const clampPt = (x, y) => ({
+      x: Math.max(16, Math.min(vw - 16, Math.round(x))),
+      y: Math.max(16, Math.min(vh - 16, Math.round(y)))
+    });
+
+    const isSafeFlowTarget = (x, y) => {
+      if (typeof document.elementFromPoint !== "function") return true;
+      const el = document.elementFromPoint(x, y);
+      if (!el) return false;
+      if (typeof HTMLElement !== "undefined" && !(el instanceof HTMLElement)) return false;
+      if (el.closest("#flow-batch-overlay, #flow-batch-panel, #flow-import-dialog, #flow-alarm-dialog, #flow-batch-fab, flow-prompt-box, flow-tile-view-header, mat-sidenav")) {
+        return false;
+      }
+      return !document.querySelector("flow-project-page") || !!el.closest("flow-project-page");
+    };
+
+    const gridEl = document.querySelector(
+      "flow-project-page .grid-area-wrapper, flow-project-page .page-container, flow-project-page cdk-virtual-scroll-viewport, flow-project-page"
+    );
+    if (gridEl) {
+      const r = gridEl.getBoundingClientRect();
+      if (r.width > 40 && r.height > 40) {
+        let leftBound = Math.max(16, r.left + 16);
+        let rightBound = Math.min(vw - 16, r.right - 16);
+        let topBound = Math.max(16, r.top + 16);
+        let bottomBound = Math.min(vh - 16, r.bottom - 16);
+
+        const hdrEl = document.querySelector("flow-tile-view-header header, flow-tile-view-header");
+        if (hdrEl) {
+          const hr = hdrEl.getBoundingClientRect();
+          if (hr.height > 0 && hr.top < vh * 0.5) topBound = Math.max(topBound, hr.bottom + 16);
+        }
+        const promptEl = document.querySelector("flow-prompt-box, .prompt-box-container");
+        if (promptEl) {
+          const pr = promptEl.getBoundingClientRect();
+          if (pr.height > 0 && pr.top > topBound + 40) bottomBound = Math.min(bottomBound, pr.top - 20);
+        }
+        const sidenavEl = document.querySelector("mat-sidenav");
+        if (sidenavEl && sidenavEl.offsetParent !== null) {
+          const sr = sidenavEl.getBoundingClientRect();
+          if (sr.width > 20 && sr.right < vw * 0.55) leftBound = Math.max(leftBound, sr.right + 16);
+        }
+
+        if (rightBound > leftBound + 20 && bottomBound > topBound + 20) {
+          const w = rightBound - leftBound;
+          const h = bottomBound - topBound;
+          const candidates = [
+            clampPt(leftBound + w * 0.5, topBound + h * 0.45),
+            clampPt(leftBound + w * 0.5, topBound + h * 0.30),
+            clampPt(leftBound + w * 0.25, topBound + h * 0.45),
+            clampPt(leftBound + w * 0.75, topBound + h * 0.45),
+            clampPt(leftBound + w * 0.5, topBound + Math.min(48, h * 0.25))
+          ];
+          for (const c of candidates) {
+            if (isSafeFlowTarget(c.x, c.y)) {
+              return { x: c.x, y: c.y, source: "flow_safe_area" };
+            }
+          }
+          return { ...candidates[0], source: "flow_safe_area_fallback" };
+        }
+      }
+    }
+
+    const fb = clampPt(vw * 0.5, vh * 0.32);
+    return { ...fb, source: "workspace_fallback" };
+  }
+
+  // 上传期间必须隐藏插件的全屏遮罩与面板，否则原生拖放会落在插件面板上而不是 Flow 页面
   function setOverlayHiddenForUpload(hidden) {
-    const ids = ["flow-batch-overlay", "flow-import-dialog", "flow-batch-fab"];
+    const ids = ["flow-batch-overlay", "flow-batch-panel", "flow-import-dialog", "flow-batch-fab"];
     ids.forEach(id => {
       const el = document.getElementById(id);
       if (!el) return;
       if (hidden) {
         el.dataset.uploadPrevVisibility = el.style.getPropertyValue("visibility") || "";
+        el.dataset.uploadPrevPointerEvents = el.style.getPropertyValue("pointer-events") || "";
         el.style.setProperty("visibility", "hidden", "important");
         el.style.setProperty("pointer-events", "none", "important");
       } else {
-        const prev = el.dataset.uploadPrevVisibility;
-        if (prev) el.style.setProperty("visibility", prev, "important"); else el.style.removeProperty("visibility");
-        el.style.setProperty("pointer-events", "auto", "important");
+        const prevVis = el.dataset.uploadPrevVisibility;
+        const prevPe = el.dataset.uploadPrevPointerEvents;
+        if (prevVis) el.style.setProperty("visibility", prevVis, "important"); else el.style.removeProperty("visibility");
+        if (prevPe) el.style.setProperty("pointer-events", prevPe, "important"); else el.style.removeProperty("pointer-events");
         delete el.dataset.uploadPrevVisibility;
+        delete el.dataset.uploadPrevPointerEvents;
       }
     });
   }
 
+  // 短期探测：判断当前这批文件上传后，Flow 页面是否已真实响应（出现 pending-tile / 新增图片图块 / 空状态解除）
+  async function waitForFlowUploadSignal(beforeCount, beforeKeys, timeoutMs = 6500, expectedCount = 1) {
+    const start = Date.now();
+    let firstSignalAt = 0;
+    while (Date.now() - start < timeoutMs) {
+      if (isStopRequested) return false;
+      scrollFlowGridToTop();
+      const pendingTiles = document.querySelectorAll("flow-pending-tile").length;
+      const imgs = getLoadedPageImages();
+      const freshCount = beforeKeys
+        ? imgs.filter(img => !beforeKeys.has(imageStableKey(img))).length
+        : Math.max(0, imgs.length - beforeCount);
+      const hasEmptyCleared = beforeCount === 0 && !!document.querySelector("cdk-virtual-scroll-viewport.tiles-container:not(.is-empty)");
+      const hasAnySignal = pendingTiles > 0 || freshCount > 0 || imgs.length > beforeCount || hasEmptyCleared;
+
+      if (hasAnySignal) {
+        if (expectedCount <= 1 || (pendingTiles + freshCount) >= expectedCount) {
+          return true;
+        }
+        if (!firstSignalAt) firstSignalAt = Date.now();
+        if (Date.now() - firstSignalAt >= 1200) {
+          return true;
+        }
+      }
+      await delay(300);
+    }
+    return firstSignalAt > 0;
+  }
+
+  // 三级级联上传调度（优先零菜单/零 debugger 同步 DragEvent → 再试零菜单安全坐标原生拖放 → 最后才回退菜单文件控件）
+  async function uploadChunkToFlowWithVerify(chunkItemsOrPaths, beforeCount, beforeKeys, { respectRegistry = true, deadlineMs = 0 } = {}) {
+    const items = chunkItemsOrPaths.map(it => typeof it === "string" ? { path: it, name: getFilenameFromPath(it) } : it);
+    const paths = items.map(it => it.path).filter(Boolean);
+    const errors = [];
+    let anyDispatchedWithoutThrow = false;
+    let debuggerUnavailable = false;
+    let triedSyntheticDrop = false;
+
+    const remainingBudget = (capMs) => {
+      if (!deadlineMs) return capMs;
+      return Math.max(0, Math.min(capMs, deadlineMs - Date.now()));
+    };
+    const hasBudget = () => !deadlineMs || Date.now() < deadlineMs;
+
+    // 通道 1（新版 Flow 首选）：零菜单、零 debugger、抗用户鼠标打断的 <flow-project-page> 同步 DragEvent
+    // 不点击顶部「+」菜单、不触发 3s 菜单停顿、不抢占焦点，窗口被遮挡或用户点击鼠标时也能稳定直传
+    if (document.querySelector("flow-project-page") && items.length && hasBudget()) {
+      try {
+        const loadedFiles = await Promise.all(items.map(it =>
+          loadLocalImageAsFile(it.path, it.name || getFilenameFromPath(it.path), it.asset?.src || "")
+        ));
+        if (loadedFiles.length === items.length && loadedFiles.every(Boolean)) {
+          triedSyntheticDrop = true;
+          const dropRes = tryUploadFilesViaSyntheticFlowDrop(loadedFiles);
+          if (dropRes.ok) {
+            anyDispatchedWithoutThrow = true;
+            const waitMs = remainingBudget(4500);
+            if (waitMs > 0 && await waitForFlowUploadSignal(beforeCount, beforeKeys, waitMs, items.length)) {
+              console.log("[FlowUpload] ✅ 通道 1 (零菜单同步 DragEvent) 已确认 Flow 开始接收上传");
+              return { ok: true, method: dropRes.method };
+            }
+            console.warn("[FlowUpload] ⚠️ 通道 1 (同步 DragEvent) 未检测到页面响应，自动切换下一上传通道...");
+            errors.push("同步拖放未检测到页面响应");
+          } else if (dropRes?.error) {
+            errors.push(`同步拖放: ${dropRes.error}`);
+          }
+        } else {
+          errors.push("本地图片字节读取不完整，改走原生通道");
+        }
+      } catch (e1) {
+        errors.push(`通道 1 异常: ${String(e1?.message || e1)}`);
+      }
+    }
+
+    // 通道 2（零菜单兜底）：安全坐标 CDP Input.dispatchDragEvent（仍不点击「+」菜单）
+    if (!debuggerUnavailable && paths.length && hasBudget()) {
+      try {
+        setOverlayHiddenForUpload(true);
+        try {
+          if (document.querySelector(".cdk-overlay-pane:not(:empty)")) {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+            await delay(120);
+          }
+          const pt = findFlowDropPoint();
+          console.log(`[FlowUpload] 尝试通道 2 安全坐标原生拖放 (${paths.length} 张) @`, pt);
+          const dragRes = await sendToExtension("nativeFileDrag", {
+            paths,
+            x: pt.x,
+            y: pt.y,
+            force: true
+          });
+          if (dragRes && dragRes.ok !== false && !dragRes.error) {
+            anyDispatchedWithoutThrow = true;
+            const waitMs = remainingBudget(5000);
+            if (waitMs > 0 && await waitForFlowUploadSignal(beforeCount, beforeKeys, waitMs, items.length)) {
+              console.log("[FlowUpload] ✅ 通道 2 (安全坐标原生拖放) 已确认 Flow 开始接收上传");
+              return { ok: true, method: "native_file_drag" };
+            }
+            console.warn("[FlowUpload] ⚠️ 通道 2 (原生拖放) 未检测到页面响应，自动切换菜单文件控件兜底...");
+          } else {
+            if (dragRes?.code === "DEBUGGER_OCCUPIED" || dragRes?.code === "DEBUGGER_UNSUPPORTED") debuggerUnavailable = true;
+            if (dragRes?.error) errors.push(`原生拖放: ${dragRes.error}`);
+          }
+        } finally {
+          setOverlayHiddenForUpload(false);
+        }
+      } catch (e2) {
+        errors.push(`通道 2 异常: ${String(e2?.message || e2)}`);
+      }
+    }
+
+    // 通道 3（最后兜底）：Flow 顶部「添加媒体菜单 -> 上传」控件（CDP DOM.setFileInputFiles → 页面 File 字节注入）
+    if (hasBudget()) {
+      try {
+        setOverlayHiddenForUpload(true);
+        try {
+          if (!debuggerUnavailable && paths.length) {
+            const acquired = await acquireFlowPageFileInput();
+            const { fileInput, cleanup } = acquired;
+            try {
+              if (fileInput) {
+                let inpOk = false;
+                if (fileInput.multiple || paths.length === 1) {
+                  const res1 = await sendToExtension("nativeFileInputUpload", {
+                    paths,
+                    selector: `input[${FLOW_UPLOAD_INPUT_ATTR}='1']`,
+                    force: !respectRegistry
+                  });
+                  if (res1 && res1.ok !== false && !res1.error) {
+                    inpOk = true;
+                  } else {
+                    if (res1?.code === "DEBUGGER_OCCUPIED" || res1?.code === "DEBUGGER_UNSUPPORTED") debuggerUnavailable = true;
+                    errors.push(`原生控件注入: ${res1?.error || "失败"}`);
+                  }
+                } else {
+                  let allSingleOk = true;
+                  for (let pi = 0; pi < paths.length; pi++) {
+                    const p = paths[pi];
+                    const subAcq = pi === 0 ? acquired : await acquireFlowPageFileInput();
+                    if (!subAcq.fileInput) { allSingleOk = false; break; }
+                    const resSingle = await sendToExtension("nativeFileInputUpload", {
+                      paths: [p],
+                      selector: `input[${FLOW_UPLOAD_INPUT_ATTR}='1']`,
+                      force: !respectRegistry
+                    });
+                    if (pi > 0) await subAcq.cleanup();
+                    if (!resSingle || resSingle.ok === false || resSingle.error) {
+                      if (resSingle?.code === "DEBUGGER_OCCUPIED" || resSingle?.code === "DEBUGGER_UNSUPPORTED") debuggerUnavailable = true;
+                      errors.push(`原生控件单张注入: ${resSingle?.error || "失败"}`);
+                      allSingleOk = false;
+                      break;
+                    }
+                    await delay(250);
+                  }
+                  inpOk = allSingleOk;
+                }
+
+                if (inpOk) {
+                  anyDispatchedWithoutThrow = true;
+                  // 保持菜单开启直到 Flow 完成文件读取并出现上传信号，避免提前关闭菜单触发 DestroyRef (_.TR Jf) 中断后续几张图片
+                  const waitMs = remainingBudget(6500);
+                  const gotSignal = waitMs > 0 && await waitForFlowUploadSignal(beforeCount, beforeKeys, waitMs, items.length);
+                  await cleanup();
+                  if (gotSignal) {
+                    console.log("[FlowUpload] ✅ 通道 3a (菜单控件 + CDP DOM.setFileInputFiles) 已确认 Flow 开始接收上传");
+                    return { ok: true, method: "native_file_input" };
+                  }
+                  console.warn("[FlowUpload] ⚠️ 通道 3a 执行后未检测到页面响应，尝试页面字节控件注入...");
+                }
+              }
+            } finally {
+              await cleanup();
+            }
+          }
+
+          if (hasBudget()) {
+            const fbRes = await tryUploadFilesViaPageInput(items, { allowSyntheticDropFallback: !triedSyntheticDrop });
+            if (fbRes && fbRes.ok) {
+              anyDispatchedWithoutThrow = true;
+              const waitMs = remainingBudget(5500);
+              if (waitMs > 0 && await waitForFlowUploadSignal(beforeCount, beforeKeys, waitMs, items.length)) {
+                console.log(`[FlowUpload] ✅ 通道 3b (${fbRes.method}) 已确认 Flow 开始接收上传`);
+                return { ok: true, method: fbRes.method };
+              }
+            } else if (fbRes?.error) {
+              errors.push(`页面字节通道: ${fbRes.error}`);
+            }
+          }
+        } finally {
+          setOverlayHiddenForUpload(false);
+        }
+      } catch (e3) {
+        errors.push(`通道 3 异常: ${String(e3?.message || e3)}`);
+      }
+    }
+
+    if (anyDispatchedWithoutThrow) {
+      return { ok: true, method: "dispatched_unconfirmed", warning: errors.join("；") };
+    }
+    return { ok: false, error: errors.join("；") || "所有上传通道均未成功" };
+  }
+
   /**
    * 把缺失的本地图片批量上传到当前 Flow 项目，并等待素材出现在页面中。
-   * @returns {Promise<{ok:boolean, uploaded:number, missing:string[]}>}
+   * @returns {Promise<{ok:boolean, uploaded:number, missing:string[], error?:string}>}
    */
-  async function uploadLocalImagesToFlow({ rowFilter = null, silent = false, respectRegistry = true } = {}) {
+  async function uploadLocalImagesToFlow({ rowFilter = null, silent = false, respectRegistry = true, requireRegistryForLocalPath = false } = {}) {
     if (uploadInFlight) { showToast("图片正在上传中，请稍候..."); return { ok: false, uploaded: 0, missing: [] }; }
     if (!location.href.includes("/project/")) {
       showToast("请先进入具体的 Flow 项目页面再上传图片", 5000);
-      return { ok: false, uploaded: 0, missing: [] };
+      return { ok: false, uploaded: 0, missing: [], error: "未在 Flow 项目页面" };
     }
-    const pending = getTasksNeedingUpload(rowFilter, { respectRegistry });
+    const pending = getTasksNeedingUpload(rowFilter, { respectRegistry, requireRegistryForLocalPath });
     if (!pending.length) {
       if (!silent) showToast("所有任务图片都已在 Flow 中，无需上传");
       return { ok: true, uploaded: 0, missing: [] };
     }
 
     uploadInFlight = true;
+    const needKeepAwake = !(typeof isVidsPage === "function" && isVidsPage()) && !(typeof state !== "undefined" && state?.isRunning) && !(typeof batchPromise !== "undefined" && batchPromise);
+    if (needKeepAwake && typeof enableTabKeepAlive === "function") enableTabKeepAlive();
     const btn = document.getElementById("btn-upload-local");
     if (btn) btn.disabled = true;
     try {
-      showToast(`📤 正在把 ${pending.length} 张本地图片上传到 Flow...`, 4000);
-      setOverlayHiddenForUpload(true);
-      await delay(250);
+      showToast(`📤 正在把 ${pending.length} 张本地图片上传到 Flow...`, 5000);
+      scrollFlowGridToTop();
 
       const beforeImgs = getLoadedPageImages();
       const beforeKeys = snapshotImageKeys(beforeImgs);
       let droppedCount = 0;
 
-      // 1) 分批原生拖放
+      // 1) 分批级联上传（菜单原生控件 / 同步拖放 / 安全坐标原生拖放）
       for (let i = 0; i < pending.length; i += UPLOAD_BATCH_SIZE) {
         if (isStopRequested) break;
         const chunk = pending.slice(i, i + UPLOAD_BATCH_SIZE);
-        const pt = findFlowDropPoint();
-        console.log(`[FlowUpload] 拖放第 ${i / UPLOAD_BATCH_SIZE + 1} 批 ${chunk.length} 张 @`, pt, chunk.map(c => c.path));
-        const res = await sendToExtension("nativeFileDrag", { paths: chunk.map(c => c.path), x: pt.x, y: pt.y });
-        if (!res || res.ok === false || res.error) {
-          const err = res?.error || "未知错误";
-          console.error("[FlowUpload] 原生拖放失败:", err);
-          showToast(`❌ 图片上传失败：${err}\n（如提示 debugger 权限，请在扩展管理页重新加载插件）`, 8000);
-          return { ok: false, uploaded: 0, missing: pending.map(p => p.name) };
+        const curImgs = getLoadedPageImages();
+        const curKeys = snapshotImageKeys(curImgs);
+        console.log(`[FlowUpload] 开始上传第 ${i / UPLOAD_BATCH_SIZE + 1} 批 ${chunk.length} 张:`, chunk.map(c => c.path));
+        const res = await uploadChunkToFlowWithVerify(chunk, curImgs.length, curKeys, { respectRegistry });
+        if (!res || !res.ok) {
+          const combinedErr = res?.error || "未知错误";
+          console.error("[FlowUpload] 图片上传彻底失败:", combinedErr);
+          showToast(`❌ 图片上传失败：${combinedErr}`, 9000);
+          return { ok: false, uploaded: 0, missing: pending.map(p => p.name), error: combinedErr };
         }
         droppedCount += chunk.length;
         registerUploads(chunk.map(c => c.path), { state: "pending", expect: beforeImgs.length + droppedCount });
-        await delay(1500);
+        if (i + UPLOAD_BATCH_SIZE < pending.length) await delay(500);
       }
 
-      // 2) 轮询 Flow 素材网格，直到全部图片出现（按文件名 或 按新增图块数量 确认）
+      // 2) 轮询 Flow 素材网格（以图片名字为主直接匹配页面图块，避免同名图被误判漏检）
       const start = Date.now();
       let remaining = pending;
-      while (Date.now() - start < UPLOAD_CONFIRM_TIMEOUT_MS) {
+      scrollFlowGridToTop();
+      let latestPageImages = getLoadedPageImages();
+      remaining = pending.filter(p => !findStrictPageImageForAsset(p.asset, p.fallbackPath, latestPageImages));
+      while (remaining.length && Date.now() - start < UPLOAD_CONFIRM_TIMEOUT_MS) {
         if (isStopRequested) break;
-        await delay(2000);
-        const pageImages = getLoadedPageImages();
-        remaining = pending.filter(p => !findStrictPageImageForAsset(p.asset, p.fallbackPath, pageImages));
-        if (remaining.length && newTilesConfirmed(beforeKeys, beforeImgs.length, pageImages, droppedCount)) {
+        await delay(1200);
+        scrollFlowGridToTop();
+        latestPageImages = getLoadedPageImages();
+        remaining = pending.filter(p => !findStrictPageImageForAsset(p.asset, p.fallbackPath, latestPageImages));
+        if (remaining.length && mayHaveUnmountedOrUnnamedTiles(latestPageImages) && newTilesConfirmed(beforeKeys, beforeImgs.length, latestPageImages, droppedCount)) {
           console.log(`[FlowUpload] 无法按文件名确认 ${remaining.length} 张，但新出现的图块数 ≥ 拖放 ${droppedCount}，视为已全部到达`);
           remaining = [];
         }
         showToast(`📤 Flow 已接收 ${pending.length - remaining.length}/${pending.length} 张图片...`, 2200);
         if (!remaining.length) break;
       }
-      const remainingSet = new Set(remaining.map(r => r.path));
-      registerUploads(pending.filter(p => !remainingSet.has(p.path)).map(p => p.path), { state: "confirmed" });
       // 给 Flow 一点时间完成缩略图/媒体处理
-      if (!remaining.length) await delay(2500);
+      if (!remaining.length) await delay(1500);
 
-      // 3) 将任务的首帧与尾帧严格重新绑定到刚上传的素材（覆盖导入时可能的模糊误匹配）
+      // 3) 将任务的首帧与尾帧绑定到页面确认的图块，并记录 mediaKey 到登记表
+      scrollFlowGridToTop();
       const pageImages = getLoadedPageImages();
+      const freshImagesFinal = pageImages.filter(img => !beforeKeys.has(imageStableKey(img)));
+      const remainingSet = new Set(remaining.map(r => r.path));
+      pending.forEach(p => {
+        if (remainingSet.has(p.path)) return;
+        const matchedNew = findStrictPageImageForAsset(p.asset, p.fallbackPath, freshImagesFinal) ||
+                           findStrictPageImageForAsset(p.asset, p.fallbackPath, pageImages);
+        registerUploads([p.path], {
+          state: "confirmed",
+          mediaKey: matchedNew ? (matchedNew.primaryMediaKey || matchedNew.id || "") : ""
+        });
+      });
+
       state.tasks.forEach((task, idx) => {
         if (rowFilter !== null && idx !== rowFilter) return;
-        const m = findStrictPageImageForAsset(task.image, task.local_image_path || "", pageImages);
+        const m = findStrictPageImageForAsset(task.image, task.local_image_path || "", freshImagesFinal) ||
+                  findStrictPageImageForAsset(task.image, task.local_image_path || "", pageImages);
         if (m) {
+          const authTarget = getAssetUploadName(task.image, task.local_image_path || "");
           task.image = {
             ...m,
             src: m.src,
-            displayName: task.image?.displayName || m.displayName,
+            displayName: authTarget || task.image?.displayName || m.displayName,
             localImagePath: task.image?.localImagePath || task.local_image_path,
-            targetName: task.image?.targetName || getAssetUploadName(task.image, task.local_image_path || "")
+            targetName: task.image?.targetName || authTarget
           };
         }
         if (task.endImage || task.end_local_image_path) {
-          const mEnd = findStrictPageImageForAsset(task.endImage, task.end_local_image_path || "", pageImages);
+          const mEnd = findStrictPageImageForAsset(task.endImage, task.end_local_image_path || "", freshImagesFinal) ||
+                       findStrictPageImageForAsset(task.endImage, task.end_local_image_path || "", pageImages);
           if (mEnd) {
+            const authEndTarget = getAssetUploadName(task.endImage, task.end_local_image_path || "");
             task.endImage = {
               ...mEnd,
               src: mEnd.src,
-              displayName: task.endImage?.displayName || mEnd.displayName,
+              displayName: authEndTarget || task.endImage?.displayName || mEnd.displayName,
               localImagePath: task.endImage?.localImagePath || task.end_local_image_path,
-              targetName: task.endImage?.targetName || getAssetUploadName(task.endImage, task.end_local_image_path || "")
+              targetName: task.endImage?.targetName || authEndTarget
             };
+          }
+        }
+        if (Array.isArray(task.referenceImages) && task.referenceImages.length) {
+          task.referenceImages = task.referenceImages.map(refImg => {
+            const rPath = refImg?.localImagePath || refImg?.path || "";
+            const mRef = findStrictPageImageForAsset(refImg, rPath, freshImagesFinal) ||
+                         findStrictPageImageForAsset(refImg, rPath, pageImages);
+            if (!mRef) return refImg;
+            const authRefTarget = getAssetUploadName(refImg, rPath);
+            return {
+              ...mRef,
+              src: mRef.src || refImg?.src || "",
+              displayName: authRefTarget || refImg?.displayName || mRef.displayName,
+              localImagePath: rPath,
+              path: rPath,
+              targetName: refImg?.targetName || authRefTarget
+            };
+          });
+          if (task.referenceImages[0]) {
+            task.image = task.referenceImages[0];
           }
         }
       });
@@ -1582,6 +2438,9 @@
       }
       return { ok: missing.length === 0, uploaded: pending.length - missing.length, missing };
     } finally {
+      if (needKeepAwake && !(typeof state !== "undefined" && state?.isRunning) && !(typeof batchPromise !== "undefined" && batchPromise) && typeof disableTabKeepAlive === "function") {
+        disableTabKeepAlive();
+      }
       setOverlayHiddenForUpload(false);
       uploadInFlight = false;
       if (btn) btn.disabled = false;
@@ -1591,6 +2450,7 @@
 
   /**
    * 全局托管模式：按「本地绝对路径列表」上传图片，并逐张确认是否真正进入 Flow。
+   * 以图片名字为主：页面中已有同名图片时直接重新检测确认，绝不重复上传第二份。
    * @returns {Promise<{uploaded:string[], skipped:string[], failed:string[], errors:Object}>}
    */
   async function uploadPathsToFlow(paths, { timeoutMs = 60000 } = {}) {
@@ -1600,23 +2460,36 @@
     const failAll = (list, reason) => list.forEach(p => { result.failed.push(p); result.errors[p] = reason; });
 
     if (!location.href.includes("/project/")) { failAll(clean, "浏览器当前不在 Flow 项目页面"); return result; }
+    const overallDeadline = Date.now() + Math.max(10000, timeoutMs);
     for (let i = 0; uploadInFlight && i < 60; i++) await delay(500);
     if (uploadInFlight) { failAll(clean, "插件正在执行其他上传"); return result; }
 
     const nameOf = p => getFilenameFromPath(p);
-    const isPresent = (p, imgs) => imgs.some(img => isStrictImageMatch(nameOf(p), img.displayName));
+    const findMatch = (p, imgs) => imgs.find(img => isExactAssetNameMatch(nameOf(p), img.displayName) || isStrictImageMatch(nameOf(p), img.displayName)) || null;
 
     uploadInFlight = true;
+    const needKeepAwake = !(typeof isVidsPage === "function" && isVidsPage()) && !(typeof state !== "undefined" && state?.isRunning) && !(typeof batchPromise !== "undefined" && batchPromise);
+    if (needKeepAwake && typeof enableTabKeepAlive === "function") enableTabKeepAlive();
     try {
+      try { await ensureFlowAgentModeOff({ maxWaitMs: 4500, probeWaitMs: 600 }); } catch (_) {}
+      scrollFlowGridToTop();
+      await delay(220);
       let imgs = getLoadedPageImages();
       const regEntries = getProjectUploadEntries();
       const todo = [];
       result.verify = {};
       result.page_images_before = imgs.length;
       clean.forEach(p => {
-        if (isPresent(p, imgs)) { result.skipped.push(p); result.verify[p] = "name"; return; }
-        if (isRegisteredInFlow(p, imgs.length, regEntries)) {
-          console.log(`[FlowUpload] 托管上传：登记表显示本浏览器已确认上传过，跳过重复拖放: ${p}`);
+        const matchedOnPage = findMatch(p, imgs);
+        if (matchedOnPage) {
+          console.log(`[FlowUpload] 托管上传：页面已存在同名图片 "${matchedOnPage.displayName}"，重新检测确认通过，跳过重复上传: ${p}`);
+          result.skipped.push(p);
+          result.verify[p] = "name";
+          registerUploads([p], { state: "confirmed", mediaKey: matchedOnPage.primaryMediaKey || matchedOnPage.id || "" });
+          return;
+        }
+        if (mayHaveUnmountedOrUnnamedTiles(imgs) && isRegisteredInFlow(p, imgs, regEntries)) {
+          console.log(`[FlowUpload] 托管上传：登记表显示本浏览器已确认上传过本路径，跳过重复拖放: ${p}`);
           result.skipped.push(p);
           result.verify[p] = "registry";
           return;
@@ -1625,46 +2498,67 @@
       });
       if (!todo.length) return result;
 
-      setOverlayHiddenForUpload(true);
-      await delay(250);
+      scrollFlowGridToTop();
+      imgs = getLoadedPageImages();
       const beforeCount = imgs.length;
       const beforeKeys = snapshotImageKeys(imgs);
       const dispatched = [];
       for (let i = 0; i < todo.length; i += UPLOAD_BATCH_SIZE) {
+        if (isStopRequested) break;
+        if (Date.now() >= overallDeadline) {
+          result.timed_out = true;
+          failAll(todo.slice(i), "上传超时（超过 1 分钟上限）");
+          break;
+        }
         const chunk = todo.slice(i, i + UPLOAD_BATCH_SIZE);
-        const pt = findFlowDropPoint();
-        const res = await sendToExtension("nativeFileDrag", { paths: chunk, x: pt.x, y: pt.y });
-        if (!res || res.ok === false || res.error) failAll(chunk, "拖放失败：" + (res?.error || "未知错误"));
+        const curImgs = getLoadedPageImages();
+        const curKeys = snapshotImageKeys(curImgs);
+        const res = await uploadChunkToFlowWithVerify(chunk, curImgs.length, curKeys, { respectRegistry: true, deadlineMs: overallDeadline });
+        if (!res || !res.ok) failAll(chunk, "上传失败：" + (res?.error || "未知错误"));
         else {
           dispatched.push(...chunk);
           registerUploads(chunk, { state: "pending" });
         }
-        await delay(1500);
+        if (i + UPLOAD_BATCH_SIZE < todo.length) await delay(500);
       }
 
-      // 轮询确认（按文件名，或按「新出现的图块」数量兜底：部分浏览器/英文界面读不到卡片文件名）
-      const start = Date.now();
-      let waiting = dispatched.slice();
+      // 轮询确认：以图片名字为主直接匹配页面图块，并严格控制总耗时不超过 deadline
+      scrollFlowGridToTop();
+      imgs = getLoadedPageImages();
+      let waiting = dispatched.filter(p => !findMatch(p, imgs));
       let countConfirmed = false;
-      while (waiting.length && Date.now() - start < timeoutMs) {
-        await delay(2000);
+      while (waiting.length && Date.now() < overallDeadline) {
+        if (isStopRequested) break;
+        await delay(1000);
+        scrollFlowGridToTop();
         imgs = getLoadedPageImages();
-        waiting = waiting.filter(p => !isPresent(p, imgs));
-        if (waiting.length && newTilesConfirmed(beforeKeys, beforeCount, imgs, dispatched.length)) {
+        waiting = waiting.filter(p => !findMatch(p, imgs));
+        if (waiting.length && mayHaveUnmountedOrUnnamedTiles(imgs) && newTilesConfirmed(beforeKeys, beforeCount, imgs, dispatched.length)) {
           console.log(`[FlowUpload] 托管上传：新出现的图块 ≥ 拖放 ${dispatched.length}，视为已全部到达`);
           countConfirmed = true;
           break;
         }
       }
+      const freshFinal = imgs.filter(img => !beforeKeys.has(imageStableKey(img)));
       dispatched.forEach(p => {
-        if (!countConfirmed && waiting.includes(p)) { result.failed.push(p); result.errors[p] = "Flow 页面中没有出现这张图片（超时）"; }
-        else { result.uploaded.push(p); result.verify[p] = waiting.includes(p) ? "count" : "name"; }
+        if (!countConfirmed && waiting.includes(p)) {
+          result.timed_out = true;
+          result.failed.push(p);
+          result.errors[p] = "Flow 页面中没有出现这张图片（上传超时）";
+        } else {
+          result.uploaded.push(p);
+          result.verify[p] = waiting.includes(p) ? "count" : "name";
+          const mNew = findMatch(p, freshFinal) || findMatch(p, imgs);
+          registerUploads([p], { state: "confirmed", mediaKey: mNew ? (mNew.primaryMediaKey || mNew.id || "") : "" });
+        }
       });
       result.page_images_after = imgs.length;
-      registerUploads(result.uploaded, { state: "confirmed" });
-      if (result.uploaded.length) await delay(2000);
+      if (result.uploaded.length) await delay(500);
       return result;
     } finally {
+      if (needKeepAwake && !(typeof state !== "undefined" && state?.isRunning) && !(typeof batchPromise !== "undefined" && batchPromise) && typeof disableTabKeepAlive === "function") {
+        disableTabKeepAlive();
+      }
       setOverlayHiddenForUpload(false);
       uploadInFlight = false;
     }
@@ -1709,10 +2603,18 @@
       return;
     }
 
+    const hadNoPendingBefore = !state.tasks.some(t =>
+      getTaskPromptEntries(t).length > 0 && (!Array.isArray(t.status) || t.status.some(s => s !== "success"))
+    );
     let importCount = 0;
     try {
       importCount = importTaskList(parsedList);
     } catch (err) { alert(`导入失败：${err.message}`); return; }
+
+    if (hadNoPendingBefore || (state.currentIndex || 0) >= state.tasks.length) {
+      state.currentIndex = 0;
+      state.currentLineIndex = 0;
+    }
 
     closeImportDialog();
     renderTable();
@@ -1732,61 +2634,111 @@
     console.log("[FlowUI] 正在导入 JSON，当前页面识别到的图片列表为:", loadedImages);
     
     let importCount = 0;
+    const explicitResolutions = new Set();
 
     parsedList.forEach(item => {
       const prompt = item.prompt || item.text || "";
       const mode = item.mode || item.footageType || "VIDEO_FRAMES";
+      const isExplicitFrameMode = String(item.mode || item.footageType || "").trim().toUpperCase() === "VIDEO_FRAMES";
       const duration = item.duration;
       const downloadPath = item.download_path || item.downloadPath || "";
-      const imageName = item.image_name || item.imageName || item.displayName || item.name || "";
-      const localImagePath = item.local_image_path || item.localImagePath || item.path || "";
+      const firstFallbackImg = (!item.image_name && !item.imageName && !item.local_image_path && !item.localImagePath && Array.isArray(item.images) && item.images.length > 0)
+        ? item.images[0]
+        : null;
+      const imageName = item.image_name || item.imageName || item.displayName || item.name
+        || (typeof item.image === "string" ? item.image : "")
+        || (typeof firstFallbackImg === "string" ? getFilenameFromPath(firstFallbackImg) : (firstFallbackImg?.name || firstFallbackImg?.displayName || firstFallbackImg?.image_name || ""))
+        || "";
+      const localImagePath = item.local_image_path || item.localImagePath || item.path
+        || (typeof firstFallbackImg === "string" ? firstFallbackImg : (firstFallbackImg?.local_image_path || firstFallbackImg?.localImagePath || firstFallbackImg?.path || ""))
+        || "";
+      const hasAbsLocalPath = /^([a-zA-Z]:[\\/]|\/|\\\\)/.test(localImagePath);
       const localFileName = getFilenameFromPath(localImagePath);
       // 支持直接在 JSON 中传入网络图片或 Base64 DataURL
       const incomingSrc = item.image_data_url || item.imageDataUrl || item.image_url || item.imageUrl || item.src || item.image_src || item.base64 || item.image_base64 || item.dataUrl || "";
 
+      // 多图参考数组（仅素材模式 VIDEO_REFERENCES 使用；首尾帧模式 VIDEO_FRAMES 严格仅传首帧，不解析多图参考数组）
+      const regEntries = getProjectUploadEntries();
+      const rawRefs = isExplicitFrameMode
+        ? []
+        : (Array.isArray(item.reference_images) ? item.reference_images : (Array.isArray(item.images) ? item.images : []));
+      const parsedRefImages = [];
+      rawRefs.forEach((rf, rIdx) => {
+        const rNameRaw = typeof rf === "string"
+          ? getFilenameFromPath(rf)
+          : String(rf?.name || rf?.displayName || rf?.image_name || getFilenameFromPath(rf?.local_image_path || rf?.localImagePath || rf?.path || "") || "").trim();
+        const rPath = typeof rf === "string"
+          ? (/^([a-zA-Z]:[\\/]|\/|\\\\)/.test(rf) ? rf : "")
+          : String(rf?.local_image_path || rf?.localImagePath || rf?.path || "").trim();
+        const rSrc = (typeof rf === "object" && rf) ? (rf.src || rf.dataUrl || rf.image_data_url || "") : "";
+        const rLocalName = getFilenameFromPath(rPath);
+        if (!rNameRaw && !rPath && !rSrc) return;
+        const matchedR = (rNameRaw || rLocalName) ? findPageImageMatchForSlot(loadedImages, rPath, rNameRaw) : null;
+        const rDisplay = rNameRaw || rLocalName || (matchedR ? matchedR.displayName : `参考图_${rIdx + 1}`);
+        const regRKey = matchedR
+          ? getValidatedRegisteredMediaKey(rPath, loadedImages, regEntries)
+          : getRegisteredMediaKey(rPath, regEntries);
+        parsedRefImages.push(matchedR ? {
+          ...matchedR,
+          id: regRKey || matchedR.id,
+          primaryMediaKey: regRKey || matchedR.primaryMediaKey,
+          src: matchedR.src || rSrc,
+          displayName: rDisplay,
+          localImagePath: rPath,
+          path: rPath,
+          targetName: rNameRaw || rLocalName || ""
+        } : {
+          id: regRKey || null,
+          primaryMediaKey: regRKey || null,
+          displayName: rDisplay,
+          src: rSrc,
+          localImagePath: rPath,
+          path: rPath,
+          targetName: rNameRaw || rLocalName || ""
+        });
+      });
+
       // 尾帧图片字段（首尾帧模式）
       const endImageName = String(item.end_image_name || item.endImageName || "").trim();
       const endLocalImagePath = String(item.end_local_image_path || item.endLocalImagePath || "").trim();
+      const hasAbsEndPath = /^([a-zA-Z]:[\\/]|\/|\\\\)/.test(endLocalImagePath);
       const endLocalFileName = getFilenameFromPath(endLocalImagePath);
       const endIncomingSrc = item.end_image_data_url || item.endImageDataUrl || item.end_image_url || item.endImageUrl || "";
 
-      // 图片查找匹配逻辑：采用多维度智能图名比对 (归一化、中英文括号、序号一致性、关键词交集)
-      let matchedImg = null;
-      if (imageName || localFileName) {
-        // 先找文件名完全一致的素材，找不到再退回多维度模糊比对（防止 "1.jpg" 先模糊命中其它图）
-        matchedImg = loadedImages.find(img =>
-          (imageName && isExactAssetNameMatch(imageName, img.displayName)) ||
-          (localFileName && isExactAssetNameMatch(localFileName, img.displayName))
-        ) || loadedImages.find(img => {
-          return (imageName && isImageNameMatch(imageName, img.displayName)) ||
-                 (localFileName && isImageNameMatch(localFileName, img.displayName));
-        });
-      }
+      // 图片查找匹配逻辑：以图片名字为主，当前页面已检测到同名图片时直接精确/严格绑定；无本地路径时才允许模糊匹配
+      const matchedImg = (imageName || localFileName)
+        ? findPageImageMatchForSlot(loadedImages, localImagePath, imageName)
+        : null;
 
       console.log("[FlowUI] 匹配比对详情:", {
         输入图名: imageName,
         输入本地路径: localImagePath,
         尾帧图名: endImageName || "(无)",
         匹配目标清理: { targetName: cleanCompactName(imageName), targetLocalName: cleanCompactName(localFileName) },
-        匹配结果: matchedImg ? matchedImg.displayName : "未在页面即时找到"
+        匹配结果: matchedImg ? matchedImg.displayName : (hasAbsLocalPath ? "待校验/上传本地图片" : "未在页面即时找到")
       });
 
       const finalDisplayName = imageName || localFileName || (matchedImg ? matchedImg.displayName : "未命名素材");
+      const regMediaKey = matchedImg
+        ? getValidatedRegisteredMediaKey(localImagePath, loadedImages, regEntries)
+        : getRegisteredMediaKey(localImagePath, regEntries);
       let finalTaskImage = null;
 
       if (matchedImg) {
         finalTaskImage = {
           ...matchedImg,
+          id: regMediaKey || matchedImg.id,
+          primaryMediaKey: regMediaKey || matchedImg.primaryMediaKey,
           src: matchedImg.src || incomingSrc,
-          displayName: matchedImg.displayName || finalDisplayName,
+          // 优先保留任务真实要求的原始文件名，严禁用模糊匹配到的页面其它图名覆盖！
+          displayName: finalDisplayName,
           localImagePath: localImagePath,
-          // 任务要求的原始文件名（精确选图用；displayName 可能是页面上模糊匹配到的名称）
           targetName: imageName || localFileName || ""
         };
       } else {
         finalTaskImage = {
-          id: null,
-          primaryMediaKey: null,
+          id: regMediaKey || null,
+          primaryMediaKey: regMediaKey || null,
           displayName: finalDisplayName,
           src: incomingSrc,
           localImagePath: localImagePath,
@@ -1797,29 +2749,27 @@
       // 尾帧素材匹配与构造（仅在显式提供了尾帧信息时生成，默认绝不自动分配）
       let finalTaskEndImage = null;
       if (endImageName || endLocalImagePath || endIncomingSrc) {
-        let matchedEndImg = null;
-        if (endImageName || endLocalFileName) {
-          matchedEndImg = loadedImages.find(img =>
-            (endImageName && isExactAssetNameMatch(endImageName, img.displayName)) ||
-            (endLocalFileName && isExactAssetNameMatch(endLocalFileName, img.displayName))
-          ) || loadedImages.find(img =>
-            (endImageName && isImageNameMatch(endImageName, img.displayName)) ||
-            (endLocalFileName && isImageNameMatch(endLocalFileName, img.displayName))
-          );
-        }
+        const matchedEndImg = (endImageName || endLocalFileName)
+          ? findPageImageMatchForSlot(loadedImages, endLocalImagePath, endImageName)
+          : null;
         const finalEndDisplayName = endImageName || endLocalFileName || (matchedEndImg ? matchedEndImg.displayName : "尾帧素材");
+        const regEndMediaKey = matchedEndImg
+          ? getValidatedRegisteredMediaKey(endLocalImagePath, loadedImages, regEntries)
+          : getRegisteredMediaKey(endLocalImagePath, regEntries);
         if (matchedEndImg) {
           finalTaskEndImage = {
             ...matchedEndImg,
+            id: regEndMediaKey || matchedEndImg.id,
+            primaryMediaKey: regEndMediaKey || matchedEndImg.primaryMediaKey,
             src: matchedEndImg.src || endIncomingSrc,
-            displayName: matchedEndImg.displayName || finalEndDisplayName,
+            displayName: finalEndDisplayName,
             localImagePath: endLocalImagePath,
             targetName: endImageName || endLocalFileName || ""
           };
         } else {
           finalTaskEndImage = {
-            id: null,
-            primaryMediaKey: null,
+            id: regEndMediaKey || null,
+            primaryMediaKey: regEndMediaKey || null,
             displayName: finalEndDisplayName,
             src: endIncomingSrc,
             localImagePath: endLocalImagePath,
@@ -1828,13 +2778,29 @@
         }
       }
 
-      // 只要存在尾帧，生成模式必须强制为 VIDEO_FRAMES（帧模式）
-      const effectiveMode = finalTaskEndImage ? "VIDEO_FRAMES" : mode;
+      // 语音配置（Google Flow 素材模式 VIDEO_REFERENCES 支持在添图后从「语音」标签搜索并添加语音）
+      const voiceName = String(item.voice_name || item.voiceName || item.voice || "").trim();
+      const voiceStyle = String(item.voice_style || item.voiceStyle || item.voice_performance || "").trim();
+
+      // 只要存在尾帧，生成模式必须强制为 VIDEO_FRAMES（帧模式）；
+      // 若指定了语音且未显式强制 VIDEO_FRAMES，自动使用 VIDEO_REFERENCES（素材模式）；
+      // 若传入多张参考图则优先素材模式 VIDEO_REFERENCES
+      const effectiveMode = finalTaskEndImage
+        ? "VIDEO_FRAMES"
+        : (voiceName && !isExplicitFrameMode
+            ? "VIDEO_REFERENCES"
+            : (parsedRefImages.length >= 2 && !item.mode && !item.footageType ? "VIDEO_REFERENCES" : mode));
+
+      if ((!imageName && !localImagePath && !incomingSrc) && parsedRefImages.length > 0) {
+        finalTaskImage = parsedRefImages[0];
+      }
+      // 严禁按换行符拆分多任务：一条任务始终只对应 1 个任务，不再因描述词/预设/运镜含换行符而裂变为多个任务
+      const singlePromptFlag = true;
 
       // 关键！状态一律初始化为 pending 就绪态，绝不导入时判为 failed 错误！
-      const linesCount = splitTextToLines(prompt).length || 1;
-      const statusList = new Array(linesCount).fill("pending");
-      const messageList = new Array(linesCount).fill("等待批量调度");
+      const linesCount = 1;
+      const statusList = ["pending"];
+      const messageList = ["等待批量调度"];
 
       // 提取 JSON 中可能指定的独立比例、分辨率、模型和间隔时间 (具备智能归一化与规则同步)
       const rawAspect = item.aspect_ratio || item.aspectRatio || "";
@@ -1847,23 +2813,37 @@
         taskAspect = "ASPECT_RATIO_16_9";
       }
 
-      const rawRes = item.resolution || item.video_resolution || "";
-      let taskRes = state.settings.resolution;
-      if (String(rawRes).includes("360")) taskRes = "VIDEO_RESOLUTION_360P";
-      else if (String(rawRes).includes("1080")) taskRes = "VIDEO_RESOLUTION_1080P";
-      else if (String(rawRes).includes("720")) taskRes = "VIDEO_RESOLUTION_720P";
+      const rawRes = item.resolution || item.video_resolution || item._resolution_label || "";
+      let taskRes = state.settings.resolution || "VIDEO_RESOLUTION_720P";
+      if (String(rawRes).includes("360")) {
+        taskRes = "VIDEO_RESOLUTION_360P";
+        explicitResolutions.add(taskRes);
+      } else if (String(rawRes).includes("1080")) {
+        taskRes = "VIDEO_RESOLUTION_1080P";
+        explicitResolutions.add(taskRes);
+      } else if (String(rawRes).includes("720")) {
+        taskRes = "VIDEO_RESOLUTION_720P";
+        explicitResolutions.add(taskRes);
+      }
 
       const rawModel = String(item.model || item.video_model || "").trim().toLowerCase();
-      let taskModel = state.settings.videoModel || "omni_1_1_flash";
+      let taskModel = state.settings.videoModel || "omni_1_2_flash";
       if (rawModel) {
-        if (rawModel.includes("omni") || rawModel.includes("flash")) {
-          taskModel = "omni_1_1_flash";
-        } else if (rawModel.includes("low_priority") || rawModel.includes("lower priority") || rawModel.includes("lowpriority") || rawModel.includes("低优先级") || rawModel.includes("低優先順序")) {
+        if (
+          rawModel.includes("omni") ||
+          rawModel.includes("flash")
+        ) {
+          taskModel = "omni_1_2_flash";
+        } else if (
+          /low[\s\-_]*priority|lower[\s\-_]*priority|no[\s\-_]*watermark|低优先级|低優先|无水印|無水印/i.test(rawModel)
+        ) {
           taskModel = "veo_3_1_lite_low_priority";
         } else if (rawModel.includes("quality")) {
           taskModel = "veo_3_1_quality";
         } else if (rawModel.includes("fast")) {
           taskModel = "veo_3_1_fast";
+        } else if (rawModel.includes("lite") && (rawModel.includes("ultra") || rawModel.includes("5pt") || rawModel.includes("5积分"))) {
+          taskModel = "veo_3_1_lite_ultra";
         } else if (rawModel.includes("lite")) {
           taskModel = "veo_3_1_lite";
         } else if (rawModel.includes("veo_2") || rawModel.includes("veo2") || rawModel === "veo 2") {
@@ -1883,21 +2863,46 @@
         }
       }
 
+      const rawUseFixed = item.use_fixed_wait ?? item.useFixedWait;
+      const rawFixedSec = item.fixed_wait_interval ?? item.fixedWaitInterval;
+      let taskUseFixedWait = null;
+      let taskFixedWaitSec = null;
+      if (typeof rawUseFixed === "boolean") {
+        taskUseFixedWait = rawUseFixed;
+        state.settings.useFixedWait = rawUseFixed;
+      }
+      if (rawFixedSec !== undefined && rawFixedSec !== null && rawFixedSec !== "") {
+        const parsedFw = Number(rawFixedSec);
+        if (Number.isFinite(parsedFw) && parsedFw >= 1) {
+          taskFixedWaitSec = Math.min(600, Math.round(parsedFw));
+          state.settings.fixedWaitInterval = taskFixedWaitSec;
+        }
+      }
+
       // 同步软件规则设置的默认参数到插件面板
       if (rawAspect) state.settings.aspectRatio = taskAspect;
       if (rawModel) state.settings.videoModel = taskModel;
       if (finalTaskEndImage) state.settings.footageType = "VIDEO_FRAMES";
+      else if (voiceName && !isExplicitFrameMode) state.settings.footageType = "VIDEO_REFERENCES";
       else if (item.mode || item.footageType) state.settings.footageType = mode;
+
+      const rawMaxSub = Number(item.max_submit_attempts ?? item.maxSubmitAttempts);
+      const maxSubmitAttempts = (Number.isFinite(rawMaxSub) && rawMaxSub >= 1) ? Math.floor(rawMaxSub) : 2;
 
       state.tasks.push({
         image: finalTaskImage,
-        local_image_path: localImagePath,
+        local_image_path: localImagePath || (parsedRefImages[0]?.localImagePath || ""),
+        referenceImages: parsedRefImages,
         endImage: finalTaskEndImage,
         end_local_image_path: endLocalImagePath,
+        voiceName: voiceName,
+        voiceStyle: voiceStyle,
         text: prompt,
+        single_prompt: singlePromptFlag,
         preset: "无模版(直接填入)",
         footageType: effectiveMode,
         count: item.count || 1,
+        maxSubmitAttempts: maxSubmitAttempts,
         status: statusList,
         message: messageList,
         downloaded: new Array(linesCount).fill(false),
@@ -1907,6 +2912,10 @@
         resolution: taskRes,
         videoModel: taskModel,
         interval: taskInterval,
+        useFixedWait: taskUseFixedWait,
+        fixedWaitInterval: taskFixedWaitSec,
+        task_id: String(item.task_id || item.taskId || ""),
+        target_video_path: String(item.target_video_path || item.targetVideoPath || ""),
         project_id: item.project_id || item.projectId || "",
         project_short: item.project_short || item.projectShort || "",
         segment_index: item.segment_index ?? item.segmentIndex ?? item.index ?? null,
@@ -1916,6 +2925,11 @@
       importCount++;
     });
 
+    // 若本次导入全部任务统一指定了同一个分辨率，同步更新全局设置下拉框（混合批次保持每行各自 resolution 独立）
+    if (explicitResolutions.size === 1) {
+      state.settings.resolution = Array.from(explicitResolutions)[0];
+    }
+
     // 同步更新设置抽屉 DOM 控件显示
     const syncDomVal = (id, val) => {
       const el = document.getElementById(id);
@@ -1923,7 +2937,15 @@
     };
     syncDomVal("cfg-interval", state.settings.interval);
     syncDomVal("cfg-random", state.settings.intervalRandom);
+    const fwChkSync = document.getElementById("cfg-use-fixed-wait");
+    const fwInpSync = document.getElementById("cfg-fixed-wait");
+    if (fwChkSync) fwChkSync.checked = !!state.settings.useFixedWait;
+    if (fwInpSync) {
+      fwInpSync.value = Math.max(1, Math.min(600, Number(state.settings.fixedWaitInterval) || 20));
+      fwInpSync.disabled = !state.settings.useFixedWait;
+    }
     syncDomVal("cfg-aspect", state.settings.aspectRatio);
+    syncDomVal("cfg-resolution", state.settings.resolution);
     syncDomVal("cfg-model", state.settings.videoModel);
     syncDomVal("cfg-footagetype", state.settings.footageType);
 
@@ -1970,6 +2992,7 @@
     return String(str || "")
       .replace(/&/g, "&amp;")
       .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;");
   }
@@ -2151,7 +3174,10 @@
         task.downloaded[lineIdx] = true;
         updateLineStatus(rowIndex, lineIdx, "success", `已手动下载: ${identity.videoFileName}`);
       }
-      showToast(`✅ 已手动下载并重命名: [${identity.projectShort}] #${identity.segmentNo} ➔ ${identity.videoFileName}\n📋 保存路径已复制到剪贴板`, 4500);
+      showToast(
+        `✅ 已手动下载并重命名: [${identity.projectShort}] #${identity.segmentNo} ➔ ${identity.videoFileName}\n📋 保存路径已复制到剪贴板`,
+        4500
+      );
       return true;
     }
 
@@ -2270,7 +3296,8 @@
     modal.id = "flow-manual-dl-modal";
     modal.style.cssText = "position:fixed; inset:0; z-index:2147483646; background:rgba(9,13,22,0.78); backdrop-filter:blur(6px); display:flex; align-items:center; justify-content:center; padding:20px; font-family:var(--flow-font-body, system-ui, sans-serif);";
 
-    const fullPathDisplay = identity.fullSavePath || `Flow/${identity.projectFull}/${identity.videoFileName}`;
+    const relPathDisplay = resolveDownloadPath(task?.download_path, { image: task?.image, rowIndex, lineIndex: lineIdx, projectName: task?.project_name || identity.projectFull });
+    const fullPathDisplay = `<浏览器默认下载路径>/${relPathDisplay}`;
     const cardsHtml = pageVideos.length > 0 ? pageVideos.map((item, idx) => `
       <div style="display:flex; align-items:center; gap:12px; padding:10px 12px; border-radius:8px; background:${item.isMatched ? 'rgba(16,185,129,0.14)' : 'rgba(30,41,59,0.75)'}; border:1px solid ${item.isMatched ? '#10b981' : 'rgba(148,163,184,0.22)'};">
         <div style="width:64px; height:84px; border-radius:6px; overflow:hidden; background:#0f172a; flex-shrink:0; display:flex; align-items:center; justify-content:center; border:1px solid rgba(255,255,255,0.1);">
@@ -2412,47 +3439,44 @@
     if (!tbody) return;
     tbody.replaceChildren();
 
-    // 自动对任务列表中没有预览图的任务（含首帧与尾帧）尝试结合页面图片进行关联补全
+    // 自动对任务列表中没有预览图的任务（含首帧与尾帧）以文件名优先结合页面图片进行关联补全
     const pageImages = getLoadedPageImages();
     if (pageImages.length > 0) {
+      const regEntries = getProjectUploadEntries();
       state.tasks.forEach(task => {
         if (!task.image?.src) {
-          const taskName = task.image?.displayName || "";
-          const localName = getFilenameFromPath(task.image?.localImagePath || task.local_image_path);
-          const matched = pageImages.find(img =>
-            (taskName && isExactAssetNameMatch(taskName, img.displayName)) ||
-            (localName && isExactAssetNameMatch(localName, img.displayName))
-          ) || pageImages.find(img => 
-            (taskName && isImageNameMatch(taskName, img.displayName)) || 
-            (localName && isImageNameMatch(localName, img.displayName))
-          );
+          const localPath = task.image?.localImagePath || task.local_image_path || "";
+          const taskName = task.image?.targetName || task.image?.displayName || "";
+          const localName = getFilenameFromPath(localPath);
+          const matched = findPageImageMatchForSlot(pageImages, localPath, taskName);
           if (matched) {
+            const validRegKey = getValidatedRegisteredMediaKey(localPath, pageImages, regEntries);
             task.image = {
               ...matched,
+              id: validRegKey || matched.id,
+              primaryMediaKey: validRegKey || matched.primaryMediaKey,
               src: matched.src,
-              displayName: task.image?.displayName || matched.displayName,
-              localImagePath: task.image?.localImagePath || task.local_image_path,
-              targetName: task.image?.targetName || taskName || localName || ""
+              displayName: localName || task.image?.displayName || matched.displayName,
+              localImagePath: localPath,
+              targetName: task.image?.targetName || localName || taskName || ""
             };
           }
         }
         if (task.endImage && !task.endImage.src) {
-          const endName = task.endImage.displayName || "";
-          const endLocalName = getFilenameFromPath(task.endImage.localImagePath || task.end_local_image_path);
-          const matchedEnd = pageImages.find(img =>
-            (endName && isExactAssetNameMatch(endName, img.displayName)) ||
-            (endLocalName && isExactAssetNameMatch(endLocalName, img.displayName))
-          ) || pageImages.find(img =>
-            (endName && isImageNameMatch(endName, img.displayName)) ||
-            (endLocalName && isImageNameMatch(endLocalName, img.displayName))
-          );
+          const endLocalPath = task.endImage.localImagePath || task.end_local_image_path || "";
+          const endName = task.endImage.targetName || task.endImage.displayName || "";
+          const endLocalName = getFilenameFromPath(endLocalPath);
+          const matchedEnd = findPageImageMatchForSlot(pageImages, endLocalPath, endName);
           if (matchedEnd) {
+            const validRegEndKey = getValidatedRegisteredMediaKey(endLocalPath, pageImages, regEntries);
             task.endImage = {
               ...matchedEnd,
+              id: validRegEndKey || matchedEnd.id,
+              primaryMediaKey: validRegEndKey || matchedEnd.primaryMediaKey,
               src: matchedEnd.src,
-              displayName: task.endImage.displayName || matchedEnd.displayName,
-              localImagePath: task.endImage.localImagePath || task.end_local_image_path,
-              targetName: task.endImage.targetName || endName || endLocalName || ""
+              displayName: endLocalName || task.endImage.displayName || matchedEnd.displayName,
+              localImagePath: endLocalPath,
+              targetName: task.endImage.targetName || endLocalName || endName || ""
             };
           }
         }
@@ -2476,24 +3500,22 @@
 
       // 0. 任务序号 / 所属项目简称列 (显示 01_用户名称前10字符 + 软件中的具体任务序号如 #08 / 08.mp4)
       const seqTd = document.createElement("td");
-      seqTd.style.width = "145px";
       seqTd.style.textAlign = "center";
       seqTd.style.verticalAlign = "middle";
       const fullTooltip = `所属项目: ${identity.projectFull}\n软件任务序号: #${identity.segmentNo} (${identity.videoFileName})${identity.batchNo ? `\n所属批次: 第 ${identity.batchNo} 批` : ""}\n首帧图片: ${task.image?.displayName || "无"}${task.endImage ? `\n尾帧图片: ${task.endImage.displayName || "无"}` : ""}\n保存位置: ${identity.fullSavePath || "默认下载目录"}\n(点击可复制完整保存路径)`;
       setSafeHTML(seqTd, `
-        <div class="cell-seq-project-box" title="${escapeHtmlAttr(fullTooltip)}" style="display:flex; flex-direction:column; align-items:center; gap:4px; padding:4px 2px; cursor:pointer; user-select:none;">
-          <div style="display:flex; align-items:center; justify-content:center; gap:4px; flex-wrap:wrap;">
-            <span style="background:linear-gradient(135deg, #8b5cf6, #6366f1); color:#fff; font-weight:800; font-size:12px; padding:2px 7px; border-radius:5px; letter-spacing:0.3px; box-shadow:0 2px 6px rgba(139,92,246,0.35);">
-              序号 #${escapeHtmlAttr(identity.segmentNo)}
+        <div class="cell-seq-project-box" title="${escapeHtmlAttr(fullTooltip)}" style="display:flex; flex-direction:column; align-items:center; gap:3px; padding:2px 1px; cursor:pointer; user-select:none;">
+          <div style="display:flex; align-items:center; justify-content:center; gap:3px; flex-wrap:wrap;">
+            <span style="background:linear-gradient(135deg, #8b5cf6, #6366f1); color:#fff; font-weight:800; font-size:10px; padding:1px 5px; border-radius:4px; box-shadow:0 2px 5px rgba(139,92,246,0.3);">
+              #${escapeHtmlAttr(identity.segmentNo)}
             </span>
-            ${identity.batchNo ? `<span style="background:rgba(56,189,248,0.16); border:1px solid rgba(56,189,248,0.4); color:#38bdf8; font-size:10px; font-weight:700; padding:1px 5px; border-radius:4px;">第${identity.batchNo}批</span>` : ""}
+            ${identity.batchNo ? `<span style="background:rgba(56,189,248,0.16); border:1px solid rgba(56,189,248,0.4); color:#38bdf8; font-size:9px; font-weight:700; padding:1px 4px; border-radius:3px;">批${identity.batchNo}</span>` : ""}
           </div>
-          <div style="font-size:11px; font-weight:700; color:#e2e8f0; max-width:136px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtmlAttr(identity.projectFull)}">
+          <div style="font-size:10px; font-weight:600; color:#e2e8f0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtmlAttr(identity.projectFull)}">
             ${escapeHtmlAttr(identity.projectShort)}
           </div>
-          <div style="font-size:10px; color:#94a3b8; background:rgba(30,41,59,0.75); border:1px solid rgba(148,163,184,0.2); padding:1px 6px; border-radius:4px; display:inline-flex; align-items:center; gap:3px;">
-            <span>🎬 ${escapeHtmlAttr(identity.videoFileName)}</span>
-            <span style="color:#38bdf8;">📋</span>
+          <div style="font-size:9px; color:#94a3b8; background:rgba(30,41,59,0.75); border:1px solid rgba(148,163,184,0.2); padding:1px 4px; border-radius:3px; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+            ${escapeHtmlAttr(identity.videoFileName)}
           </div>
         </div>
       `);
@@ -2511,7 +3533,6 @@
       
       // 1. 图片预览与名称展示列（支持单图 & 首尾帧上下双槽展示）
       const imgTd = document.createElement("td");
-      imgTd.style.width = "120px";
       imgTd.style.textAlign = "center";
       
       const imgPreviewSrc = task.image?.src || (task.image?.primaryMediaKey?.startsWith("http") ? task.image.primaryMediaKey : "");
@@ -2584,12 +3605,26 @@
         const endSlotEl = imgTd.querySelector(".slot-end");
         if (startSlotEl) startSlotEl.addEventListener("click", () => pickLocalImageForSlot("start"));
         if (endSlotEl) endSlotEl.addEventListener("click", () => pickLocalImageForSlot("end"));
+      } else if (Array.isArray(task.referenceImages) && task.referenceImages.length > 1) {
+        const refCnt = task.referenceImages.length;
+        const refNamesTitle = task.referenceImages.map((rf, i) => `#${i + 1} ${rf.displayName || rf.targetName || getFilenameFromPath(rf.localImagePath || "")}`).join("\n");
+        setSafeHTML(imgTd, `
+          <div class="cell-image-container" title="${escapeHtmlAttr(refNamesTitle)}" data-row="${rowIndex}">
+            <div class="cell-image-box ${imgPreviewSrc ? "has-image" : "no-image"}">
+              ${imgPreviewSrc
+                ? `<img class="cell-image-preview" src="${escapeHtmlAttr(imgPreviewSrc)}" alt="参考图" />`
+                : `<span style="font-size:16px;">🖼️</span>`}
+              <span style="position:absolute; right:3px; bottom:3px; background:rgba(13,148,136,0.92); color:#fff; font-size:10px; font-weight:700; padding:1px 5px; border-radius:999px;">×${refCnt}</span>
+            </div>
+            <span class="cell-image-name" title="${escapeHtmlAttr(refNamesTitle)}">参考图 ×${refCnt}</span>
+          </div>
+        `);
       } else {
         if (imgPreviewSrc) {
           setSafeHTML(imgTd, `
             <div class="cell-image-container" title="点击可更换本地图片预览" data-row="${rowIndex}">
               <div class="cell-image-box has-image">
-                <img class="cell-image-preview" src="${imgPreviewSrc}" alt="预览" />
+                <img class="cell-image-preview" src="${escapeHtmlAttr(imgPreviewSrc)}" alt="预览" />
                 <div class="cell-image-hover-mask">更换</div>
               </div>
               <span class="cell-image-name" title="${escapeHtmlAttr(taskDisplayName)}">${escapeHtmlAttr(taskDisplayName)}</span>
@@ -2622,10 +3657,11 @@
       const textarea = document.createElement("textarea");
       textarea.className = "cell-textarea";
       textarea.value = task.text;
-      textarea.placeholder = "分行输入提示词...";
+      textarea.placeholder = "输入提示词（支持换行，不再拆分为多个任务）...";
       textarea.addEventListener("change", (e) => {
         task.text = e.target.value;
-        const linesCount = splitTextToLines(task.text).length;
+        task.single_prompt = true;
+        const linesCount = getTaskPromptEntries(task).length;
         task.status = extendArray(task.status, linesCount, "pending");
         task.message = extendArray(task.message, linesCount, "");
         task.downloaded = extendArray(task.downloaded, linesCount, false);
@@ -2675,7 +3711,7 @@
       durationInput.min = "0.1";
       durationInput.step = "any";
       durationInput.className = "cell-select";
-      durationInput.style.width = "70px";
+      durationInput.style.width = "100%";
       durationInput.value = task.duration ?? "";
       durationInput.placeholder = "自动";
       durationInput.title = "按此秒数提交；当前 Flow 模型不支持时会报错";
@@ -2684,14 +3720,40 @@
         catch (err) { showToast(err.message); durationInput.value = task.duration ?? ""; }
       });
       durationTd.appendChild(durationInput);
+
+      // 每条任务独立的视频分辨率快捷切换（720p / 360p）
+      const resSelect = document.createElement("select");
+      resSelect.className = "cell-select";
+      resSelect.style.cssText = "width: 100%; margin-top: 3px; font-size: 10px;";
+      resSelect.title = "当前片段的独立视频分辨率（支持同批次内部分 720p + 部分 360p 混合执行）";
+      setSafeHTML(resSelect, `
+        <option value="VIDEO_RESOLUTION_720P">720p</option>
+        <option value="VIDEO_RESOLUTION_360P">360p</option>
+      `);
+      const normTaskRes = String(task.resolution || state.settings.resolution || "VIDEO_RESOLUTION_720P").includes("360")
+        ? "VIDEO_RESOLUTION_360P"
+        : "VIDEO_RESOLUTION_720P";
+      resSelect.value = normTaskRes;
+      if (normTaskRes === "VIDEO_RESOLUTION_360P") {
+        resSelect.style.color = "#0284c7";
+        resSelect.style.fontWeight = "700";
+      }
+      resSelect.addEventListener("change", (e) => {
+        task.resolution = e.target.value;
+        resSelect.style.color = task.resolution === "VIDEO_RESOLUTION_360P" ? "#0284c7" : "";
+        resSelect.style.fontWeight = task.resolution === "VIDEO_RESOLUTION_360P" ? "700" : "";
+        saveState();
+      });
+      durationTd.appendChild(resSelect);
       tr.appendChild(durationTd);
 
       // 5. 生成数数量列
       const countTd = document.createElement("td");
+      countTd.style.textAlign = "center";
       const countSelect = document.createElement("select");
       countSelect.className = "cell-select";
-      countSelect.style.width = "60px";
-      countSelect.style.minWidth = "60px";
+      countSelect.style.width = "100%";
+      countSelect.style.minWidth = "0";
       [1, 2, 3, 4].forEach(v => {
         const opt = document.createElement("option");
         opt.value = v;
@@ -2715,15 +3777,16 @@
       // 7. 操作列 (单项运行 + 手动下载并重命名 + 删除)
       const actionTd = document.createElement("td");
       actionTd.style.textAlign = "center";
-      actionTd.style.width = "155px";
-      actionTd.style.whiteSpace = "nowrap";
+      const actWrap = document.createElement("div");
+      actWrap.style.cssText = "display:flex; flex-wrap:wrap; justify-content:center; align-items:center; gap:3px;";
+      actionTd.appendChild(actWrap);
 
       const runBtn = document.createElement("button");
       runBtn.className = "flow-btn primary";
-      runBtn.style.cssText = "padding: 3px 7px; font-size: 11px; margin-right: 4px; border-radius: 4px; display: inline-flex; align-items: center; gap: 3px; background: #10b981; border: none; color: #fff; cursor: pointer;";
+      runBtn.style.cssText = "padding: 3px 6px; font-size: 10px; border-radius: 4px; display: inline-flex; align-items: center; gap: 2px; background: #10b981; border: none; color: #fff; cursor: pointer;";
       runBtn.title = "仅运行当前这一项任务，生成并下载完毕后即停止";
       setSafeHTML(runBtn, `
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+        <svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
         <span>单跑</span>
       `);
       runBtn.addEventListener("click", (e) => {
@@ -2734,27 +3797,27 @@
         }
         startBatch(rowIndex);
       });
-      actionTd.appendChild(runBtn);
+      actWrap.appendChild(runBtn);
 
       const manualDlBtn = document.createElement("button");
       manualDlBtn.className = "flow-btn secondary";
-      manualDlBtn.style.cssText = "padding: 3px 7px; font-size: 11px; margin-right: 4px; border-radius: 4px; display: inline-flex; align-items: center; gap: 3px; background: #3b82f6; border: none; color: #fff; cursor: pointer;";
+      manualDlBtn.style.cssText = "padding: 3px 6px; font-size: 10px; border-radius: 4px; display: inline-flex; align-items: center; gap: 2px; background: #3b82f6; border: none; color: #fff; cursor: pointer;";
       manualDlBtn.title = `手动下载并重命名为 ${identity.videoFileName} (${identity.projectShort})\n同时自动复制完整保存路径到剪贴板；按住 Shift 点击可直接打开页面视频选择列表`;
       setSafeHTML(manualDlBtn, `
-        <span>📥 手动下载</span>
+        <span>📥</span>
       `);
       manualDlBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         handleManualDownloadForTask(task, rowIndex, 0, !!e.shiftKey);
       });
-      actionTd.appendChild(manualDlBtn);
+      actWrap.appendChild(manualDlBtn);
 
       const delBtn = document.createElement("button");
       delBtn.className = "cell-btn-delete";
       delBtn.title = "单独删除此项任务配置";
       setSafeHTML(delBtn, `
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>
-        <span>删除</span>
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>
+        <span>删</span>
       `);
       delBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -2773,7 +3836,7 @@
         saveState();
         showToast(`已删除任务: ${taskName}`);
       });
-      actionTd.appendChild(delBtn);
+      actWrap.appendChild(delBtn);
       tr.appendChild(actionTd);
 
       tbody.appendChild(tr);
@@ -2785,7 +3848,7 @@
     if (!container) return;
     
     container.replaceChildren();
-    const lines = splitTextToLines(task.text);
+    const lines = getTaskPromptEntries(task);
     const identity = parseTaskIdentity(task, rowIndex);
     
     if (lines.length === 0) {
@@ -2814,10 +3877,11 @@
         badgeHtml = `<span class="status-badge failed" title="${escapeHtmlAttr(message)}">✗ 失败</span>`;
       }
 
-      const seqPrefix = lines.length > 1 ? `#${identity.segmentNo}-${lineIdx + 1}` : `#${identity.segmentNo}`;
+      const seqPrefix = `#${identity.segmentNo}`;
+      const displayPreview = String(line || "").replace(/\s+/g, " ").trim();
       const hasBoundVideo = !!(task.mediaBindings?.[lineIdx]?.schema === 2 && Array.isArray(task.mediaBindings?.[lineIdx]?.mediaIds) && task.mediaBindings[lineIdx].mediaIds.length > 0);
       setSafeHTML(lineRow, `
-        <span class="status-line-text" title="${escapeHtmlAttr(`[${identity.projectShort} ${seqPrefix}] ${message ? message + ' | ' : ''}${line}`)}">${escapeHtmlAttr(seqPrefix)}: ${escapeHtmlAttr(line)}</span>
+        <span class="status-line-text" title="${escapeHtmlAttr(`[${identity.projectShort} ${seqPrefix}] ${message ? message + ' | ' : ''}${line}`)}">${escapeHtmlAttr(seqPrefix)}: ${escapeHtmlAttr(displayPreview)}</span>
         <div class="status-line-actions">
           ${badgeHtml}
           ${status !== "pending" && status !== "generating" ? `
@@ -2852,12 +3916,31 @@
   }
 
   // ----------------------------------------------------
-  // 7. 后台防休眠保活引擎与页面遮罩清理
+  // 7. 按需后台防休眠保活引擎与页面遮罩清理
   // ----------------------------------------------------
   let keepAliveAudioCtx = null;
   let keepAliveOsc = null;
+  let keepAliveGestureHandler = null;
+  let setDomWatcherActive = () => {};
+
+  function removeKeepAliveGestureListeners() {
+    if (!keepAliveGestureHandler) return;
+    try { window.removeEventListener("pointerdown", keepAliveGestureHandler, true); } catch (_) {}
+    try { window.removeEventListener("keydown", keepAliveGestureHandler, true); } catch (_) {}
+    keepAliveGestureHandler = null;
+  }
 
   function enableTabKeepAlive() {
+    try {
+      if (typeof window.__flowSetKeepAwake === "function") window.__flowSetKeepAwake(true);
+      else window.__flowKeepAwakeActive = true;
+    } catch (_) {}
+    try { setDomWatcherActive(true); } catch (_) {}
+    try {
+      if (typeof sendToExtension === "function") {
+        sendToExtension("keepTabAwake", {}).catch(() => {});
+      }
+    } catch (_) {}
     try {
       if (!keepAliveAudioCtx) {
         const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
@@ -2865,17 +3948,27 @@
           keepAliveAudioCtx = new AudioCtxClass();
           keepAliveOsc = keepAliveAudioCtx.createOscillator();
           const gain = keepAliveAudioCtx.createGain();
-          gain.gain.value = 0.00001; // 人耳绝对静音 (几乎为 0)
+          gain.gain.value = 0.00001; // 人耳绝对静音 (几乎为 0)，作为 Web Lock + SW 不限频时钟之外的补充保活
           keepAliveOsc.connect(gain);
           gain.connect(keepAliveAudioCtx.destination);
           keepAliveOsc.start();
           if (keepAliveAudioCtx.state === "suspended") {
-            keepAliveAudioCtx.resume();
+            keepAliveAudioCtx.resume().catch(() => {});
           }
-          console.log("[FlowUI] 已激活后台防休眠引擎，Chrome 将以最高优先级持续执行后台任务！");
+          if (!keepAliveGestureHandler) {
+            keepAliveGestureHandler = () => {
+              if (keepAliveAudioCtx && keepAliveAudioCtx.state === "suspended") {
+                keepAliveAudioCtx.resume().catch(() => {});
+              }
+              removeKeepAliveGestureListeners();
+            };
+            window.addEventListener("pointerdown", keepAliveGestureHandler, { capture: true, passive: true });
+            window.addEventListener("keydown", keepAliveGestureHandler, { capture: true, passive: true });
+          }
+          console.log("[FlowUI] 已激活抗遮挡后台保活引擎（Web Lock + 后台不限频时钟 + 合并 rAF + 静默音频辅助）！");
         }
       } else if (keepAliveAudioCtx.state === "suspended") {
-        keepAliveAudioCtx.resume();
+        keepAliveAudioCtx.resume().catch(() => {});
       }
     } catch (e) {
       console.warn("[FlowUI] 启用音频防休眠提示:", e);
@@ -2884,16 +3977,22 @@
 
   function disableTabKeepAlive() {
     try {
+      if (typeof window.__flowSetKeepAwake === "function") window.__flowSetKeepAwake(false);
+      else window.__flowKeepAwakeActive = false;
+    } catch (_) {}
+    try { setDomWatcherActive(false); } catch (_) {}
+    removeKeepAliveGestureListeners();
+    try {
       if (keepAliveOsc) {
         keepAliveOsc.stop();
         keepAliveOsc.disconnect();
         keepAliveOsc = null;
       }
       if (keepAliveAudioCtx) {
-        keepAliveAudioCtx.close();
+        keepAliveAudioCtx.close().catch(() => {});
         keepAliveAudioCtx = null;
       }
-      console.log("[FlowUI] 已停用后台防休眠引擎");
+      console.log("[FlowUI] 已停用抗遮挡后台保活引擎");
     } catch (e) {}
   }
 
@@ -2935,8 +4034,8 @@
 
     const editor = document.querySelector("flow-rich-text-editor div.ProseMirror") ||
                    document.querySelector("div.ProseMirror[contenteditable='true']");
-    const promptRoot = editor?.closest("flow-prompt-box, .prompt-box-container, .prompt-box, form") ||
-                       document.querySelector("flow-prompt-box, .prompt-box-container, .prompt-box") ||
+    const promptRoot = editor?.closest("flow-prompt-box, .base-prompt-box, .prompt-box-container, .prompt-box, form") ||
+                       document.querySelector("flow-prompt-box, .base-prompt-box, .prompt-box-container, .prompt-box") ||
                        document.querySelector("flow-ingredient-bar, .prompt-ingredient-bar")?.parentElement;
     if (!promptRoot) return null;
 
@@ -3033,17 +4132,17 @@
       // 2. 检查是否仍有残留的首帧图片/素材芯片，若有则再次点击清除或移除按钮
       const ingredientBar = document.querySelector("flow-ingredient-bar.prompt-ingredient-bar, .prompt-ingredient-bar, flow-ingredient-bar");
       if (ingredientBar) {
-        const hasResidualImage = !!ingredientBar.querySelector("img, flow-tile, flow-media-tile, flow-ingredient-chip, .ingredient-chip, mat-chip");
+        const hasResidualImage = !!ingredientBar.querySelector("img, flow-tile, flow-media-tile, flow-ingredient-chip, flow-voice-ingredient-chip, .ingredient-chip, .voice-chip, mat-chip");
         if (hasResidualImage) {
           const retryClearBtn = findFlowClearPromptButton();
           if (retryClearBtn && !retryClearBtn.disabled) {
-            console.log("[FlowUI] 🧹 检测到仍有残留图片，二次点击“清除提示”按钮...");
+            console.log("[FlowUI] 🧹 检测到仍有残留图片/语音素材，二次点击“清除提示”按钮...");
             simulateRealClick(retryClearBtn);
             await delay(400);
           }
-          // 兜底：若芯片上带有独立的移除/删除小按钮（或帧槽位残留芯片），逐一点击移除
+          // 兜底：若芯片上带有独立的移除/删除小按钮（或帧槽位/参考图/语音芯片），逐一点击移除
           const chipRemoveBtns = Array.from(ingredientBar.querySelectorAll(
-            "button[aria-label*='移除'], button[aria-label*='删除'], button[aria-label*='刪除'], button[aria-label*='Remove' i], .chip-remove, .remove-button, .frame-trigger flow-image-ingredient-chip button.chip-container"
+            "button[aria-label*='移除'], button[aria-label*='删除'], button[aria-label*='刪除'], button[aria-label*='Remove' i], .chip-remove, .remove-button, flow-ingredient-chip button.chip-container, flow-voice-ingredient-chip button.chip-container, .frame-trigger flow-image-ingredient-chip button.chip-container"
           ));
           for (const rmBtn of chipRemoveBtns) {
             simulateRealClick(rmBtn);
@@ -3082,7 +4181,7 @@
         }
 
         if ((editor.textContent || "").trim().length > 0) {
-          editor.innerHTML = "<p><br></p>";
+          setSafeHTML(editor, "<p><br></p>");
         }
 
         editor.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "deleteContentBackward", data: null }));
@@ -3131,19 +4230,149 @@
   // ====================================================
   // 7.5 Google Vids 专属逐个任务自动化生成与下载引擎 (兼容简中/繁中/英文)
   // ====================================================
-  async function ensureVidsSidebarAndAnimateTab() {
-    // 1. 若存在初始模板欢迎弹窗，自动点击“生成 AI 视频片段”或按 Escape 关闭
-    const welcomeDialog = document.querySelector('#insertabletemplates-dialog-notforstyling[role="dialog"]');
-    if (welcomeDialog && welcomeDialog.offsetParent !== null && getComputedStyle(welcomeDialog).display !== "none") {
-      const videogenEntryBtn = welcomeDialog.querySelector("button.appsDocsGettingStartedEntryPointSelectionViewButton.videogen");
-      if (videogenEntryBtn) {
-        console.log("[Vids] 检测到欢迎弹窗，自动点击 [生成 AI 视频片段] 入口...");
-        simulateClick(videogenEntryBtn);
-      } else {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
-      }
-      await delay(700);
+  function isVidsModalVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const cs = getComputedStyle(el);
+    if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0.05) {
+      return false;
     }
+    const r = el.getBoundingClientRect();
+    return r.width > 120 && r.height > 120;
+  }
+
+  function findVidsWelcomeDialog() {
+    const primary = document.querySelector('#insertabletemplates-dialog-notforstyling[role="dialog"], #insertabletemplates-dialog-notforstyling');
+    if (primary && isVidsModalVisible(primary)) return primary;
+
+    const welcomeRe = /讓我們開始創作|让我们开始创作|開始創作吧|开始创作吧|Let'?s start creating|Start creating|空白影片|空白视频|Blank video/i;
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'));
+    for (const dlg of dialogs) {
+      if (dlg.closest("#flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog, #flow-batch-panel")) continue;
+      if (!isVidsModalVisible(dlg)) continue;
+      if (welcomeRe.test(dlg.innerText || dlg.textContent || "")) return dlg;
+    }
+
+    const entryBtn = document.querySelector("button.appsDocsGettingStartedEntryPointSelectionViewButton");
+    if (entryBtn) {
+      const wrap = entryBtn.closest('[role="dialog"], [aria-modal="true"], .modal-dialog');
+      if (wrap && isVidsModalVisible(wrap)) return wrap;
+      let p = entryBtn.parentElement;
+      for (let i = 0; i < 8 && p && p !== document.body; i++, p = p.parentElement) {
+        const cs = getComputedStyle(p);
+        const r = p.getBoundingClientRect();
+        if ((cs.position === "fixed" || cs.position === "absolute") && r.width >= 300 && r.height >= 200 && isVidsModalVisible(p)) {
+          return p;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findVidsWelcomeCloseButton(dlg) {
+    if (!dlg) return null;
+    const directBtns = Array.from(dlg.querySelectorAll(
+      'button[aria-label*="關閉"], button[aria-label*="关闭"], button[aria-label*="Close" i], ' +
+      '[role="button"][aria-label*="關閉"], [role="button"][aria-label*="关闭"], [role="button"][aria-label*="Close" i], ' +
+      'button[data-tooltip*="關閉"], button[data-tooltip*="关闭"], button[data-tooltip*="Close" i], ' +
+      '[role="button"][data-tooltip*="關閉"], [role="button"][data-tooltip*="关闭"], [role="button"][data-tooltip*="Close" i], ' +
+      'button[title*="關閉"], button[title*="关闭"], button[title*="Close" i], ' +
+      '[role="button"][title*="關閉"], [role="button"][title*="关闭"], [role="button"][title*="Close" i]'
+    ));
+    const dlgRect = dlg.getBoundingClientRect();
+    const excludeTxtRe = /(橫向|横向|直向|竖向|正方形|Landscape|Portrait|Square|影片|视频|video|升級|升级|upgrade|範本|范本|template)/i;
+    for (const btn of directBtns) {
+      const r = btn.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (excludeTxtRe.test((btn.innerText || btn.textContent || "").trim())) continue;
+      return btn;
+    }
+
+    // 兜底：匹配弹窗右上角的小型 X 图标按钮
+    const cornerCands = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter((btn) => {
+      const r = btn.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0 || r.width > 72 || r.height > 72) return false;
+      if (r.top > dlgRect.top + 110 || r.right < dlgRect.right - 110) return false;
+      const txt = (btn.innerText || btn.textContent || "").replace(/\s+/g, "").toLowerCase();
+      if (excludeTxtRe.test(txt)) return false;
+      return txt === "" || txt === "×" || txt === "✕" || txt === "✖" || txt === "x" || txt === "close";
+    });
+    if (cornerCands.length) {
+      cornerCands.sort((a, b) => {
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        return (ra.top - rb.top) || (rb.right - ra.right);
+      });
+      return cornerCands[0];
+    }
+    return null;
+  }
+
+  function dispatchVidsEscape(targetEl) {
+    const targets = [targetEl, document.activeElement, document.body, document].filter(Boolean);
+    for (const t of targets) {
+      try {
+        t.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+        t.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+      } catch (_) {}
+    }
+  }
+
+  async function dismissVidsWelcomeDialog(opts = {}) {
+    const maxAttempts = Math.max(1, Number(opts.maxAttempts) || 5);
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const dlg = findVidsWelcomeDialog();
+      if (!dlg) return true;
+
+      if (attempt === 0 || attempt === 1) {
+        const closeBtn = findVidsWelcomeCloseButton(dlg);
+        if (closeBtn) {
+          console.log(`[Vids] 检测到欢迎弹窗，自动点击右上角关闭(×)按钮 (第 ${attempt + 1} 次)...`);
+          simulateClick(closeBtn);
+          if (attempt === 1) {
+            try { closeBtn.click(); } catch (_) {}
+          }
+        } else {
+          dispatchVidsEscape(dlg);
+        }
+      } else if (attempt === 2) {
+        const videogenEntryBtn = dlg.querySelector("button.appsDocsGettingStartedEntryPointSelectionViewButton.videogen") ||
+          Array.from(dlg.querySelectorAll('button, [role="button"]')).find((b) =>
+            /(製作|產生|生成)\s*AI\s*(影片|视频)|Create\s*AI\s*video/i.test((b.innerText || b.textContent || "").trim())
+          );
+        if (videogenEntryBtn) {
+          console.log("[Vids] 欢迎弹窗未通过×关闭，尝试点击 [製作 AI 影片 / 生成 AI 视频] 入口...");
+          simulateClick(videogenEntryBtn);
+        } else {
+          dispatchVidsEscape(dlg);
+        }
+      } else if (attempt === 3) {
+        const blankBtn = Array.from(dlg.querySelectorAll('button, [role="button"]')).find((b) =>
+          /(空白影片|空白视频|Blank video)/i.test((b.innerText || b.textContent || "").trim()) &&
+          !/(升級|升级|upgrade|premium)/i.test((b.innerText || b.textContent || "").trim())
+        );
+        if (blankBtn) {
+          console.log("[Vids] 欢迎弹窗未关闭，尝试点击 [+ 空白影片]...");
+          simulateClick(blankBtn);
+        } else {
+          dispatchVidsEscape(dlg);
+        }
+      } else {
+        dispatchVidsEscape(dlg);
+      }
+
+      await delay(450);
+      if (!findVidsWelcomeDialog()) {
+        console.log("[Vids] ✅ 欢迎弹窗已自动关闭");
+        return true;
+      }
+    }
+    console.warn("[Vids] ⚠️ 欢迎弹窗多次尝试后仍可见，请检查页面结构或手动点击 ×");
+    return false;
+  }
+
+  async function ensureVidsSidebarAndAnimateTab() {
+    // 1. 若存在初始模板欢迎弹窗（兼容 position: fixed 及简中/繁中/英文），自动关闭
+    await dismissVidsWelcomeDialog({ maxAttempts: 5 });
 
     // 2. 确保右侧“AI 视频片段”侧边栏处于打开状态（兼容简中/繁中/英文）
     const isSidebarOpen = () => {
@@ -3152,12 +4381,20 @@
     };
 
     if (!isSidebarOpen()) {
-      const railBtn = document.getElementById("content-library-rail-video-generation-element") ||
-                      document.querySelector(
-                        '[aria-label="生成 AI 视频片段"], [aria-label="產生 AI 影片片段"], [aria-label="生成 AI 影片片段"], ' +
-                        '[aria-label*="AI 视频"], [aria-label*="AI 影片"], [aria-label*="AI video" i], ' +
-                        '[data-tooltip="AI 视频片段"], [data-tooltip="AI 影片片段"], [data-tooltip*="AI video" i]'
-                      );
+      let railBtn = document.getElementById("content-library-rail-video-generation-element") ||
+                    document.querySelector(
+                      '[aria-label="生成 AI 视频片段"], [aria-label="產生 AI 影片片段"], [aria-label="生成 AI 影片片段"], ' +
+                      '[aria-label*="AI 视频"], [aria-label*="AI 影片"], [aria-label*="AI video" i], ' +
+                      '[data-tooltip="AI 视频片段"], [data-tooltip="AI 影片片段"], [data-tooltip*="AI video" i]'
+                    );
+      if (!railBtn) {
+        railBtn = Array.from(document.querySelectorAll('button, [role="button"], [role="tab"]')).find((el) => {
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || r.left < window.innerWidth - 120) return false;
+          const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+          return /^(AI\s*影片|AI\s*视频|AI\s*video|Veo)$/i.test(t);
+        }) || null;
+      }
       if (railBtn) {
         console.log("[Vids] 正在点击右侧边栏按钮打开 [AI 视频片段] 面板...");
         simulateClick(railBtn);
@@ -3498,7 +4735,9 @@
       ? /(竖屏|豎屏|直向|直式|9:16|Portrait)/i
       : /(横屏|橫屏|横向|橫向|橫式|16:9|Landscape)/i;
     const targetAspectLabel = wantPortrait ? "竖屏/直向(9:16)" : "横屏/橫向(16:9)";
-    const targetResLabel = String(resolution || "").includes("1080") ? "1080p" : "720p";
+    const targetResLabel = String(resolution || "").includes("360")
+      ? "360p"
+      : (String(resolution || "").includes("1080") ? "1080p" : "720p");
     // Omni 1.2 起 Vids 时长滑块范围为 3 - 15 秒（旧模型为 3 - 10 秒），实际范围以页面滑块的 min/max 为准
     let targetDuration = Math.min(15, Math.max(3, Math.round(Number(duration) || 8)));
 
@@ -3671,7 +4910,7 @@
         await delay(150);
         let res = null;
         try {
-          res = await sendToExtension("nativeFileDrag", { paths: [localPath], x: pt.x, y: pt.y });
+          res = await sendToExtension("nativeFileDrag", { paths: [localPath], x: pt.x, y: pt.y, force: attempt > 0 });
         } finally {
           setOverlayHiddenForUpload(false);
         }
@@ -3688,31 +4927,29 @@
           }
         } else {
           console.warn("[Vids] 原生文件拖放返回异常:", res?.error);
+          if (res?.code === "DEBUGGER_OCCUPIED" || res?.code === "DEBUGGER_UNSUPPORTED") break;
         }
       }
     }
 
-    // 策略 2：若存在 Base64 / Blob / 网络图片 src，通过 ClipboardEvent('paste') 与 DragEvent('drop') 注入
-    if (imgSrc) {
-      try {
-        console.log("[Vids] 尝试通过剪贴板 Paste / Drop 注入图片数据...");
-        let blob = null;
-        if (imgSrc.startsWith("data:image/")) {
-          const byteString = atob(imgSrc.split(",")[1]);
-          const mimeString = imgSrc.split(",")[0].split(":")[1].split(";")[0];
-          const ab = new ArrayBuffer(byteString.length);
-          const ia = new Uint8Array(ab);
-          for (let i = 0; i < byteString.length; i++) ia[i] = byteString.charCodeAt(i);
-          blob = new Blob([ab], { type: mimeString });
-        } else {
-          const resp = await fetch(imgSrc);
-          blob = await resp.blob();
-        }
-        if (blob) {
-          const file = new File([blob], imgName, { type: blob.type || "image/png" });
+    // 策略 2：零 debugger 备用通道（通过任务内嵌 src / 桌面端 WebSocket / 后台 file:// 读取 File 后走文件控件或 Paste/Drop 注入）
+    try {
+      let file = await loadLocalImageAsFile(localPath, imgName, imgSrc);
+      if (!file && imgSrc && /^https?:\/\//i.test(imgSrc)) {
+        const resp = await fetch(imgSrc);
+        const blob = await resp.blob();
+        file = new File([blob], imgName, { type: blob.type || "image/png" });
+      }
+      if (file) {
+        console.log("[Vids] 尝试通过备用通道 (File Input / Paste / Drop) 注入图片数据...");
+        const fbRes = await tryUploadFilesViaPageInput([{
+          path: localPath || imgName,
+          name: imgName,
+          asset: { src: imgSrc }
+        }]).catch(() => null);
+        if (!fbRes || !fbRes.ok || !hasVidsUploadedImagePreview()) {
           const dt = new DataTransfer();
           dt.items.add(file);
-
           const editor = document.querySelector("div.promptTextAreaPromptRichTextInputInternal[contenteditable='true']") ||
                          document.querySelector(".promptTextAreaPromptRichTextInput");
           if (editor) {
@@ -3720,24 +4957,25 @@
             editor.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
             editor.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
           }
-          for (let w = 0; w < 12; w++) {
-            await delay(400);
-            if (hasVidsUploadedImagePreview()) {
-              console.log("[Vids] ✅ Paste/Drop 图片上传成功！");
-              await delay(500);
-              return true;
-            }
+        }
+        for (let w = 0; w < 12; w++) {
+          await delay(400);
+          if (hasVidsUploadedImagePreview()) {
+            console.log("[Vids] ✅ 备用通道图片上传成功！");
+            await delay(500);
+            return true;
           }
         }
-      } catch (e) {
-        console.warn("[Vids] Paste/Drop 注入图片失败:", e);
       }
+    } catch (e) {
+      console.warn("[Vids] 备用通道注入图片失败:", e);
     }
 
     return hasVidsUploadedImagePreview();
   }
 
   async function fillVidsPromptAndSubmit(finalPrompt) {
+    finalPrompt = String(finalPrompt || "").replace(/\r\n?/g, "\n");
     await ensureVidsPromptBoxExpanded();
     // 上传图片前确保生成设置选项面板已通过点击选项卡关闭，避免遮挡上传区域
     await dismissVidsSettingsPopover();
@@ -3763,7 +5001,7 @@
       console.warn("[Vids] execCommand 注入提示词异常:", e);
     }
 
-    if (!injected || (editor.textContent || "").trim() !== finalPrompt.trim()) {
+    if (!injected || (editor.textContent || "").replace(/\s+/g, "") !== finalPrompt.replace(/\s+/g, "")) {
       editor.textContent = finalPrompt;
     }
     editor.classList.remove("promptTextAreaPromptRichTextInputInternalIsEmpty");
@@ -3867,17 +5105,71 @@
     }
   }
 
+  const VIDS_QUOTA_EXHAUSTED_RE = new RegExp(
+    [
+      // 简体中文 (含官方精确文案: "您在 Vids 中生成视频的次数已达到限额。")
+      "在\\s*Vids\\s*中生成视频的次数已达(?:到)?(?:限额|上限)",
+      "生成视频的次数已达(?:到)?(?:限额|上限)",
+      "视频生成(?:次数|额度|配额)?已达(?:到)?(?:限额|上限)",
+      "(?:生成|创建)次数已达(?:到)?(?:限额|上限)",
+      "(?:已达(?:到)?|超出|超过)(?:了)?[^。\\n]{0,12}(?:视频生成|生成视频)?(?:限额|上限|配额|额度)",
+      "(?:视频)?(?:额度|配额|次数)已(?:用完|用尽|耗尽|满)",
+      // 繁體中文
+      "在\\s*Vids\\s*中(?:產生|生成)影片的次數已達(?:到)?(?:上限|限額)",
+      "(?:產生|生成)影片的次數已達(?:到)?(?:上限|限額)",
+      "影片(?:產生|生成)(?:次數|額度|配額)?已達(?:到)?(?:上限|限額)",
+      "(?:產生|生成|建立)次數已達(?:到)?(?:上限|限額)",
+      "(?:已達(?:到)?|超出|超過)(?:了)?[^。\\n]{0,12}(?:限額|上限|配額|額度)",
+      "(?:影片)?(?:額度|配額|次數)已(?:用完|用盡|耗盡|滿)",
+      // English
+      "reached\\s+(?:your|the)\\s+(?:video\\s+generation\\s+|monthly\\s+|daily\\s+)?limit",
+      "limit\\s+(?:for|on)\\s+(?:generating|creating)\\s+videos",
+      "video\\s+generation\\s+limit",
+      "out\\s+of\\s+(?:video\\s+)?(?:generations?|quota|credits?)",
+      "quota\\s+(?:has\\s+been\\s+)?(?:reached|exceeded|exhausted)",
+      "maximum\\s+number\\s+of\\s+videos",
+      "no\\s+(?:more\\s+)?video\\s+generations?\\s+(?:left|remaining)",
+      // 한국어 (Korean)
+      "(?:동영상|비디오)\\s*생성\\s*(?:횟수\\s*)?한도에\\s*도달",
+      "Vids에서\\s*(?:동영상|비디오)를?\\s*생성할\\s*수\\s*있는\\s*(?:횟수|한도)",
+      "생성\\s*한도에\\s*도달",
+      "한도에\\s*도달했",
+      "한도를\\s*초과했",
+      "최대\\s*(?:동영상\\s*|비디오\\s*)?생성\\s*횟수에\\s*도달",
+      "(?:동영상|비디오)?\\s*생성\\s*횟수\\s*제한에\\s*도달",
+      "할당량(?:이|을)?\\s*(?:초과|소진|모두\\s*사용)",
+      // 日本語 / Español / Português
+      "動画の?生成(?:回数)?の?上限に達しました",
+      "生成上限に達しました",
+      "alcanzado\\s+el\\s+l[ií]mite",
+      "atingiu\\s+o\\s+limite"
+    ].join("|"),
+    "i"
+  );
+
+  function isVidsQuotaExhaustedMessage(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return false;
+    return VIDS_QUOTA_EXHAUSTED_RE.test(raw);
+  }
+
   async function runVidsBatch(singleRowIndex = null) {
     state.isSuspended = false;
+    state._vidsQuotaExhaustedReason = "";
+    let vidsQuotaExhaustedReason = "";
     enableTabKeepAlive();
 
-    const validTasks = state.tasks.filter(t => splitTextToLines(t.text).length > 0);
+    const validTasks = state.tasks.filter(t => getTaskPromptEntries(t).length > 0);
     if (!validTasks.length) {
+      disableTabKeepAlive();
       alert("无可执行生成任务！(任务列表为空或提示词未填)");
       return;
     }
 
-    if (isStopRequested) return;
+    if (isStopRequested) {
+      disableTabKeepAlive();
+      return;
+    }
     state.isRunning = true;
     document.getElementById("btn-start-batch")?.style.setProperty("display", "none", "important");
     document.getElementById("btn-stop-batch")?.style.setProperty("display", "inline-flex", "important");
@@ -3891,6 +5183,31 @@
     // 1. 打开右侧 AI 视频片段侧边栏并切换到“添加动画”
     await ensureVidsSidebarAndAnimateTab();
 
+    // 防御性游标校准（与 Flow 模式对齐）：若断点索引越界、全部为新导入待跑任务、或当前索引之后已无待跑项但前面有未完成项，强制回到首个未完成行
+    if (!isSingle) {
+      const hasPendingAtOrAfter = (fromIdx) => {
+        for (let i = Math.max(0, fromIdx); i < state.tasks.length; i++) {
+          const t = state.tasks[i];
+          const entries = getTaskPromptEntries(t);
+          if (!entries.length) continue;
+          for (let j = 0; j < entries.length; j++) {
+            if (t.status?.[j] !== "success" && !(Array.isArray(t.downloaded) && t.downloaded[j])) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      const allFreshPending = state.tasks.length > 0 && state.tasks.every(t =>
+        (t.status || []).every(s => s === "pending") && !(t.downloaded || []).some(Boolean)
+      );
+      const curIdx = Number(state.currentIndex) || 0;
+      if (curIdx >= state.tasks.length || allFreshPending || (!hasPendingAtOrAfter(curIdx) && hasPendingAtOrAfter(0))) {
+        state.currentIndex = 0;
+        state.currentLineIndex = 0;
+      }
+    }
+
     const startRow = isSingle ? singleRowIndex : (state.currentIndex || 0);
     const endRow = isSingle ? (singleRowIndex + 1) : state.tasks.length;
 
@@ -3899,276 +5216,331 @@
       await saveState();
 
       const task = state.tasks[rIdx];
-      const lines = splitTextToLines(task.text);
+      const lines = getTaskPromptEntries(task);
       if (!lines.length) continue;
       if (!task.image) task.image = { displayName: `任务_${rIdx + 1}`, primaryMediaKey: "" };
 
-      for (let lIdx = state.currentLineIndex || 0; lIdx < lines.length; lIdx++) {
-        state.currentLineIndex = lIdx;
-        await saveState();
+      // 严禁按换行符拆分多任务：无论 Flow 还是 Google Vids，一条任务始终只执行 1 次完整提示词
+      state.currentLineIndex = 0;
+      const lIdx = 0;
+      await saveState();
 
-        if (isStopRequested) {
-          showToast("🎬 用户中断了 Vids 批量任务！");
-          onBatchFinished();
-          return;
-        }
+      if (isStopRequested) {
+        showToast("🎬 用户中断了 Vids 批量任务！");
+        onBatchFinished();
+        return;
+      }
 
-        if (task.status[lIdx] === "success" || (Array.isArray(task.downloaded) && task.downloaded[lIdx])) {
-          continue;
-        }
+      if (task.status[lIdx] === "success" || (Array.isArray(task.downloaded) && task.downloaded[lIdx])) {
+        continue;
+      }
 
-        const lineText = lines[lIdx];
-        const duration = normalizeDuration(task.duration, calculateDuration(lineText));
-        const preset = state.presets.find(p => p.name === task.preset);
-        const parsedPreset = parsePreset(preset?.content);
-        const finalPrompt = `${parsedPreset.before || ""}\n${lineText || ""}\n${parsedPreset.after || ""}`.trim();
+      const lineText = lines[lIdx];
+      const duration = normalizeDuration(task.duration, calculateDuration(lineText));
+      const preset = state.presets.find(p => p.name === task.preset);
+      const parsedPreset = parsePreset(preset?.content);
+      const finalPrompt = `${parsedPreset.before || ""}\n${lineText || ""}\n${parsedPreset.after || ""}`.replace(/\r\n?/g, "\n").trim();
 
-        const targetDownloadPath = resolveDownloadPath(task.download_path, {
-          image: task.image,
-          rowIndex: rIdx,
-          lineIndex: lIdx
+      const targetDownloadPath = resolveDownloadPath(task.download_path, {
+        image: task.image,
+        rowIndex: rIdx,
+        lineIndex: lIdx
+      });
+
+      updateLineStatus(rIdx, lIdx, "pending", "正在展开并清空 Vids 输入框...");
+      showToast(`🎬 [Vids ${rIdx + 1}/${state.tasks.length}] 准备任务: ${task.image?.displayName || `#${rIdx + 1}`}`, 3500);
+
+      // Step A: 确保侧边栏与“添加动画”标签页打开，点击“展开”并点击“清除”
+      await ensureVidsSidebarAndAnimateTab();
+      await expandAndClearVidsPromptBox();
+
+      // Step B: 同步生成设置 (宽高比、分辨率、时长 3-10s)
+      try {
+        await syncVidsVideoSettings({
+          aspectRatio: task.aspectRatio || state.settings.aspectRatio,
+          resolution: task.resolution || state.settings.resolution,
+          duration: duration
         });
+      } catch (settErr) {
+        console.warn("[Vids] 同步生成设置提示:", settErr);
+      }
 
-        updateLineStatus(rIdx, lIdx, "pending", "正在展开并清空 Vids 输入框...");
-        showToast(`🎬 [Vids ${rIdx + 1}/${state.tasks.length}] 准备任务: ${task.image?.displayName || `#${rIdx + 1}`}`, 3500);
-
-        // Step A: 确保侧边栏与“添加动画”标签页打开，点击“展开”并点击“清除”
-        await ensureVidsSidebarAndAnimateTab();
-        await expandAndClearVidsPromptBox();
-
-        // Step B: 同步生成设置 (宽高比、分辨率、时长 3-10s)
-        try {
-          await syncVidsVideoSettings({
-            aspectRatio: task.aspectRatio || state.settings.aspectRatio,
-            resolution: task.resolution || state.settings.resolution,
-            duration: duration
-          });
-        } catch (settErr) {
-          console.warn("[Vids] 同步生成设置提示:", settErr);
-        }
-
-        // Step C: 上传当前任务的单张图片
-        if (task.image && (task.image.localImagePath || task.local_image_path || task.image.src)) {
-          updateLineStatus(rIdx, lIdx, "pending", `正在上传图片: ${task.image.displayName || ""}...`);
-          showToast(`📤 [Vids ${rIdx + 1}/${state.tasks.length}] 正在上传图片: ${task.image.displayName || ""}`, 3500);
-          const upOk = await uploadSingleImageToVids(task);
-          if (!upOk) {
-            updateLineStatus(rIdx, lIdx, "failed", "图片上传到 Vids 失败或超时，未检测到图片预览");
-            showToast(`❌ [Vids ${rIdx + 1}/${state.tasks.length}] 图片上传失败，跳过本项`, 5000);
-            continue;
-          }
-        }
-
-        // Step D: 拍摄提交前已有视频与错误卡片快照
-        const existingGenIds = new Set(
-          Array.from(document.querySelectorAll("[data-generation-id]"))
-            .map(el => el.getAttribute("data-generation-id"))
-            .filter(Boolean)
-        );
-        const existingVideoUrls = new Set(
-          Array.from(document.querySelectorAll(".appsDocsAiGenerativeaiVideoUiSidebarWizVideogenerationthumbnailsContainer video, video"))
-            .map(v => (v.getAttribute("src") || v.currentSrc || v.src || "").trim().replace(/&amp;/g, "&"))
-            .filter(Boolean)
-        );
-        const existingFailedEls = new Set(
-          Array.from(document.querySelectorAll(".appsDocsAiGenerativeaiVideoUiSidebarWizFailedvideogenerationthumbnailContainer"))
-        );
-
-        // Step E: 输入提示词并点击“生成”
-        const submissionId = crypto.randomUUID();
-        task.taskId = task.taskId || crypto.randomUUID();
-        task.mediaBindings = task.mediaBindings || [];
-        task.downloadIds = task.downloadIds || [];
-        task.downloadIds[lIdx] = null;
-        task.videoUrls = task.videoUrls || [];
-        task.videoUrls[lIdx] = null;
-        task.mediaBindings[lIdx] = {
-          schema: 2,
-          submissionId,
-          taskId: task.taskId,
-          mediaIds: [],
-          readyIds: [],
-          downloadPath: targetDownloadPath
-        };
-        await saveState();
-
-        try {
-          updateLineStatus(rIdx, lIdx, "generating", "正在填入提示词并点击生成...");
-          await fillVidsPromptAndSubmit(finalPrompt);
-          updateLineStatus(rIdx, lIdx, "generating", "已提交到 Google Vids，等待视频生成完成...");
-          showToast(`🚀 [Vids ${rIdx + 1}/${state.tasks.length}] 已提交生成，正在等待视频渲染完成...`, 4000);
-        } catch (subErr) {
-          console.error("[Vids] 提交任务失败:", subErr);
-          updateLineStatus(rIdx, lIdx, "failed", `提交失败: ${subErr.message}`);
+      // Step C: 上传当前任务的单张图片
+      if (task.image && (task.image.localImagePath || task.local_image_path || task.image.src)) {
+        updateLineStatus(rIdx, lIdx, "pending", `正在上传图片: ${task.image.displayName || ""}...`);
+        showToast(`📤 [Vids ${rIdx + 1}/${state.tasks.length}] 正在上传图片: ${task.image.displayName || ""}`, 3500);
+        const upOk = await uploadSingleImageToVids(task);
+        if (!upOk) {
+          updateLineStatus(rIdx, lIdx, "failed", "图片上传到 Vids 失败或超时，未检测到图片预览");
+          showToast(`❌ [Vids ${rIdx + 1}/${state.tasks.length}] 图片上传失败，跳过本项`, 5000);
           continue;
         }
+      }
 
-        // Step F: 轮询等待新视频出现并下载完成
-        const maxWaitSec = Math.max(180, Number(state.settings.maxWaitTime) || 360);
-        const waitStartTime = Date.now();
-        let isTaskCompleted = false;
-        let downloadTriggered = false;
+      // Step D: 拍摄提交前已有视频与错误卡片快照
+      const existingGenIds = new Set(
+        Array.from(document.querySelectorAll("[data-generation-id]"))
+          .map(el => el.getAttribute("data-generation-id"))
+          .filter(Boolean)
+      );
+      const existingVideoUrls = new Set(
+        Array.from(document.querySelectorAll(".appsDocsAiGenerativeaiVideoUiSidebarWizVideogenerationthumbnailsContainer video, video"))
+          .map(v => (v.getAttribute("src") || v.currentSrc || v.src || "").trim().replace(/&amp;/g, "&"))
+          .filter(Boolean)
+      );
+      const existingFailedEls = new Set(
+        Array.from(document.querySelectorAll(".appsDocsAiGenerativeaiVideoUiSidebarWizFailedvideogenerationthumbnailContainer"))
+      );
+      const existingErrorMsgEls = new Set(
+        Array.from(document.querySelectorAll(".appsDocsAiGenerativeaiVideoUiSidebarWizFailedvideogenerationthumbnailErrorMessage"))
+      );
+      const existingAlertTexts = new Set(
+        Array.from(document.querySelectorAll('[role="alert"], [role="dialog"]'))
+          .filter(el => {
+            try { return el.offsetParent !== null; } catch (_) { return true; }
+          })
+          .map(el => String(el.textContent || "").trim())
+          .filter(Boolean)
+      );
 
-        while ((Date.now() - waitStartTime) / 1000 < maxWaitSec) {
-          if (isStopRequested) break;
-          const waitedSec = Math.round((Date.now() - waitStartTime) / 1000);
+      // Step E: 输入提示词并点击“生成”
+      const submissionId = crypto.randomUUID();
+      task.taskId = task.taskId || crypto.randomUUID();
+      task.mediaBindings = task.mediaBindings || [];
+      task.downloadIds = task.downloadIds || [];
+      task.downloadIds[lIdx] = null;
+      task.videoUrls = task.videoUrls || [];
+      task.videoUrls[lIdx] = null;
+      task.mediaBindings[lIdx] = {
+        schema: 2,
+        submissionId,
+        taskId: task.taskId,
+        mediaIds: [],
+        readyIds: [],
+        downloadPath: targetDownloadPath
+      };
+      await saveState();
 
-          // 1. 检查是否已有下载任务完成
-          if (task.downloadIds?.[lIdx] && !task.downloaded[lIdx]) {
-            const dlState = await sendToExtension("getDownloadStatus", { downloadId: task.downloadIds[lIdx] });
-            if (dlState?.state === "complete") {
-              task.downloaded[lIdx] = true;
-              updateLineStatus(rIdx, lIdx, "success", `自动下载成功: ${targetDownloadPath}`);
-              isTaskCompleted = true;
-              break;
-            } else if (dlState?.state === "interrupted") {
-              updateLineStatus(rIdx, lIdx, "failed", `下载中断: ${dlState.error || "未知原因"}`);
-              break;
-            }
-          }
+      try {
+        updateLineStatus(rIdx, lIdx, "generating", "正在填入提示词并点击生成...");
+        await fillVidsPromptAndSubmit(finalPrompt);
+        updateLineStatus(rIdx, lIdx, "generating", "已提交到 Google Vids，等待视频生成完成...");
+        showToast(`🚀 [Vids ${rIdx + 1}/${state.tasks.length}] 已提交生成，正在等待视频渲染完成...`, 4000);
+      } catch (subErr) {
+        console.error("[Vids] 提交任务失败:", subErr);
+        updateLineStatus(rIdx, lIdx, "failed", `提交失败: ${subErr.message}`);
+        continue;
+      }
 
-          if (task.status[lIdx] === "success" && task.downloaded?.[lIdx]) {
+      // Step F: 轮询等待新视频出现并下载完成
+      const maxWaitSec = Math.max(180, Number(state.settings.maxWaitTime) || 360);
+      const waitStartTime = Date.now();
+      let isTaskCompleted = false;
+      let downloadTriggered = false;
+
+      while ((Date.now() - waitStartTime) / 1000 < maxWaitSec) {
+        if (isStopRequested) break;
+        const waitedSec = Math.round((Date.now() - waitStartTime) / 1000);
+
+        // 1. 检查是否已有下载任务完成
+        if (task.downloadIds?.[lIdx] && !task.downloaded[lIdx]) {
+          const dlState = await sendToExtension("getDownloadStatus", { downloadId: task.downloadIds[lIdx] });
+          if (dlState?.state === "complete") {
+            task.downloaded[lIdx] = true;
+            updateLineStatus(rIdx, lIdx, "success", `自动下载成功: ${targetDownloadPath}`);
             isTaskCompleted = true;
             break;
-          }
-          if (task.status[lIdx] === "failed") {
+          } else if (dlState?.state === "interrupted") {
+            updateLineStatus(rIdx, lIdx, "failed", `下载中断: ${dlState.error || "未知原因"}`);
             break;
           }
+        }
 
-          // 2. 检查是否新增了生成失败提示卡片（如违反条款拦截）
-          if (!downloadTriggered) {
-            const currentFailedEls = Array.from(document.querySelectorAll(".appsDocsAiGenerativeaiVideoUiSidebarWizFailedvideogenerationthumbnailContainer"));
-            const newFailedEl = currentFailedEls.find(el => !existingFailedEls.has(el));
-            if (newFailedEl) {
-              const errMsgEl = newFailedEl.querySelector(".appsDocsAiGenerativeaiVideoUiSidebarWizFailedvideogenerationthumbnailErrorMessage");
-              const errMsg = (errMsgEl ? errMsgEl.textContent : newFailedEl.textContent || "视频生成被拦截或失败").trim();
-              console.warn(`[Vids] ❌ 检测到 Vids 生成失败卡片: ${errMsg}`);
-              updateLineStatus(rIdx, lIdx, "failed", `Vids 生成失败: ${errMsg}`);
-              showToast(`⚠️ [Vids ${rIdx + 1}/${state.tasks.length}] 生成失败: ${errMsg.substring(0, 45)}`, 5000);
-              break;
+        if (task.status[lIdx] === "success" && task.downloaded?.[lIdx]) {
+          isTaskCompleted = true;
+          break;
+        }
+        if (task.status[lIdx] === "failed") {
+          break;
+        }
+
+        // 2. 检查是否新增了生成失败提示卡片（如违反条款拦截 / 额度上限提示）
+        if (!downloadTriggered) {
+          let errMsg = "";
+          const currentFailedEls = Array.from(document.querySelectorAll(".appsDocsAiGenerativeaiVideoUiSidebarWizFailedvideogenerationthumbnailContainer"));
+          const newFailedEl = currentFailedEls.find(el => !existingFailedEls.has(el));
+          if (newFailedEl) {
+            const errMsgEl = newFailedEl.querySelector(".appsDocsAiGenerativeaiVideoUiSidebarWizFailedvideogenerationthumbnailErrorMessage");
+            errMsg = (errMsgEl ? errMsgEl.textContent : newFailedEl.textContent || "视频生成被拦截或失败").trim();
+          }
+          if (!errMsg) {
+            const currentErrMsgs = Array.from(document.querySelectorAll(".appsDocsAiGenerativeaiVideoUiSidebarWizFailedvideogenerationthumbnailErrorMessage"));
+            const newErrMsgEl = currentErrMsgs.find(el => !existingErrorMsgEls.has(el));
+            if (newErrMsgEl) {
+              errMsg = String(newErrMsgEl.textContent || "").trim();
             }
           }
-
-          // 3. 扫描侧边栏视频列表，寻找新生成的 <video>
-          if (!downloadTriggered) {
-            let foundVideoUrl = null;
-            let foundGenId = null;
-
-            const thumbContainers = Array.from(document.querySelectorAll(
-              ".appsDocsAiGenerativeaiVideoUiSidebarWizSuccessfulvideogenerationthumbnailVideoGenerationThumbnailWithPromptContainer[data-generation-id], " +
-              ".appsDocsAiGenerativeaiVideoUiSidebarWizVideogenerationthumbnailsContainer [data-generation-id]"
-            ));
-
-            for (const c of thumbContainers) {
-              const gId = c.getAttribute("data-generation-id") || "";
-              const v = c.querySelector("video");
-              const rawSrc = v ? (v.getAttribute("src") || v.currentSrc || v.src || "") : "";
-              const cleanSrc = rawSrc.trim().replace(/&amp;/g, "&");
-              if (cleanSrc && cleanSrc.startsWith("https://")) {
-                if ((gId && !existingGenIds.has(gId)) || !existingVideoUrls.has(cleanSrc)) {
-                  foundVideoUrl = cleanSrc;
-                  foundGenId = gId || `vids_${Date.now()}`;
-                  break;
-                }
-              }
-            }
-
-            // 兜底：直接扫描侧边栏内所有 video 标签
-            if (!foundVideoUrl) {
-              const allVideos = Array.from(document.querySelectorAll(
-                ".appsDocsAiGenerativeaiVideoUiSidebarWizVideogenerationthumbnailsContainer video, " +
-                "video.appsDocsAiGenerativeaiVideoUiSidebarWizSuccessfulvideogenerationthumbnailVideoGenerationThumbnail"
-              ));
-              for (const v of allVideos) {
-                const rawSrc = v.getAttribute("src") || v.currentSrc || v.src || "";
-                const cleanSrc = rawSrc.trim().replace(/&amp;/g, "&");
-                if (cleanSrc && cleanSrc.startsWith("https://") && !existingVideoUrls.has(cleanSrc) && !downloadedUrlsSet.has(cleanSrc)) {
-                  const parentGenId = v.closest("[data-generation-id]")?.getAttribute("data-generation-id");
-                  foundVideoUrl = cleanSrc;
-                  foundGenId = parentGenId || `vids_${Date.now()}`;
-                  break;
-                }
-              }
-            }
-
-            if (foundVideoUrl && foundGenId) {
-              console.log(`[Vids] 🎯 检测到新生成的视频! generationId=${foundGenId}, URL=${foundVideoUrl.substring(0, 100)}`);
-              downloadedUrlsSet.add(foundVideoUrl);
-              existingVideoUrls.add(foundVideoUrl);
-              existingGenIds.add(foundGenId);
-
-              const binding = task.mediaBindings[lIdx];
-              binding.mediaIds = [foundGenId];
-              binding.readyIds = [foundGenId];
-              binding.urls = { [foundGenId]: foundVideoUrl };
-              task.videoUrls[lIdx] = foundVideoUrl;
-              await saveState();
-
-              const dlRes = await sendToExtension("download", {
-                url: foundVideoUrl,
-                filename: targetDownloadPath,
-                task: {
-                  rowIndex: rIdx,
-                  lineIndex: lIdx,
-                  taskId: task.taskId,
-                  submissionId: binding.submissionId,
-                  mediaId: foundGenId,
-                  projectId: getStorageKey(),
-                  download_path: targetDownloadPath,
-                  isVids: true
-                }
-              });
-
-              if (dlRes?.success) {
-                downloadTriggered = true;
-                task.downloadIds[lIdx] = dlRes.downloadId;
-                updateLineStatus(rIdx, lIdx, "generating", `视频已生成，正在下载保存至 ${targetDownloadPath}...`);
-                showToast(`📥 [Vids ${rIdx + 1}/${state.tasks.length}] 视频生成完成，正在下载: ${targetDownloadPath}`, 3500);
-                await saveState();
-              } else {
-                updateLineStatus(rIdx, lIdx, "failed", `视频下载失败: ${dlRes?.error || "未知错误"}`);
+          if (!errMsg) {
+            const alertEls = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"]'));
+            for (const al of alertEls) {
+              try { if (al.offsetParent === null) continue; } catch (_) {}
+              const txt = String(al.textContent || "").trim();
+              if (!txt || existingAlertTexts.has(txt)) continue;
+              if (isVidsQuotaExhaustedMessage(txt)) {
+                errMsg = txt.slice(0, 180);
                 break;
               }
-            } else {
-              updateLineStatus(rIdx, lIdx, "generating", `Google Vids 正在生成视频 (${waitedSec}s)...`);
+            }
+          }
+          if (errMsg) {
+            if (isVidsQuotaExhaustedMessage(errMsg)) {
+              vidsQuotaExhaustedReason = errMsg;
+              state._vidsQuotaExhaustedReason = errMsg;
+              console.warn(`[Vids] ⛔ 检测到 Vids 额度已达上限，立即停止本账号后续所有任务: ${errMsg}`);
+              updateLineStatus(rIdx, lIdx, "failed", `[VIDS_QUOTA_EXHAUSTED] ${errMsg}`);
+              for (let k = rIdx + 1; k < endRow; k++) {
+                const kt = state.tasks[k];
+                if (!kt) continue;
+                if (kt.status?.[0] !== "success" && !(Array.isArray(kt.downloaded) && kt.downloaded[0])) {
+                  updateLineStatus(k, 0, "failed", "[VIDS_QUOTA_EXHAUSTED] 账号额度已达上限，已跳过后续生成");
+                }
+              }
+              showToast(`⛔ [Vids] 检测到视频生成次数已达上限（${errMsg.substring(0, 60)}），立即停止本账号剩余任务！`, 7000);
+              break;
+            }
+            console.warn(`[Vids] ❌ 检测到 Vids 生成失败卡片: ${errMsg}`);
+            updateLineStatus(rIdx, lIdx, "failed", `Vids 生成失败: ${errMsg}`);
+            showToast(`⚠️ [Vids ${rIdx + 1}/${state.tasks.length}] 生成失败: ${errMsg.substring(0, 45)}`, 5000);
+            break;
+          }
+        }
+
+        // 3. 扫描侧边栏视频列表，寻找新生成的 <video>
+        if (!downloadTriggered) {
+          let foundVideoUrl = null;
+          let foundGenId = null;
+
+          const thumbContainers = Array.from(document.querySelectorAll(
+            ".appsDocsAiGenerativeaiVideoUiSidebarWizSuccessfulvideogenerationthumbnailVideoGenerationThumbnailWithPromptContainer[data-generation-id], " +
+            ".appsDocsAiGenerativeaiVideoUiSidebarWizVideogenerationthumbnailsContainer [data-generation-id]"
+          ));
+
+          for (const c of thumbContainers) {
+            const gId = c.getAttribute("data-generation-id") || "";
+            const v = c.querySelector("video");
+            const rawSrc = v ? (v.getAttribute("src") || v.currentSrc || v.src || "") : "";
+            const cleanSrc = rawSrc.trim().replace(/&amp;/g, "&");
+            if (cleanSrc && cleanSrc.startsWith("https://")) {
+              if ((gId && !existingGenIds.has(gId)) || !existingVideoUrls.has(cleanSrc)) {
+                foundVideoUrl = cleanSrc;
+                foundGenId = gId || `vids_${Date.now()}`;
+                break;
+              }
             }
           }
 
-          await delay(2000);
-        }
-
-        if (!isTaskCompleted && !isStopRequested && task.status[lIdx] !== "failed") {
-          updateLineStatus(rIdx, lIdx, "failed", `Vids 生成或下载超时 (已等待 ${maxWaitSec} 秒)`);
-        }
-
-        state.currentLineIndex = 0;
-        await saveState();
-
-        if (isStopRequested) {
-          showToast("🎬 用户中断了 Vids 批量任务！");
-          onBatchFinished();
-          return;
-        }
-
-        if (isSingle) {
-          showToast(`🎬 [Vids] 单项任务 #${rIdx + 1} 执行完成！`, 4000);
-          onBatchFinished();
-          return;
-        }
-
-        // 任务间隔等待 (严格遵循软件规则设置或面板设置，支持 0 秒及任意秒数)
-        const rawInterval = (task.interval !== undefined && task.interval !== null) ? Number(task.interval) : Number(state.settings.interval);
-        const intervalSec = (Number.isFinite(rawInterval) && rawInterval >= 0) ? rawInterval : 5;
-        const intervalRand = (task.interval !== undefined && task.interval !== null) ? 0 : Math.max(0, Number(state.settings.intervalRandom) || 0);
-        const waitTime = Math.round(intervalSec + Math.random() * intervalRand);
-        if (waitTime > 0) {
-          const targetEndTime = Date.now() + waitTime * 1000;
-          while (Date.now() < targetEndTime) {
-            if (isStopRequested) break;
-            const rem = Math.max(1, Math.round((targetEndTime - Date.now()) / 1000));
-            showToast(`✅ [Vids ${rIdx + 1}/${state.tasks.length}] 已完成！${rem} 秒后自动展开清空并开始下一项...`, 1500);
-            await delay(1000);
+          // 兜底：直接扫描侧边栏内所有 video 标签
+          if (!foundVideoUrl) {
+            const allVideos = Array.from(document.querySelectorAll(
+              ".appsDocsAiGenerativeaiVideoUiSidebarWizVideogenerationthumbnailsContainer video, " +
+              "video.appsDocsAiGenerativeaiVideoUiSidebarWizSuccessfulvideogenerationthumbnailVideoGenerationThumbnail"
+            ));
+            for (const v of allVideos) {
+              const rawSrc = v.getAttribute("src") || v.currentSrc || v.src || "";
+              const cleanSrc = rawSrc.trim().replace(/&amp;/g, "&");
+              if (cleanSrc && cleanSrc.startsWith("https://") && !existingVideoUrls.has(cleanSrc) && !downloadedUrlsSet.has(cleanSrc)) {
+                const parentGenId = v.closest("[data-generation-id]")?.getAttribute("data-generation-id");
+                foundVideoUrl = cleanSrc;
+                foundGenId = parentGenId || `vids_${Date.now()}`;
+                break;
+              }
+            }
           }
+
+          if (foundVideoUrl && foundGenId) {
+            console.log(`[Vids] 🎯 检测到新生成的视频! generationId=${foundGenId}, URL=${foundVideoUrl.substring(0, 100)}`);
+            markDownloadedUrl(foundVideoUrl);
+            existingVideoUrls.add(foundVideoUrl);
+            existingGenIds.add(foundGenId);
+
+            const binding = task.mediaBindings[lIdx];
+            binding.mediaIds = [foundGenId];
+            binding.readyIds = [foundGenId];
+            binding.urls = { [foundGenId]: foundVideoUrl };
+            task.videoUrls[lIdx] = foundVideoUrl;
+            await saveState();
+
+            // 统一走浏览器原生下载：直接保存到用户浏览器设置的默认下载路径下的 Flow/<任务名>/<文件名>.mp4，不再改写跨盘绝对路径
+            const dlRes = await sendToExtension("download", {
+              url: foundVideoUrl,
+              filename: targetDownloadPath,
+              task: {
+                rowIndex: rIdx,
+                lineIndex: lIdx,
+                taskId: task.taskId,
+                submissionId: binding.submissionId,
+                mediaId: foundGenId,
+                projectId: getStorageKey(),
+                download_path: targetDownloadPath,
+                flatFilename: targetDownloadPath.split("/").pop(),
+                isVids: true
+              }
+            });
+
+            if (dlRes?.success) {
+              downloadTriggered = true;
+              task.downloadIds[lIdx] = dlRes.downloadId;
+              updateLineStatus(rIdx, lIdx, "generating", `视频已生成，正在下载保存至 ${targetDownloadPath}...`);
+              showToast(`📥 [Vids ${rIdx + 1}/${state.tasks.length}] 视频生成完成，正在下载: ${targetDownloadPath}`, 3500);
+              await saveState();
+            } else {
+              updateLineStatus(rIdx, lIdx, "failed", `视频下载失败: ${dlRes?.error || "未知错误"}`);
+              break;
+            }
+          } else {
+            updateLineStatus(rIdx, lIdx, "generating", `Google Vids 正在生成视频 (${waitedSec}s)...`);
+          }
+        }
+
+        await delay(2000);
+      }
+
+      if (!isTaskCompleted && !isStopRequested && task.status[lIdx] !== "failed") {
+        updateLineStatus(rIdx, lIdx, "failed", `Vids 生成或下载超时 (已等待 ${maxWaitSec} 秒)`);
+      }
+
+      state.currentLineIndex = 0;
+      await saveState();
+
+      if (vidsQuotaExhaustedReason) {
+        onBatchFinished();
+        return;
+      }
+
+      if (isStopRequested) {
+        showToast("🎬 用户中断了 Vids 批量任务！");
+        onBatchFinished();
+        return;
+      }
+
+      if (isSingle) {
+        showToast(`🎬 [Vids] 单项任务 #${rIdx + 1} 执行完成！`, 4000);
+        onBatchFinished();
+        return;
+      }
+
+      // 任务间隔等待 (严格遵循软件规则设置或面板设置，支持 0 秒及任意秒数)
+      const rawInterval = (task.interval !== undefined && task.interval !== null) ? Number(task.interval) : Number(state.settings.interval);
+      const intervalSec = (Number.isFinite(rawInterval) && rawInterval >= 0) ? rawInterval : 5;
+      const intervalRand = (task.interval !== undefined && task.interval !== null) ? 0 : Math.max(0, Number(state.settings.intervalRandom) || 0);
+      const waitTime = Math.round(intervalSec + Math.random() * intervalRand);
+      if (waitTime > 0) {
+        const targetEndTime = Date.now() + waitTime * 1000;
+        while (Date.now() < targetEndTime) {
+          if (isStopRequested) break;
+          const rem = Math.max(1, Math.round((targetEndTime - Date.now()) / 1000));
+          showToast(`✅ [Vids ${rIdx + 1}/${state.tasks.length}] 已完成！${rem} 秒后自动展开清空并开始下一项...`, 1500);
+          await delay(1000);
         }
       }
     }
@@ -4177,66 +5549,175 @@
     onBatchFinished();
   }
 
+  // ----------------------------------------------------
+  // Flow 失败卡片 / 错误提示快照与增量检测（单窗并发检测到失败仅确认等 5 秒即跳过，绝不卡死）
+  // ----------------------------------------------------
+  const FLOW_TILE_FAIL_HEADING_RE = /(?:^|\n)\s*(?:失败|失敗|Failed|Generation failed|Error)\s*(?:$|\n)/i;
+  const FLOW_TILE_FAIL_BODY_RE = /我们发现了一些异常活动|異常活動|不尋常的活動|unusual activity|退还本次生成的费用|退還本次生成的費用|refund(?:ed|ing)?[\s\w]*credit|无法生成|無法生成|生成失败|生成失敗|致命错误|致命錯誤|fatal error|发生错误|發生錯誤|出错了|出錯了|出现问题|出現問題|暂时无法|暫時無法|无法处理|無法處理|请求过多|請求過多|尝试次数过多|something went wrong|couldn['’]t generate|could not generate|unable to generate|cannot generate|failed to generate|generation failed|too many requests|try again later|not enough credits|insufficient credits|积分不足|點數不足|点数不足|violates?\s+(?:our|the)?\s*(?:policy|policies|guidelines|terms)|违反(?:了)?[^。\n]{0,16}政策|違反(?:了)?[^。\n]{0,16}政策/i;
+  const FLOW_TOAST_FAIL_RE = /我们发现了一些异常活动|異常活動|不尋常的活動|unusual activity|致命错误|致命錯誤|fatal error|无法生成|無法生成|生成失败|生成失敗|发生错误|發生錯誤|出错了|出錯了|出现问题|出現問題|暂时无法|暫時無法|请求过多|請求過多|尝试次数过多|something went wrong|couldn['’]t generate|could not generate|unable to generate|cannot generate|failed to generate|generation failed|too many requests|try again later|not enough credits|insufficient credits|积分不足|點數不足|点数不足|violates?\s+(?:our|the)?\s*(?:policy|policies|guidelines|terms)/i;
+
+  function collectFlowFailureSnapshot() {
+    const signatures = new Set();
+    const reasons = [];
+    let count = 0;
+    let toastReason = "";
+    try {
+      const main = document.querySelector("main") || document.body;
+      const excludeSel = "#flow-batch-overlay, #flow-import-dialog, #flow-batch-toast, header, nav, flow-header, .base-prompt-box, flow-prompt-box, .cdk-overlay-container";
+      const tileSel = "flow-error-tile, flow-grid-tile-container, flow-video-tile, flow-media-tile, [class*='error-tile'], [class*='failed-tile']";
+      if (main) {
+        const candidates = Array.from(main.querySelectorAll(tileSel));
+        const seenNodes = new Set();
+        for (const el of candidates) {
+          if (!el || seenNodes.has(el)) continue;
+          if (typeof el.closest === "function" && el.closest(excludeSel)) continue;
+          // 跳过已有外层同类容器的子节点，避免重复计数
+          if (el.parentElement && typeof el.parentElement.closest === "function" && el.parentElement.closest(tileSel)) {
+            if (String(el.tagName || "").toUpperCase() !== "FLOW-ERROR-TILE") continue;
+          }
+          // 已经包含有效视频或生成的视频缩略图的卡片不是失败卡
+          if (el.querySelector && (el.querySelector("video") || el.querySelector("img.thumbnail[src*='flow-content.google/image/']"))) {
+            continue;
+          }
+          const rawText = String(el.innerText || el.textContent || "").trim();
+          const isExplicitErrTag = String(el.tagName || "").toUpperCase() === "FLOW-ERROR-TILE";
+          if (!isExplicitErrTag && (!rawText || rawText.length > 600)) continue;
+          if (isExplicitErrTag || FLOW_TILE_FAIL_HEADING_RE.test(rawText) || FLOW_TILE_FAIL_BODY_RE.test(rawText)) {
+            seenNodes.add(el);
+            count++;
+            const normText = rawText.replace(/\s+/g, " ").trim().slice(0, 140);
+            const sig = `${count}:${normText}`;
+            signatures.add(sig);
+            const matchedBody = rawText.match(FLOW_TILE_FAIL_BODY_RE);
+            reasons.push(matchedBody ? matchedBody[0].trim() : (normText.slice(0, 48) || "Flow 提示失败"));
+          }
+        }
+      }
+      // 检测页面底部/浮层的报错提示条（snackbar / alert），排除本插件自身元素
+      const alerts = Array.from(document.querySelectorAll("[role='alert'], simple-snack-bar, .mat-mdc-snack-bar-label, mat-snack-bar-container"));
+      for (const al of alerts) {
+        if (!al || (typeof al.closest === "function" && al.closest("#flow-batch-overlay, #flow-import-dialog, #flow-batch-toast"))) continue;
+        const t = String(al.innerText || al.textContent || "").replace(/\s+/g, " ").trim();
+        if (t && t.length <= 400 && FLOW_TOAST_FAIL_RE.test(t)) {
+          toastReason = t.slice(0, 80);
+          break;
+        }
+      }
+    } catch (_) {}
+    return { count, signatures, reasons, toastReason };
+  }
+
+  function detectNewFlowFailure(preSnap) {
+    const base = preSnap || { count: 0, signatures: new Set(), reasons: [], toastReason: "" };
+    const cur = collectFlowFailureSnapshot();
+    if (cur.count > base.count) {
+      return {
+        detected: true,
+        source: "dom_tile",
+        reason: cur.reasons[0] || "Flow 页面卡片提示失败",
+        count: cur.count
+      };
+    }
+    for (const sig of cur.signatures) {
+      if (!base.signatures.has(sig)) {
+        return {
+          detected: true,
+          source: "dom_tile",
+          reason: cur.reasons[0] || "Flow 页面卡片提示失败",
+          count: cur.count
+        };
+      }
+    }
+    if (cur.toastReason && cur.toastReason !== base.toastReason) {
+      return {
+        detected: true,
+        source: "dom_toast",
+        reason: cur.toastReason,
+        count: cur.count
+      };
+    }
+    return null;
+  }
+
   async function runBatch(singleRowIndex = null) {
     if (isVidsPage()) {
       return await runVidsBatch(singleRowIndex);
     }
     state.isSuspended = false;
-    if (alarmDialogEl) alarmDialogEl.style.setProperty("display", "none", "important");
-    if (alarmTimer) {
-      clearInterval(alarmTimer);
-      alarmTimer = null;
-    }
-    
+
     // 激活后台防休眠引擎，保证失焦/后台平稳高频运行
     enableTabKeepAlive();
 
-    // 启动安全限制监测
-    startActivityCheck();
+    // 若页面默认开启了「Flow 智能体」，必须先关闭以恢复常规视频/首尾帧/素材生成界面
+    try { await ensureFlowAgentModeOff({ maxWaitMs: 4500, probeWaitMs: 1200 }); } catch (_) {}
 
-    // 校验页面生成组件是否就绪 (ProseMirror 富文本框与生成按钮)
+    // 校验页面生成组件是否就绪 (ProseMirror 富文本框与生成按钮，若默认时长积分不足导致 ! 警告遮挡生成按钮但设置按钮已就绪也放行)
     let editor = document.querySelector("flow-rich-text-editor div.ProseMirror") || document.querySelector("div.ProseMirror[contenteditable='true']");
     let genBtn = findFlowGenerateButton();
+    let settingsBtnReady = findFlowSettingsTriggerButton();
 
-    if (!editor || !genBtn) {
-      console.log("[FlowUI] 正在等待页面 ProseMirror 提示词框及生成按钮就绪...");
+    if (!editor || (!genBtn && !settingsBtnReady)) {
+      console.log("[FlowUI] 正在等待页面 ProseMirror 提示词框及生成/设置按钮就绪...");
       for (let w = 0; w < 6; w++) {
         await delay(500);
         editor = document.querySelector("flow-rich-text-editor div.ProseMirror") || document.querySelector("div.ProseMirror[contenteditable='true']");
         genBtn = findFlowGenerateButton();
-        if (editor && genBtn) break;
+        settingsBtnReady = findFlowSettingsTriggerButton();
+        if (editor && (genBtn || settingsBtnReady)) break;
       }
     }
 
-    if (!editor || !genBtn) {
+    if (editor && !genBtn && settingsBtnReady) {
+      console.log("[FlowUI] 提示词框与设置按钮已就绪（提交按钮暂不可见，可能因当前默认时长积分不足，将在同步目标时长后激活）");
+    }
+
+    if (!editor || (!genBtn && !settingsBtnReady)) {
       if (!location.href.includes("/project/")) {
+        onBatchFinished();
         alert("请先进入具体的 Flow 项目页面 (例如 https://flow.google.com/project/...) 再启动批量生成！");
         return;
       }
       console.warn("[FlowUI] 提示词框或生成按钮未完全定位，将在执行时进行动态查找...");
     }
 
-    const validTasks = state.tasks.filter(t => splitTextToLines(t.text).length > 0);
+    const validTasks = state.tasks.filter(t => getTaskPromptEntries(t).length > 0);
     if (!validTasks.length) {
+      disableTabKeepAlive();
       alert("无可执行生成任务！(任务列表为空或提示词未填)");
       return;
     }
 
-    if (isStopRequested) return;
+    if (isStopRequested) {
+      disableTabKeepAlive();
+      return;
+    }
 
-    // 生成前自动把缺失的本地图片上传到 Flow（已存在的图片会自动跳过）
+    // 生成前自动把缺失的本地图片上传到 Flow（以图片名字为主，已存在或已确认上传的自动跳过）
     try {
       const isSingleRun = singleRowIndex !== null && typeof singleRowIndex === "number";
-      const needUpload = getTasksNeedingUpload(isSingleRun ? singleRowIndex : null);
+      const uploadOpts = {
+        respectRegistry: true,
+        requireRegistryForLocalPath: false
+      };
+      const needUpload = getTasksNeedingUpload(isSingleRun ? singleRowIndex : null, uploadOpts);
       if (needUpload.length) {
-        console.log(`[Batch] 检测到 ${needUpload.length} 张图片尚未上传到 Flow，先执行原生拖放上传`);
-        const up = await uploadLocalImagesToFlow({ rowFilter: isSingleRun ? singleRowIndex : null, silent: true });
+        console.log(`[Batch] 检测到 ${needUpload.length} 张图片尚未在当前项目确认上传，先执行本地图片上传:`, needUpload.map(u => `${u.name}(${u.role})`));
+        const up = await uploadLocalImagesToFlow({
+          rowFilter: isSingleRun ? singleRowIndex : null,
+          silent: true,
+          respectRegistry: true,
+          requireRegistryForLocalPath: false
+        });
         if (!up.ok && up.uploaded === 0 && up.missing.length) {
-          showToast(`⚠️ 图片未能上传到 Flow，相关任务可能失败：${up.missing.slice(0, 3).join("、")}`, 6000);
+          const reasonMsg = up.error ? `（原因：${up.error}）` : "";
+          showToast(`❌ 本地图片未能上传到 Flow：${up.missing.slice(0, 3).join("、")} ${reasonMsg}，已暂停启动生成，避免无图空跑！`, 10000);
+          return;
         }
       }
     } catch (upErr) {
-      console.warn("[Batch] 自动上传本地图片异常（继续执行生成）:", upErr);
+      console.warn("[Batch] 自动上传本地图片异常:", upErr);
+      showToast(`❌ 自动上传本地图片异常：${upErr.message}，已暂停启动生成`, 8000);
+      return;
     }
     if (isStopRequested) return;
     state.isRunning = true;
@@ -4250,8 +5731,225 @@
     const intervalSec = state.settings.interval;
     const intervalRand = state.settings.intervalRandom;
 
+    // 防御性游标校准：若断点索引越界、全部任务均为全新导入的 pending 状态、或当前索引之后已无待跑项但前面有未完成项，强制从第 0 行起步
+    if (!isSingle) {
+      const hasPendingAtOrAfter = (fromIdx) => {
+        for (let i = Math.max(0, fromIdx); i < state.tasks.length; i++) {
+          const t = state.tasks[i];
+          const entries = getTaskPromptEntries(t);
+          if (!entries.length) continue;
+          for (let j = 0; j < entries.length; j++) {
+            if (t.status?.[j] !== "success" && !(Array.isArray(t.downloaded) && t.downloaded[j])) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      const allFreshPending = state.tasks.length > 0 && state.tasks.every(t =>
+        (t.status || []).every(s => s === "pending") && !(t.downloaded || []).some(Boolean)
+      );
+      const curIdx = Number(state.currentIndex) || 0;
+      if (curIdx >= state.tasks.length || allFreshPending || (!hasPendingAtOrAfter(curIdx) && hasPendingAtOrAfter(0))) {
+        state.currentIndex = 0;
+        state.currentLineIndex = 0;
+      }
+    }
+
     const startRow = isSingle ? singleRowIndex : (state.currentIndex || 0);
     const endRow = isSingle ? (singleRowIndex + 1) : state.tasks.length;
+    const useFixedWaitMode = !isSingle && !!state.settings.useFixedWait;
+    const fixedWaitSec = Math.max(1, Math.min(600, Number(state.settings.fixedWaitInterval) || 20));
+    const inFlightEntries = [];
+
+    // 单条在途任务状态检测与自动下载（串行模式与固定等待并发模式共用）
+    async function pollSingleInFlightEntry(entry) {
+      if (!entry || entry.done) return true;
+      const rIdx = entry.rIdx;
+      const lIdx = entry.lIdx;
+      const task = state.tasks[rIdx];
+      if (!task) {
+        entry.done = true;
+        return true;
+      }
+      const elapsedNow = (Date.now() - entry.submittedAt) / 1000;
+      const binding = task.mediaBindings?.[lIdx];
+      const effectiveLimit = ((entry.downloadTriggered && task.downloadIds?.[lIdx]) || binding?.downloading)
+        ? (entry.maxWaitSec + 45)
+        : entry.maxWaitSec;
+
+      if (task.downloadIds?.[lIdx] && !task.downloaded[lIdx]) {
+        const downloadState = await sendToExtension("getDownloadStatus", { downloadId: task.downloadIds[lIdx] });
+        if (downloadState?.state === "complete") {
+          task.downloadIds[lIdx] = null;
+          task.downloaded[lIdx] = true;
+          updateLineStatus(rIdx, lIdx, "success", "视频下载已完成");
+        } else if (downloadState?.state === "interrupted") {
+          task.downloadIds[lIdx] = null;
+          entry.downloadTriggered = false;
+          if (binding) {
+            binding.downloadFailCount = (binding.downloadFailCount || 0) + 1;
+            if (binding.downloadFailCount < 3) {
+              binding.urls = {};
+              updateLineStatus(rIdx, lIdx, "generating", `下载中断 (${downloadState.error || "未知原因"})，正在刷新视频直链重试 (${binding.downloadFailCount}/3)...`);
+            } else {
+              updateLineStatus(rIdx, lIdx, "failed", `视频已生成，下载中断: ${downloadState.error || "未知原因"}。可重试下载。`);
+            }
+          } else {
+            updateLineStatus(rIdx, lIdx, "failed", `视频已生成，下载中断: ${downloadState.error || "未知原因"}。可重试下载。`);
+          }
+        }
+      }
+      if (!task.downloadIds?.[lIdx] && entry.downloadTriggered && !task.downloaded[lIdx]) {
+        entry.downloadTriggered = false;
+      }
+      if (task.status[lIdx] === "failed") {
+        entry.done = true;
+        return true;
+      }
+      if (task.status[lIdx] === "success" || (Array.isArray(task.downloaded) && task.downloaded[lIdx])) {
+        if (task.status[lIdx] !== "success") {
+          updateLineStatus(rIdx, lIdx, "success", "视频下载已完成");
+        }
+        entry.done = true;
+        return true;
+      }
+      if (elapsedNow >= effectiveLimit) {
+        updateLineStatus(rIdx, lIdx, "failed", `生成或下载超时 (等待超过 ${entry.maxWaitSec} 秒)`);
+        entry.failedFastOrTimedOut = true;
+        entry.done = true;
+        return true;
+      }
+
+      let isVideoGenerated = false;
+      const boundMediaIds = binding?.mediaIds || [];
+      let targetVideoUrl = null;
+      for (const mId of boundMediaIds) {
+        const candidateUrl = (binding.urls?.[mId] && isValidFlowVideoUrl(binding.urls[mId]))
+          ? binding.urls[mId]
+          : discoveredVideoUrlsById.get(mId);
+        if (candidateUrl && isValidFlowVideoUrl(candidateUrl)) {
+          targetVideoUrl = candidateUrl;
+          isVideoGenerated = true;
+          if (!binding.readyIds.includes(mId)) binding.readyIds.push(mId);
+          binding.urls = binding.urls || {};
+          binding.urls[mId] = candidateUrl;
+          break;
+        }
+      }
+
+      if (!isVideoGenerated && binding && (boundMediaIds.length > 0 || !useFixedWaitMode)) {
+        const thumbImgs = Array.from(document.querySelectorAll("img[src*='flow-content.google/image/']")).filter(isVideoThumbnailImg);
+        for (const img of thumbImgs) {
+          const imgSrc = (img.getAttribute("src") || img.src || "").trim().replace(/&amp;/g, "&");
+          const thumbId = mediaIdFromImageThumbnailUrl(imgSrc);
+          if (!thumbId) continue;
+          const isTargetThumb = (boundMediaIds.length > 0 && boundMediaIds.includes(thumbId)) ||
+                                (!useFixedWaitMode && boundMediaIds.length === 0 && !wasVideoSeen(`https://flow-content.google/video/${thumbId}`));
+          if (isTargetThumb) {
+            if (boundMediaIds.length === 0) {
+              binding.mediaIds = [thumbId];
+              boundMediaIds.push(thumbId);
+              await saveState();
+            }
+            const cachedVideoUrl = discoveredVideoUrlsById.get(thumbId);
+            if (cachedVideoUrl && isValidFlowVideoUrl(cachedVideoUrl)) {
+              if (!binding.readyIds.includes(thumbId)) binding.readyIds.push(thumbId);
+              binding.urls = binding.urls || {};
+              binding.urls[thumbId] = cachedVideoUrl;
+              targetVideoUrl = cachedVideoUrl;
+              isVideoGenerated = true;
+              break;
+            }
+            if (!entry.thumbFirstSeenAt) entry.thumbFirstSeenAt = Date.now();
+            triggerTileHover(img);
+            if (!useFixedWaitMode && (Date.now() - entry.thumbFirstSeenAt) >= 8000 && entry.nativeHoverCount < 4) {
+              try {
+                const rect = img.getBoundingClientRect();
+                if (rect.width > 0 && rect.height > 0) {
+                  entry.nativeHoverCount++;
+                  await sendToExtension("nativeHover", { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) });
+                  await delay(350);
+                }
+              } catch (_) {}
+            }
+          }
+        }
+      }
+
+      if (!isVideoGenerated && binding && (boundMediaIds.length > 0 || !useFixedWaitMode)) {
+        const targetBatchContainer = findCurrentBatchContainer(task, lIdx);
+        const candidateVideos = [
+          ...(targetBatchContainer ? Array.from(targetBatchContainer.querySelectorAll("video")) : []),
+          ...Array.from(document.querySelectorAll("flow-video-tile video, flow-grid-tile-container video, video"))
+        ];
+        for (const v of new Set(candidateVideos)) {
+          const rawSrc = (typeof v.getAttribute === "function" ? v.getAttribute("src") : null) || v.currentSrc || v.src;
+          const src = (rawSrc || "").trim().replace(/&amp;/g, "&");
+          if (src && !isStaticShowcaseAsset(src) && isValidFlowVideoUrl(src)) {
+            const vidId = mediaIdFromVideoUrl(src);
+            if (vidId) discoveredVideoUrlsById.set(vidId, src);
+            if (vidId && boundMediaIds.length > 0 && boundMediaIds.includes(vidId)) {
+              isVideoGenerated = true;
+              targetVideoUrl = src;
+              if (!binding.readyIds.includes(vidId)) binding.readyIds.push(vidId);
+              binding.urls = binding.urls || {};
+              binding.urls[vidId] = src;
+              break;
+            }
+          }
+        }
+      }
+
+      if (isVideoGenerated && targetVideoUrl) {
+        entry.failDetectedAt = 0;
+        entry.failDetectedReason = "";
+        if (task.downloadIds?.[lIdx]) {
+          entry.downloadTriggered = true;
+        } else if (!entry.downloadTriggered && !(Array.isArray(task.downloaded) && task.downloaded[lIdx])) {
+          const dlOk = await triggerAutoDownload(targetVideoUrl, mediaIdFromVideoUrl(targetVideoUrl));
+          if (dlOk || task.downloadIds?.[lIdx]) {
+            entry.downloadTriggered = true;
+            if (task.status?.[lIdx] === "success" && Array.isArray(task.downloaded) && task.downloaded[lIdx]) {
+              entry.done = true;
+              return true;
+            }
+            updateLineStatus(rIdx, lIdx, "generating", `视频已就绪，已发起下载 (${Math.round(elapsedNow)}s)...`);
+          }
+        }
+      } else if (!entry.downloadTriggered && !task.downloaded[lIdx] && !entry.thumbFirstSeenAt) {
+        const rpcFail = (rIdx === state.currentIndex) ? (window.currentProcess?.rpcFailure || null) : null;
+        const domFail = !useFixedWaitMode ? detectNewFlowFailure(entry.preSubmitFailSnap) : null;
+        if (rpcFail || domFail) {
+          if (!entry.failDetectedAt) {
+            entry.failDetectedAt = Date.now();
+            entry.failDetectedReason = String((rpcFail?.reason || domFail?.reason || "Flow 提示生成失败"))
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 72);
+          }
+        }
+        if (entry.failDetectedAt > 0 && ((Date.now() - entry.failDetectedAt) / 1000) >= entry.failFastSec) {
+          updateLineStatus(rIdx, lIdx, "failed", `Flow 提示失败（${entry.failDetectedReason}），已等待 ${entry.failFastSec}s 自动跳过`);
+          entry.failedFastOrTimedOut = true;
+          entry.done = true;
+          return true;
+        }
+        if (!task.downloaded[lIdx]) {
+          const waitHint = entry.failDetectedAt > 0
+            ? `⚠️ 提示失败（${entry.failDetectedReason}），确认 ${Math.max(1, Math.ceil(entry.failFastSec - (Date.now() - entry.failDetectedAt) / 1000))}s...`
+            : (boundMediaIds.length > 0
+              ? `渲染生成中 (${Math.round(elapsedNow)}s/${entry.maxWaitSec}s)...`
+              : `正在等待分配 ID (${Math.round(elapsedNow)}s/${entry.maxWaitSec}s)...`);
+          updateLineStatus(rIdx, lIdx, "generating", waitHint);
+        }
+      }
+      return false;
+    }
+
+    if (useFixedWaitMode) {
+      showToast(`⏩ 已开启固定等待模式：每 ${fixedWaitSec} 秒自动提交下一任务，结束后统一等待下载完成`, 4500);
+    }
 
     // 读取存储中的断点索引继续运行，实现断点续跑
     for (let rIdx = startRow; rIdx < endRow; rIdx++) {
@@ -4259,13 +5957,15 @@
       await saveState();
 
       let task = state.tasks[rIdx];
-      const lines = splitTextToLines(task.text);
+      const lines = getTaskPromptEntries(task);
       if (!lines.length) continue;
       if (!task.image) task.image = { displayName: `任务_${rIdx + 1}`, primaryMediaKey: "" };
 
-      for (let lIdx = state.currentLineIndex || 0; lIdx < lines.length; lIdx++) {
+      // 严禁按换行符拆分多任务：无论任何模式，一条任务始终只执行 1 次完整提示词
+      {
         task = state.tasks[rIdx] || task;
-        state.currentLineIndex = lIdx;
+        state.currentLineIndex = 0;
+        const lIdx = 0;
         await saveState();
 
         if (isStopRequested) {
@@ -4277,9 +5977,11 @@
         // 跳过已经成功的行
         if (task.status[lIdx] === "success" || (Array.isArray(task.downloaded) && task.downloaded[lIdx])) continue;
 
-        state.activeTasksQueue = [];
-        state.taskRecord = {};
-        window.currentProcess = null;
+        if (!useFixedWaitMode) {
+          state.activeTasksQueue = [];
+          state.taskRecord = {};
+          window.currentProcess = null;
+        }
         snapshotCurrentDomMedia();
         const lineText = lines[lIdx];
         // 允许单个任务有设定好的 duration，否则动态计算
@@ -4295,14 +5997,21 @@
         } else if (task.mediaBindings?.[lIdx]) {
           task.mediaBindings[lIdx] = null;
         }
-        for (let subTry = 0; !(task.mediaBindings?.[lIdx]?.schema === 2 && task.mediaBindings?.[lIdx]?.mediaIds?.length > 0) && subTry < 2; subTry++) {
+        const preSubmitFailSnap = collectFlowFailureSnapshot();
+        const maxSubTries = (Number.isFinite(Number(task.maxSubmitAttempts)) && Number(task.maxSubmitAttempts) >= 1)
+          ? Math.floor(Number(task.maxSubmitAttempts))
+          : 2;
+        for (let subTry = 0; !(task.mediaBindings?.[lIdx]?.schema === 2 && task.mediaBindings?.[lIdx]?.mediaIds?.length > 0) && subTry < maxSubTries; subTry++) {
           try {
             if (isStopRequested) return;
             console.log(`[Batch] 自动提交: Row=${rIdx}, Line=${lIdx}, Text=${lineText}, Duration=${duration}`);
             
             await submitTaskToPage({
               image: task.image,
+              referenceImages: Array.isArray(task.referenceImages) ? task.referenceImages : null,
               endImage: task.endImage || null,
+              voiceName: task.voiceName || "",
+              voiceStyle: task.voiceStyle || "",
               lineText: lineText,
               presetBefore: parsedPreset.before,
               presetAfter: parsedPreset.after,
@@ -4329,7 +6038,7 @@
               updateLineStatus(rIdx, lIdx, "failed", `未提交生成：${err.message}`);
               break;
             }
-            if (subTry === 0) {
+            if (subTry + 1 < maxSubTries) {
               updateLineStatus(rIdx, lIdx, "pending", `提交受阻: ${err.message}，正在等待 3 秒后重试...`);
               await delay(3000);
             } else {
@@ -4344,22 +6053,86 @@
           continue;
         }
 
+        // ── 固定等待时间并发模式：提交后等待 fixedWaitSec 秒直接进下一条，倒计时期间持续轮询下载全部在途任务 ──
+        if (useFixedWaitMode) {
+          const maxWaitSecFw = (task.maxWaitSec != null && Number.isFinite(Number(task.maxWaitSec)))
+            ? Math.max(30, Math.min(600, Number(task.maxWaitSec)))
+            : Math.max(60, Number(state.settings.maxWaitTime) || 300);
+          const failFastSecFw = Math.max(3, Math.min(120, Number(task.failFastSec ?? state.settings.failFastWaitSec ?? 5) || 5));
+          const fwEntry = {
+            rIdx,
+            lIdx,
+            submittedAt: Date.now(),
+            maxWaitSec: maxWaitSecFw,
+            failFastSec: failFastSecFw,
+            preSubmitFailSnap,
+            failDetectedAt: 0,
+            failDetectedReason: "",
+            downloadTriggered: false,
+            thumbFirstSeenAt: 0,
+            nativeHoverCount: 0,
+            failedFastOrTimedOut: false,
+            done: false
+          };
+          inFlightEntries.push(fwEntry);
+
+          // 短暂等待最多 2.5s 让当前提交 RPC 返回并绑定 mediaIds（计入固定等待总时间）
+          const bindWaitEnd = Date.now() + Math.min(2500, fixedWaitSec * 1000);
+          while (Date.now() < bindWaitEnd && !isStopRequested) {
+            const bNow = (state.tasks[rIdx] || task)?.mediaBindings?.[lIdx];
+            if (bNow?.mediaIds?.length > 0) break;
+            await delay(300);
+          }
+
+          const hasMoreRowsFw = (rIdx + 1 < endRow);
+          if (hasMoreRowsFw && !isStopRequested) {
+            await clearFlowPromptBox(`固定等待模式：任务 #${rIdx + 1} 已提交，清空准备下一条`);
+            const nextSubmitAt = fwEntry.submittedAt + fixedWaitSec * 1000;
+            while (Date.now() < nextSubmitAt && !isStopRequested) {
+              for (const ent of inFlightEntries) {
+                if (!ent.done) {
+                  try { await pollSingleInFlightEntry(ent); } catch (_) {}
+                }
+              }
+              const activeInFlight = inFlightEntries.filter(e => !e.done).length;
+              const remSec = Math.max(1, Math.ceil((nextSubmitAt - Date.now()) / 1000));
+              if (Date.now() < nextSubmitAt) {
+                showToast(`⏩ 固定等待：剩余 ${remSec} 秒提交下一条（进行中 ${activeInFlight} 个）...`, 1600);
+                await delay(Math.min(1500, Math.max(200, nextSubmitAt - Date.now())));
+              }
+            }
+            if (!isStopRequested) {
+              await clearFlowPromptBox("进入下一任务前二次确认清空");
+            }
+          }
+          continue;
+        }
+
         // ====================================================
-        // 核心等待逻辑：高精度状态检测 + 视频生成完毕后立刻自动下载 + 严格下载完成后再倒计时流转
+        // 核心等待逻辑：高精度状态检测 + 失败 5s 快速止损 + 正常生成限时（单窗并发 90s）+ 严格下载完成后流转
         // ====================================================
-        const maxWaitSec = Math.max(120, Number(state.settings.maxWaitTime) || 300);
+        const maxWaitSec = (task.maxWaitSec != null && Number.isFinite(Number(task.maxWaitSec)))
+          ? Math.max(30, Math.min(600, Number(task.maxWaitSec)))
+          : Math.max(60, Number(state.settings.maxWaitTime) || 300);
+        const failFastSec = Math.max(3, Math.min(120, Number(task.failFastSec ?? state.settings.failFastWaitSec ?? 5) || 5));
         let waitedSec = 0;
         let isTaskCompleted = false;
         let downloadTriggered = false;
         let nativeHoverCount = 0;
+        let thumbFirstSeenAt = 0;
+        let failDetectedAt = 0;
+        let failDetectedReason = "";
+        let failedFastOrTimedOut = false;
         const waitStartTime = Date.now();
-        while ((Date.now() - waitStartTime) / 1000 < maxWaitSec) {
-          if (isStopRequested) break;
-          if (state.isSuspended) { await delay(500); continue; }
-
+        while (true) {
+          const elapsedNow = (Date.now() - waitStartTime) / 1000;
           // 始终获取最新内存引用，严防中途面板重载或存储同步导致引用分离
           task = state.tasks[rIdx] || task;
           const binding = task.mediaBindings?.[lIdx];
+          // 正常生成严格受 maxWaitSec（单窗并发 90s）约束；仅当视频已出片且正在解析原片/等待高清或下载文件时给予最多 45s 收尾宽限
+          const effectiveLimit = ((downloadTriggered && task.downloadIds?.[lIdx]) || binding?.downloading) ? (maxWaitSec + 45) : maxWaitSec;
+          if (elapsedNow >= effectiveLimit) break;
+          if (isStopRequested) break;
           console.log(`[Batch] ⏳ 等待中 (${Math.round(waitedSec)}s/${maxWaitSec}s): Row=${rIdx}, Line=${lIdx}, status=${task.status[lIdx]}, downloaded=${task.downloaded[lIdx]}, downloadId=${task.downloadIds?.[lIdx] || '无'}, mediaIds=${JSON.stringify(binding?.mediaIds || [])}, readyIds=${JSON.stringify(binding?.readyIds || [])}`);
 
           if (task.downloadIds?.[lIdx] && !task.downloaded[lIdx]) {
@@ -4428,8 +6201,8 @@
           // 3. 扫描并悬停页面视频图块与新生成的视频缩略图 (<img class="thumbnail" alt="生成的视频缩略图">)
           const targetBatchContainer = findCurrentBatchContainer(task, lIdx);
           const allVideoTiles = [
-            ...(targetBatchContainer ? Array.from(targetBatchContainer.querySelectorAll("flow-video-tile, flow-grid-tile-container:not(:has(flow-image-tile))")) : []),
-            ...Array.from(document.querySelectorAll("flow-video-tile, flow-grid-tile-container:not(:has(flow-image-tile))"))
+            ...(targetBatchContainer ? queryVideoTileElements(targetBatchContainer) : []),
+            ...queryVideoTileElements(document)
           ];
           const uniqueTiles = [...new Set(allVideoTiles)];
           for (const tile of uniqueTiles) {
@@ -4462,16 +6235,17 @@
                   isVideoGenerated = true;
                   break;
                 }
-                // 唤醒缩略图所在卡片的懒加载 <video>
+                // 优先用零 debugger 的 DOM 悬停 + flow-proxy 网络直链拦截唤醒 <video>，8s 后仍未拿到直链才使用 CDP nativeHover 兜底
+                if (!thumbFirstSeenAt) thumbFirstSeenAt = Date.now();
                 triggerTileHover(img);
-                if (nativeHoverCount < 4) {
+                if ((Date.now() - thumbFirstSeenAt) >= 8000 && nativeHoverCount < 4) {
                   try {
                     const rect = img.getBoundingClientRect();
                     if (rect.width > 0 && rect.height > 0) {
                       nativeHoverCount++;
                       const hx = Math.round(rect.left + rect.width / 2);
                       const hy = Math.round(rect.top + rect.height / 2);
-                      console.log(`[Batch] 🖱️ 对新视频缩略图 (${thumbId}) 发送硬件级鼠标悬停 @(${hx}, ${hy}) 以唤醒 <video> 标签...`);
+                      console.log(`[Batch] 🖱️ 对新视频缩略图 (${thumbId}) 发送硬件级鼠标悬停兜底 @(${hx}, ${hy}) 以唤醒 <video> 标签...`);
                       await sendToExtension("nativeHover", { x: hx, y: hy });
                       await delay(350);
                     }
@@ -4523,6 +6297,8 @@
 
           // 5. 视频生成就绪后，调度自动下载
           if (isVideoGenerated && targetVideoUrl) {
+            failDetectedAt = 0;
+            failDetectedReason = "";
             if (task.downloadIds?.[lIdx]) {
               downloadTriggered = true;
             } else if (!downloadTriggered && !(Array.isArray(task.downloaded) && task.downloaded[lIdx])) {
@@ -4531,19 +6307,54 @@
               console.log("[Batch] triggerAutoDownload 执行结果:", dlOk);
               if (dlOk || task.downloadIds?.[lIdx]) {
                 downloadTriggered = true;
+                if (task.status?.[lIdx] === "success" && Array.isArray(task.downloaded) && task.downloaded[lIdx]) {
+                  isTaskCompleted = true;
+                  break;
+                }
                 updateLineStatus(rIdx, lIdx, "generating", `视频已就绪，已发起下载，正在等待保存文件 (${Math.round(waitedSec)}s)...`);
               }
             }
           } else {
+            // 5.5 失败卡片 / RPC 错误快速收口检测：一旦 Flow 明确提示失败（异常活动 / 致命错误 / 政策违规等），仅确认等待 failFastSec(单窗并发5秒) 后立即结束本条！
+            if (!downloadTriggered && !task.downloaded[lIdx] && !thumbFirstSeenAt) {
+              const rpcFail = window.currentProcess?.rpcFailure || null;
+              const domFail = detectNewFlowFailure(preSubmitFailSnap);
+              if (rpcFail || domFail) {
+                if (!failDetectedAt) {
+                  failDetectedAt = Date.now();
+                  failDetectedReason = String((rpcFail?.reason || domFail?.reason || "Flow 提示生成失败"))
+                    .replace(/\s+/g, " ")
+                    .trim()
+                    .slice(0, 72);
+                  console.warn(`[Batch] ⚠️ 检测到 Flow 提示失败 (${failDetectedReason})，确认等待 ${failFastSec}s 后自动结束本条任务...`);
+                }
+              }
+              if (failDetectedAt > 0) {
+                const failElapsed = (Date.now() - failDetectedAt) / 1000;
+                if (failElapsed >= failFastSec) {
+                  console.warn(`[Batch] ❌ Flow 失败确认等待已满 ${failFastSec}s (${failDetectedReason})，立即结束本条并流转下一任务`);
+                  updateLineStatus(rIdx, lIdx, "failed", `Flow 提示失败（${failDetectedReason}），已等待 ${failFastSec}s 自动跳过`);
+                  failedFastOrTimedOut = true;
+                  break;
+                }
+              }
+            }
+
             if (!task.downloaded[lIdx]) {
-              const waitHint = boundMediaIds.length > 0 ? 
-                `已分配服务端 ID [${boundMediaIds.join(', ')}]，渲染生成中 (${Math.round(waitedSec)}s)...` : 
-                `正在生成中，已等待 ${Math.round(waitedSec)}s (完成后将自动下载)...`;
+              let waitHint;
+              if (failDetectedAt > 0) {
+                const remainFail = Math.max(1, Math.ceil(failFastSec - (Date.now() - failDetectedAt) / 1000));
+                waitHint = `⚠️ Flow 提示失败（${failDetectedReason}），确认等待 ${remainFail}s 后自动结束...`;
+              } else {
+                waitHint = boundMediaIds.length > 0 ?
+                  `已分配服务端 ID [${boundMediaIds.join(', ')}]，渲染生成中 (${Math.round(waitedSec)}s/${maxWaitSec}s)...` :
+                  `正在生成中，已等待 ${Math.round(waitedSec)}s/${maxWaitSec}s (完成后将自动下载)...`;
+              }
               updateLineStatus(rIdx, lIdx, "generating", waitHint);
             }
           }
 
-          await delay(2000);
+          await delay(failDetectedAt > 0 ? 1000 : 2000);
           waitedSec = (Date.now() - waitStartTime) / 1000;
 
           // 4. 下载完成严格校验
@@ -4558,6 +6369,7 @@
         if (!isTaskCompleted && !isStopRequested && task.status[lIdx] !== "failed") {
           console.warn(`[Batch] 任务生成等待超时 (${maxWaitSec}s)`);
           updateLineStatus(rIdx, lIdx, "failed", `生成或下载超时 (等待超过 ${maxWaitSec} 秒)`);
+          failedFastOrTimedOut = true;
         }
 
         window.currentProcess = null;
@@ -4582,6 +6394,18 @@
 
         // 当前任务已完成，立即点击“清除提示”按钮清空上一个任务的图片和描述词，防止残留到下一任务
         await clearFlowPromptBox(`任务 #${rIdx + 1} 已完成，清除上一任务图片与描述词`);
+
+        // 若已是本批次最后一条，或当前条已触发失败快速跳过/90s超时，无需再白等额外间隔，直接流转下一任务或收尾关窗
+        const hasMoreLinesOrRows = (rIdx + 1 < endRow);
+        if (!hasMoreLinesOrRows) {
+          console.log(`[Batch] 已完成当前批次最后一条任务，跳过冗余间隔延时`);
+          continue;
+        }
+        if (failedFastOrTimedOut) {
+          console.log(`[Batch] 当前任务已快速失败/超时跳过，立即流转下一任务`);
+          await clearFlowPromptBox("进入下一任务前二次确认清空");
+          continue;
+        }
 
         // 任务下载完成后的批量间隔延时 (严格按照规则设置或当前设定执行停顿，基于绝对时间戳保证失焦/后台准确走完)
         const baseInterval = (task.interval !== undefined && task.interval !== null && !isNaN(Number(task.interval)))
@@ -4611,6 +6435,22 @@
       }
     }
 
+    // 固定等待模式收尾：等待所有已提交但未完成的在途任务生成并下载完成（避免提前关窗丢片）
+    if (useFixedWaitMode && inFlightEntries.length > 0 && !isStopRequested) {
+      while (!isStopRequested) {
+        let pendingCnt = 0;
+        for (const ent of inFlightEntries) {
+          if (!ent.done) {
+            try { await pollSingleInFlightEntry(ent); } catch (_) {}
+            if (!ent.done) pendingCnt++;
+          }
+        }
+        if (pendingCnt === 0) break;
+        showToast(`⏩ 全部已提交！正在等待剩余 ${pendingCnt} 个在途视频下载完成...`, 2000);
+        await delay(2000);
+      }
+    }
+
     if (singleRowIndex !== null && typeof singleRowIndex === "number") {
       showToast(`单项任务执行已完成！`);
     } else {
@@ -4621,16 +6461,13 @@
 
   function stopBatch() {
     isStopRequested = true;
-    stopActivityCheck();
     disableTabKeepAlive();
     state.isRunning = false;
-    if (alarmTimer) { clearInterval(alarmTimer); alarmTimer = null; }
     saveState();
     showToast("正在停止队列，已提交到 Flow 的生成不会取消...");
   }
 
   function onBatchFinished() {
-    stopActivityCheck();
     disableTabKeepAlive();
     
     state.isRunning = false;
@@ -4657,69 +6494,691 @@
     return error;
   }
 
+  function _isFlowElementShown(el) {
+    if (!el || el.isConnected === false || el.hidden || el.hasAttribute?.("hidden")) return false;
+    if (typeof fcIsVisible === "function") return fcIsVisible(el);
+    return el.offsetParent !== null;
+  }
+
+  function _isFlowAgentControl(el) {
+    if (!el) return false;
+    if (el.closest?.("flow-agent-mode-switch, .agent-footer-actions")) return true;
+    if (el.classList?.contains?.("agent-action-button")) return true;
+    const lbl = [el.getAttribute?.("aria-label") || "", el.getAttribute?.("title") || ""].join(" ");
+    return /(智能体|智慧體|\bflow\s*agent\b|\bagent\s*settings?\b)/i.test(lbl);
+  }
+
+  // 定位 Google Flow 底部提示词框的「Flow 智能体」模式开关按钮（绝不误点「智能体设置」settings_2）
+  function findFlowAgentSwitchButton() {
+    const excludePlugin = (b) => b && !b.closest?.("#flow-batch-overlay, #flow-import-dialog");
+    const primary = Array.from(document.querySelectorAll("flow-agent-mode-switch button")).filter(excludePlugin);
+    if (primary.length) {
+      return primary.find(_isFlowElementShown) || primary[0];
+    }
+    const fallback = Array.from(
+      document.querySelectorAll(
+        "button.switch[aria-pressed], button[aria-label*='Flow 智能体'], button[aria-label*='Flow 智慧體'], button[aria-label*='Flow Agent' i]"
+      )
+    ).filter((b) => {
+      if (!excludePlugin(b)) return false;
+      const aria = b.getAttribute?.("aria-label") || "";
+      if (/(设置|設定|settings)/i.test(aria)) return false;
+      return true;
+    });
+    if (fallback.length) {
+      return fallback.find(_isFlowElementShown) || fallback[0];
+    }
+    return null;
+  }
+
+  function isFlowAgentModeOn(btn) {
+    if (!btn) return false;
+    const ap = btn.getAttribute?.("aria-pressed");
+    if (ap === "true") return true;
+    if (ap === "false") return false;
+    if (btn.classList?.contains?.("checked")) return true;
+    if (btn.querySelector?.(".handle.checked")) return true;
+    const icons = Array.from(btn.querySelectorAll?.("mat-icon, .google-symbols") || [])
+      .map(ic => (ic.textContent || "").trim());
+    if (icons.includes("spark")) return true;
+    if (icons.includes("spark_off")) return false;
+    return false;
+  }
+
+  async function ensureFlowAgentModeOff({ maxWaitMs = 4500, probeWaitMs = 0 } = {}) {
+    if (typeof isVidsPage === "function" && isVidsPage()) {
+      return { wasOn: false, closed: false, skipped: true };
+    }
+    let btn = findFlowAgentSwitchButton();
+    if (!btn && probeWaitMs > 0) {
+      const probeDeadline = Date.now() + Math.max(0, Number(probeWaitMs) || 0);
+      while (Date.now() < probeDeadline) {
+        await delay(150);
+        btn = findFlowAgentSwitchButton();
+        if (btn) break;
+        if (findFlowSettingsTriggerButton() || document.querySelector("flow-ingredient-bar")) break;
+      }
+    }
+    if (!btn || !isFlowAgentModeOn(btn)) {
+      return { wasOn: false, closed: false };
+    }
+
+    console.log("[FlowUI] 🤖 检测到「Flow 智能体」处于开启状态，正在自动关闭以恢复常规生成界面...");
+    let clicks = 0;
+    let lastClickAt = 0;
+    const clickSwitch = (targetBtn) => {
+      try { targetBtn.click(); } catch (_) {}
+      clicks += 1;
+      lastClickAt = Date.now();
+    };
+    clickSwitch(btn);
+
+    const deadline = Date.now() + Math.max(1200, Number(maxWaitMs) || 4500);
+    while (Date.now() < deadline) {
+      await delay(150);
+      // Angular 切换智能体模式会销毁旧的 flow-agent-mode-switch 并挂载新节点，必须重新查询 DOM
+      const curBtn = findFlowAgentSwitchButton();
+      const stillOn = curBtn ? isFlowAgentModeOn(curBtn) : !!document.querySelector(".agent-footer-actions");
+      const normalReady = !!findFlowSettingsTriggerButton() || !!document.querySelector("flow-ingredient-bar");
+      if (!stillOn && (normalReady || !curBtn)) {
+        await delay(350);
+        console.log("[FlowUI] ✅ 已自动关闭「Flow 智能体」，常规生成界面已就绪");
+        return { wasOn: true, closed: true };
+      }
+      if (stillOn && curBtn && clicks < 2 && (Date.now() - lastClickAt) >= 1200) {
+        console.log("[FlowUI] 🔁 「Flow 智能体」仍开启，重试点击关闭...");
+        clickSwitch(curBtn);
+      }
+    }
+
+    const finalBtn = findFlowAgentSwitchButton();
+    const finalOff = finalBtn ? !isFlowAgentModeOn(finalBtn) : !document.querySelector(".agent-footer-actions");
+    if (finalOff) {
+      await delay(250);
+      console.log("[FlowUI] ✅ 已自动关闭「Flow 智能体」");
+      return { wasOn: true, closed: true };
+    }
+    console.warn("[FlowUI] ⚠️ 自动关闭「Flow 智能体」超时，当前可能仍处于智能体模式");
+    return { wasOn: true, closed: false };
+  }
+
+  function findFlowSettingsTriggerButton() {
+    const direct = Array.from(document.querySelectorAll("button.settings-trigger-button")).find(_isFlowElementShown);
+    if (direct) return direct;
+    const isRejectedCreditOrWarningBtn = (btn) => {
+      if (!btn || !_isFlowElementShown(btn) || _isFlowAgentControl(btn)) return true;
+      const iconText = Array.from(btn.querySelectorAll("mat-icon, .google-symbols"))
+        .map(ic => (ic.textContent || "").trim())
+        .join(" ");
+      const combined = [
+        btn.textContent || "",
+        btn.getAttribute?.("aria-label") || "",
+        btn.getAttribute?.("title") || "",
+        btn.className || "",
+        iconText,
+      ].join(" ");
+      return /(error|error_outline|warning|priority_high|report|credit|积分|点数|點數|不足|upgrade|升级|升級|volume_off|volume_up|mic_off|mute|静音|靜音|智能体|智慧體|\bagent\b)/i.test(combined);
+    };
+    const isLikelySummaryBtn = (btn) => {
+      if (!btn || isRejectedCreditOrWarningBtn(btn)) return false;
+      const txt = [btn.textContent || "", btn.getAttribute?.("aria-label") || ""].join(" ");
+      return /(视频|影片|图片|圖片|video|image|720p|360p|1080p|x[1-4]|秒|设置|設定|settings)/i.test(txt);
+    };
+    const submitBtns = Array.from(document.querySelectorAll("div.submit-controls button:not(.generate-icon-button)"))
+      .filter(b => _isFlowElementShown(b) && !_isFlowAgentControl(b));
+    const preferredSummaryBtn = submitBtns.find(isLikelySummaryBtn);
+    if (preferredSummaryBtn) return preferredSummaryBtn;
+    const cleanBtn = submitBtns.find(b => !isRejectedCreditOrWarningBtn(b));
+    if (cleanBtn) return cleanBtn;
+    const ariaFallback = Array.from(
+      document.querySelectorAll("button[aria-label*='设置'], button[aria-label*='設定'], button[aria-label*='Settings' i]")
+    ).find(b => _isFlowElementShown(b) && !_isFlowAgentControl(b));
+    return ariaFallback || null;
+  }
+
+  let lastObservedFlowPanelInfo = {
+    modelText: "",
+    creditCost: null,
+    hasDurationControl: null,
+    fixedDurationSec: null,
+    ts: 0,
+  };
+
+  function readFlowCreditCostFromOverlay(overlay) {
+    try {
+      const root = overlay || document.querySelector(".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay");
+      if (!root) return null;
+      const costEl = root.querySelector("flow-credit-cost-label, .settings-credit-cost, .credit-cost-label");
+      if (!costEl) return null;
+      const txt = String(costEl.textContent || "").replace(/,/g, "").replace(/\s+/g, " ").trim();
+      if (!txt) return null;
+      const m = txt.match(/(\d+)\s*(?:个|個)?\s*(?:点数|點數|积分|積分|credits?|points?)/i) || txt.match(/(\d+)/);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n) && n >= 0 && n <= 10000) return n;
+      }
+      if (/免费|免費|\bfree\b/i.test(txt)) return 0;
+    } catch (_) {}
+    return null;
+  }
+
+  function readDescribedByTooltipText(el) {
+    if (!el || typeof el.getAttribute !== "function") return "";
+    const parts = [];
+    const seen = new Set();
+    const collectFrom = (node) => {
+      if (!node || typeof node.getAttribute !== "function") return;
+      const aria = node.getAttribute("aria-label") || "";
+      const title = node.getAttribute("title") || "";
+      if (aria) parts.push(aria);
+      if (title) parts.push(title);
+      const db = node.getAttribute("aria-describedby") || "";
+      for (const id of db.split(/\s+/)) {
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const tipEl = typeof document.getElementById === "function" ? document.getElementById(id) : null;
+        if (tipEl && tipEl.textContent) parts.push(String(tipEl.textContent).trim());
+      }
+    };
+    collectFrom(el);
+    if (el.parentElement) collectFrom(el.parentElement);
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function detectInsufficientCreditsWarning() {
+    const promptRoot = document.querySelector("flow-prompt-box, .base-prompt-box, .prompt-box-container, .prompt-box");
+    if (!promptRoot) return false;
+    const rootText = String(promptRoot.textContent || "");
+    const creditWarnRe = /积分不足|點數不足|点数不足|余额不足|餘額不足|not enough credits|insufficient credits|out of credits/i;
+    if (creditWarnRe.test(rootText)) {
+      return true;
+    }
+    const genBtn = typeof findFlowGenerateButton === "function" ? findFlowGenerateButton() : null;
+    const genMissingOrDisabled = !genBtn || genBtn.disabled || genBtn.hasAttribute?.("disabled") ||
+      genBtn.getAttribute?.("aria-disabled") === "true" ||
+      genBtn.classList?.contains("mat-mdc-button-disabled") ||
+      genBtn.classList?.contains("flow-icon-button-disabled");
+    if (genMissingOrDisabled) {
+      if (genBtn) {
+        const genTip = readDescribedByTooltipText(genBtn);
+        if (creditWarnRe.test(genTip)) return true;
+      }
+      const submitControls = promptRoot.querySelector("div.submit-controls") || promptRoot;
+      const iconOrBtns = Array.from(submitControls.querySelectorAll("mat-icon, .google-symbols, button, [role='button']"));
+      for (const el of iconOrBtns) {
+        if (typeof fcIsVisible === "function" && !fcIsVisible(el)) continue;
+        const icons = el.matches?.("mat-icon, .google-symbols")
+          ? [el]
+          : Array.from(el.querySelectorAll?.("mat-icon, .google-symbols") || []);
+        const hasWarnIcon = icons.some(ic => /^(error|error_outline|warning|priority_high|report)$/i.test((ic.textContent || "").trim()));
+        if (hasWarnIcon) return true;
+        const label = [el.getAttribute?.("aria-label") || "", el.getAttribute?.("title") || "", readDescribedByTooltipText(el)].join(" ");
+        if (/积分不足|点数不足|點數不足|not enough credits|insufficient credits|out of credits/i.test(label)) return true;
+        if (/积分|点数|點數|credit|不足|warning|error/i.test(el.getAttribute?.("aria-label") || "")) return true;
+      }
+    }
+    return false;
+  }
+
+  function findFlowDurationSlider() {
+    const overlay = document.querySelector(".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay");
+    if (!overlay) return null;
+    const host = overlay.querySelector("flow-duration-slider, .duration-slider-section, [class*='duration-slider']");
+    const input =
+      host?.querySelector('input[type="range"]') ||
+      overlay.querySelector('mat-slider.duration-slider input[type="range"], mat-slider input[type="range"][aria-label*="时长"], mat-slider input[type="range"][aria-label*="時長"], mat-slider input[type="range"][aria-label*="duration" i], mat-slider input[type="range"], input[type="range"]');
+    if (!input) return null;
+    const sliderEl = input.closest("mat-slider") || host || overlay;
+    const valueLabelEl = () =>
+      (host || overlay).querySelector(".duration-slider-value, [class*='duration-slider-value']");
+    return { overlay, host: host || sliderEl, sliderEl, input, valueLabelEl };
+  }
+
   function findDurationGroup() {
     const overlay = document.querySelector(".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay");
     if (!overlay) return null;
-    const groups = Array.from(overlay.querySelectorAll("flow-toggles[aria-label], [role='radiogroup'][aria-label], select[aria-label], flow-toggles"));
-    return groups.find(group => /时长|時長|秒数|秒數|长度|長度|duration|length/i.test(group.getAttribute("aria-label") || "")) ||
-           groups.find(group => {
-             const btns = Array.from(group.querySelectorAll("mat-button-toggle, [role='radio'], option"));
-             return btns.length >= 2 && btns.some(b => /^\s*\d+\s*(秒|s|sec|seconds)\s*$/i.test(b.textContent || ""));
-           }) || null;
+    const isDurText = txt => /^\s*\d+\s*(秒|s|sec|seconds?)(?:\b|\s|\(|（|$)/i.test(String(txt || "").trim());
+    const groups = Array.from(overlay.querySelectorAll(
+      "flow-toggles[aria-label], mat-button-toggle-group[aria-label], [role='radiogroup'][aria-label], [role='group'][aria-label], select[aria-label], flow-toggles, mat-button-toggle-group, [role='radiogroup'], [role='group']"
+    ));
+    const byAria = groups.find(group => /时长|時長|秒数|秒數|长度|長度|duration|length/i.test(group.getAttribute("aria-label") || ""));
+    if (byAria) return byAria;
+    const byBtns = groups.find(group => {
+      const btns = Array.from(group.querySelectorAll("mat-button-toggle, [role='radio'], [role='tab'], option, button"));
+      const durBtns = btns.filter(b => isDurText(b.textContent || ""));
+      return durBtns.length >= 2;
+    });
+    if (byBtns) return byBtns;
+    // 兜底：若 Veo 3.1 Lite 的 4秒/6秒/8秒 按钮直接包在普通容器 div 下
+    const looseBtns = Array.from(overlay.querySelectorAll("mat-button-toggle, [role='radio'], button")).filter(b => isDurText(b.textContent || ""));
+    if (looseBtns.length >= 2) {
+      const parentCounts = new Map();
+      for (const b of looseBtns) {
+        const p = b.parentElement;
+        if (p && p !== overlay) parentCounts.set(p, (parentCounts.get(p) || 0) + 1);
+      }
+      for (const [p, cnt] of parentCounts.entries()) {
+        if (cnt >= 2) return p;
+      }
+      return overlay;
+    }
+    return null;
   }
 
-  async function applyDurationSetting(value) {
+  async function applyFlowDurationSlider(sliderInfo, wantSeconds) {
+    const num = (v, fb) => {
+      if (v === null || v === undefined || v === "") return fb;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fb;
+    };
+    const parseSecText = (txt) => {
+      const m = String(txt || "").trim().match(/(\d+(?:\.\d+)?)/);
+      return m ? Number(m[1]) : NaN;
+    };
+    const readSliderIndex = (inp, minV, maxV) => {
+      if (!inp) return NaN;
+      const ariaNow = inp.getAttribute("aria-valuenow");
+      const ariaTxt = String(inp.getAttribute("aria-valuetext") || "").trim();
+      const vAttr = inp.value;
+      const nVal = num(vAttr, NaN);
+      const nAriaNow = num(ariaNow, NaN);
+      const nAriaTxt = parseSecText(ariaTxt);
+      const ariaTxtHasUnit = /(秒|s\b|sec|seconds?)/i.test(ariaTxt);
+      const inBounds = (x) => Number.isFinite(x) && x >= minV && x <= maxV;
+      // 真实 Flow DOM 中 <input type="range" min="0" max="12" aria-valuetext="3"> 不带 value 属性，HTML5 会把 input.value 设为中位值 "6"；
+      // 当 aria-valuetext 为纯数字索引时，必须优先于 input.value 采信！
+      if (inBounds(nAriaNow)) return nAriaNow;
+      if (!ariaTxtHasUnit && inBounds(nAriaTxt)) return nAriaTxt;
+      return Number.isFinite(nVal) ? nVal : NaN;
+    };
+    const readDisplayedSeconds = (info) => {
+      const lbl = info?.valueLabelEl?.();
+      const s = parseSecText(lbl?.textContent || "");
+      if (Number.isFinite(s)) return Math.round(s);
+      const ariaTxt = String(info?.input?.getAttribute?.("aria-valuetext") || "").trim();
+      if (/(秒|s\b|sec|seconds?)/i.test(ariaTxt)) {
+        const s2 = parseSecText(ariaTxt);
+        if (Number.isFinite(s2)) return Math.round(s2);
+      }
+      if (info?.host && info.host !== info.overlay && typeof info.host.querySelectorAll === "function") {
+        for (const el of info.host.querySelectorAll("*")) {
+          if (el.children && el.children.length > 0) continue;
+          const m = String(el.textContent || "").trim().match(/^\s*(\d+(?:\.\d+)?)\s*(秒|s|sec|seconds?)\s*$/i);
+          if (m) return Math.round(Number(m[1]));
+        }
+      }
+      return NaN;
+    };
+    const readCreditCostHint = (info) => {
+      try {
+        const root = info?.overlay || document;
+        const costEl = root?.querySelector?.("flow-credit-cost-label, .credit-cost-label");
+        return String(costEl?.textContent || "").replace(/\s+/g, " ").trim();
+      } catch (_) {
+        return "";
+      }
+    };
+    const setNativeRangeVal = (inp, val) => {
+      const strVal = String(val);
+      try { if (typeof inp.focus === "function") inp.focus(); } catch (_) {}
+      try {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(inp, strVal);
+        else inp.value = strVal;
+      } catch (_) {
+        inp.value = strVal;
+      }
+      try {
+        inp.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertReplacementText", data: strVal }));
+      } catch (_) {
+        inp.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      }
+      inp.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    };
+    const getSliderTargetPoint = (info, targetIdx, minV, maxV) => {
+      const track =
+        info.sliderEl?.querySelector?.(".mdc-slider__track") ||
+        info.input ||
+        info.sliderEl;
+      if (!track || typeof track.getBoundingClientRect !== "function") return null;
+      const rect = track.getBoundingClientRect();
+      if (!rect || rect.width < 10) return null;
+      const span = Math.max(1, maxV - minV);
+      const ratio = Math.max(0, Math.min(1, (targetIdx - minV) / span));
+      return {
+        track,
+        cx: rect.left + ratio * rect.width,
+        cy: rect.top + rect.height / 2,
+      };
+    };
+    const clickSliderAtIndex = (info, targetIdx, minV, maxV) => {
+      const pt = getSliderTargetPoint(info, targetIdx, minV, maxV);
+      if (!pt) return { ok: false, cx: 0, cy: 0 };
+      const { track, cx, cy } = pt;
+      const evInit = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+      // Angular Material 17+ MatSliderThumb 将 pointerdown/mousedown 监听在 <input class="mdc-slider__input"> 上
+      const targets = (info.input && info.input !== track) ? [info.input, track] : [track];
+      for (const tgt of targets) {
+        if (!tgt || typeof tgt.dispatchEvent !== "function") continue;
+        try { if (typeof tgt.focus === "function") tgt.focus(); } catch (_) {}
+        try {
+          if (typeof PointerEvent === "function") {
+            tgt.dispatchEvent(new PointerEvent("pointerdown", { ...evInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+            tgt.dispatchEvent(new PointerEvent("pointermove", { ...evInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+          }
+        } catch (_) {}
+        tgt.dispatchEvent(new MouseEvent("mousedown", evInit));
+        try {
+          if (typeof PointerEvent === "function") {
+            window.dispatchEvent(new PointerEvent("pointerup", { ...evInit, buttons: 0, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+          }
+        } catch (_) {}
+        window.dispatchEvent(new MouseEvent("mouseup", { ...evInit, buttons: 0 }));
+        tgt.dispatchEvent(new MouseEvent("click", { ...evInit, buttons: 0 }));
+      }
+      return { ok: true, cx, cy };
+    };
+
+    const inp0 = sliderInfo.input;
+    const min = num(inp0.getAttribute("min") ?? inp0.min, 0);
+    const max = num(inp0.getAttribute("max") ?? inp0.max, 12);
+    const step = num(inp0.getAttribute("step") ?? inp0.step, 1) || 1;
+
+    const initSec = readDisplayedSeconds(sliderInfo);
+    const initIdx = readSliderIndex(inp0, min, max);
+    // Omni 1.2 的 <flow-duration-slider> 使用离散索引 0..7 (3..10s) 或 0..12 (3..15s)；动态由当前显示秒数与当前索引推算偏移量
+    let offset = 0;
+    if (Number.isFinite(initSec) && Number.isFinite(initIdx)) {
+      offset = Math.round(initSec - initIdx);
+    } else if (min === 0 && max >= 5 && max <= 15) {
+      offset = 3;
+    }
+
+    const minSec = Math.round(min + offset);
+    const maxSec = Math.round(max + offset);
+    let effectiveTarget = Math.round(wantSeconds);
+    if (effectiveTarget < minSec) {
+      console.warn(`[FlowUI] 目标时长 ${wantSeconds}s 低于滑块最小值 ${minSec}s，已自动调整为 ${minSec}s`);
+      effectiveTarget = minSec;
+    } else if (effectiveTarget > maxSec) {
+      console.warn(`[FlowUI] 目标时长 ${wantSeconds}s 超过滑块最大值 ${maxSec}s，已自动调整为 ${maxSec}s`);
+      effectiveTarget = maxSec;
+    }
+
+    const logConfirmed = (sec, tag = "") => {
+      const creditHint = readCreditCostHint(sliderInfo);
+      const extra = [tag, creditHint].filter(Boolean).join(" | ");
+      console.log(`[FlowUI] ✅ Flow 时长滑块已确认为 ${sec} 秒${extra ? ` (${extra})` : ""}`);
+    };
+
+    if (Number.isFinite(initSec) && initSec === effectiveTarget) {
+      logConfirmed(effectiveTarget, `范围 ${minSec}-${maxSec}s`);
+      return effectiveTarget;
+    }
+
+    const desiredIdx = Math.max(min, Math.min(max, Math.round((effectiveTarget - offset) / step) * step));
+    console.log(`[FlowUI] 🎚️ 调整 Flow 时长滑块: 当前=${initSec}s(idx=${initIdx}) -> 目标=${effectiveTarget}s(idx=${desiredIdx}, 范围=${minSec}-${maxSec}s)`);
+
+    // 策略 1: 直接写入原生 range value 并派发 input + change
+    setNativeRangeVal(inp0, desiredIdx);
+    await delay(140);
+    let fresh = findFlowDurationSlider() || sliderInfo;
+    let curSec = readDisplayedSeconds(fresh);
+    if (curSec === effectiveTarget) {
+      logConfirmed(curSec, "原生赋值");
+      return curSec;
+    }
+
+    // 策略 2: 模拟指针点击 <input>/轨道目标比例位置（兼容 Angular Material MDC Slider 指针驱动）
+    clickSliderAtIndex(fresh, desiredIdx, min, max);
+    await delay(160);
+    fresh = findFlowDurationSlider() || sliderInfo;
+    curSec = readDisplayedSeconds(fresh);
+    if (curSec === effectiveTarget) {
+      logConfirmed(curSec, "轨道点击");
+      return curSec;
+    }
+
+    // 策略 3: 闭环键盘逐格微调（ArrowLeft / ArrowRight 触发原生 mat-slider 步进并实时校验 .duration-slider-value）
+    const maxSteps = Math.max(15, Math.round((max - min) / step) + 4);
+    for (let s = 0; s < maxSteps; s++) {
+      if (isStopRequested) throw durationError("任务已停止");
+      fresh = findFlowDurationSlider() || sliderInfo;
+      curSec = readDisplayedSeconds(fresh);
+      if (curSec === effectiveTarget) {
+        logConfirmed(curSec, "键盘步进校准");
+        return curSec;
+      }
+      if (!Number.isFinite(curSec)) break;
+      const dir = curSec < effectiveTarget ? 1 : -1;
+      const curI = readSliderIndex(fresh.input, min, max);
+      const nextI = Number.isFinite(curI)
+        ? Math.max(min, Math.min(max, curI + dir * step))
+        : desiredIdx;
+      try { if (typeof fresh.input.focus === "function") fresh.input.focus(); } catch (_) {}
+      const keyName = dir > 0 ? "ArrowRight" : "ArrowLeft";
+      const keyCode = dir > 0 ? 39 : 37;
+      fresh.input.dispatchEvent(new KeyboardEvent("keydown", { key: keyName, code: keyName, keyCode, which: keyCode, bubbles: true, cancelable: true }));
+      setNativeRangeVal(fresh.input, nextI);
+      fresh.input.dispatchEvent(new KeyboardEvent("keyup", { key: keyName, code: keyName, keyCode, which: keyCode, bubbles: true }));
+      await delay(90);
+    }
+
+    // 策略 4: CDP 硬件级鼠标点击 (isTrusted=true)，带最多 3 次闭环微调
+    if (typeof sendToExtension === "function") {
+      try {
+        for (let cdpTry = 0; cdpTry < 4; cdpTry++) {
+          if (isStopRequested) throw durationError("任务已停止");
+          fresh = findFlowDurationSlider() || sliderInfo;
+          curSec = readDisplayedSeconds(fresh);
+          if (curSec === effectiveTarget) {
+            logConfirmed(curSec, "CDP 硬件点击");
+            return curSec;
+          }
+          const span = Math.max(1, max - min);
+          const curI = readSliderIndex(fresh.input, min, max);
+          let aimIdx = desiredIdx;
+          if (cdpTry > 0 && Number.isFinite(curSec) && Number.isFinite(curI)) {
+            aimIdx = Math.max(min, Math.min(max, desiredIdx + (desiredIdx - curI)));
+          }
+          const pt = getSliderTargetPoint(fresh, aimIdx, min, max);
+          if (!pt) break;
+          await sendToExtension("nativeClick", { x: Math.round(pt.cx), y: Math.round(pt.cy) });
+          await delay(180);
+          fresh = findFlowDurationSlider() || sliderInfo;
+          curSec = readDisplayedSeconds(fresh);
+          if (curSec === effectiveTarget) {
+            logConfirmed(curSec, cdpTry === 0 ? "CDP 硬件点击" : `CDP 硬件微调#${cdpTry}`);
+            return curSec;
+          }
+          if (!Number.isFinite(curSec) || Math.abs(curSec - effectiveTarget) > span) break;
+        }
+      } catch (cdpErr) {
+        if (cdpErr && cdpErr.configurationError) throw cdpErr;
+        console.warn("[FlowUI] CDP 滑块点击异常:", cdpErr);
+      }
+    }
+
+    fresh = findFlowDurationSlider() || sliderInfo;
+    const finalSec = readDisplayedSeconds(fresh);
+    if (finalSec === effectiveTarget) {
+      logConfirmed(finalSec);
+      return finalSec;
+    }
+    throw durationError(`调整 Flow 时长滑块后未能确认选中 ${effectiveTarget} 秒（当前显示：${Number.isFinite(finalSec) ? finalSec + " 秒" : "未识别"}），已阻止生成`);
+  }
+
+  async function applyDurationSetting(value, videoModel = "") {
     const target = normalizeDuration(value);
     if (target == null) return;
-    let group;
-    for (let attempt = 0; attempt < 10; attempt++) {
+    let slider = null;
+    let group = null;
+    const getOpenSettingsPanel = () => {
+      const nodes = Array.from(document.querySelectorAll(
+        ".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay"
+      ));
+      return nodes.find(el => el && el.isConnected !== false) || null;
+    };
+    const panelInitial = getOpenSettingsPanel();
+    const initialModelText = String(panelInitial?.querySelector?.(".model-select-trigger-content")?.textContent || "");
+    const initialIsOmni = /omni/i.test(String(videoModel || "")) || /omni/i.test(initialModelText);
+    // 普通号（非 Ultra）下的 Veo 3.1 - Lite 设置面板已直接渲染「输出数量 + 消耗 10 个点数」且无时长控件，仅短暂复核 3 次（~450ms）避免白等 2 秒
+    const initialNonOmniPanelSettled = Boolean(
+      !initialIsOmni &&
+      panelInitial &&
+      (panelInitial.querySelector("flow-credit-cost-label, .settings-credit-cost") ||
+       panelInitial.querySelector('flow-toggles[aria-label="输出数量"], flow-toggles[aria-label*="Outputs" i]'))
+    );
+    const maxAttempts = initialNonOmniPanelSettled ? 3 : 10;
+    const pollMs = initialNonOmniPanelSettled ? 150 : 200;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      slider = findFlowDurationSlider();
+      if (slider) break;
       group = findDurationGroup();
       if (group) break;
       if (isStopRequested) throw durationError("任务已停止");
-      await delay(200);
+      await delay(pollMs);
+    }
+    const panelNow = getOpenSettingsPanel();
+    const observedCost = readFlowCreditCostFromOverlay(panelNow);
+    const observedModelText = String(panelNow?.querySelector?.(".model-select-trigger-content")?.textContent || initialModelText || "").replace(/arrow_drop_down/gi, "").trim();
+    if (slider) {
+      const confirmedSec = await applyFlowDurationSlider(slider, target);
+      lastObservedFlowPanelInfo = {
+        modelText: observedModelText,
+        creditCost: readFlowCreditCostFromOverlay(panelNow) ?? observedCost,
+        hasDurationControl: true,
+        fixedDurationSec: null,
+        ts: Date.now(),
+      };
+      return confirmedSec;
     }
     if (!group) {
-      const panelOpen = document.querySelector(".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay");
-      if (panelOpen) {
-        console.warn(`[FlowUI] 当前模型设置面板中无时长选项（可能为固定时长模型），跳过 ${target} 秒设置`);
-        return;
+      if (panelNow) {
+        const isOmniModel = /omni/i.test(String(videoModel || "")) || /omni/i.test(observedModelText);
+        if (!isOmniModel) {
+          const summaryBtn = typeof findFlowSettingsTriggerButton === "function" ? findFlowSettingsTriggerButton() : null;
+          const summaryTxt = String(summaryBtn?.textContent || "");
+          const fixedMatch = summaryTxt.match(/(\d+)\s*(?:秒|s\b)/i);
+          const fixedSec = fixedMatch ? parseInt(fixedMatch[1], 10) : 8;
+          lastObservedFlowPanelInfo = {
+            modelText: observedModelText || String(videoModel || ""),
+            creditCost: observedCost,
+            hasDurationControl: false,
+            fixedDurationSec: Number.isFinite(fixedSec) ? fixedSec : 8,
+            ts: Date.now(),
+          };
+          const costNote = observedCost != null ? `，页面计费=${observedCost}积分` : "";
+          console.log(`[FlowUI] ℹ️ 当前账号模型「${observedModelText || videoModel || "Veo 3.1 - Lite"}」为固定时长模式（${lastObservedFlowPanelInfo.fixedDurationSec}秒${costNote}，无时长选择器），跳过 ${target} 秒切换`);
+          return lastObservedFlowPanelInfo.fixedDurationSec;
+        }
+        const summaryBtn = findFlowSettingsTriggerButton();
+        const summaryTxt = String(summaryBtn?.textContent || "");
+        if (new RegExp(`(?:^|\\D)${target}\\s*(?:秒|s\\b)`, "i").test(summaryTxt)) {
+          console.log(`[FlowUI] ✅ 设置按钮摘要已确认目标时长 ${target} 秒`);
+          return target;
+        }
+        const controlsDiag = Array.from(panelNow.querySelectorAll("input, mat-slider, flow-toggles, [role='slider'], [role='radiogroup'], select"))
+          .slice(0, 12)
+          .map(el => `${(el.tagName || "").toLowerCase()}${el.className ? "." + String(el.className).trim().split(/\s+/).slice(0, 2).join(".") : ""}[type=${el.getAttribute?.("type") || ""},aria=${el.getAttribute?.("aria-label") || ""}]`)
+          .join("; ");
+        console.warn(`[FlowUI] ❌ Omni 设置面板未识别到时长控件，控件摘要: ${controlsDiag || "无"}`);
+        throw durationError(`Omni 1.2 设置面板中未找到时长滑块/选项，无法确认 ${target} 秒（已阻止生成以免按旧时长误扣积分），请检查 Flow 设置面板`);
       }
       throw durationError(`找不到视频时长选项，无法确认 ${target} 秒；请检查当前模型的设置面板`);
     }
-    const options = () => Array.from(group.querySelectorAll("mat-button-toggle, [role='radio'], option"));
     const secondsOf = option => {
-      try { return normalizeDuration(option.textContent.trim()); } catch (_) { return null; }
+      try {
+        let raw = "";
+        if (typeof option.cloneNode === "function" && typeof option.querySelectorAll === "function") {
+          const clone = option.cloneNode(true);
+          clone.querySelectorAll("mat-icon, .google-symbols").forEach(ic => ic.remove());
+          raw = (clone.textContent || "").trim();
+        } else {
+          raw = String(option.textContent || "").trim();
+        }
+        const m = raw.match(/^\s*(\d+(?:\.\d+)?)\s*(?:秒|s|sec|seconds?)(?:\b|\s|\(|（|$)/i);
+        if (m) {
+          const n = Number(m[1]);
+          if (Number.isFinite(n) && n > 0) return n;
+        }
+        return normalizeDuration(raw);
+      } catch (_) {
+        return null;
+      }
     };
-    const selected = option => option.selected === true || option.classList.contains("mat-button-toggle-checked") ||
-      option.getAttribute("aria-checked") === "true" || option.querySelector("button")?.getAttribute("aria-checked") === "true" ||
-      option.querySelector("button")?.getAttribute("aria-pressed") === "true";
+    const options = () => {
+      const primary = Array.from(group.querySelectorAll("mat-button-toggle, [role='radio'], [role='tab'], option"));
+      if (primary.some(item => secondsOf(item) != null)) return primary;
+      return Array.from(group.querySelectorAll("button")).filter(item => secondsOf(item) != null);
+    };
+    const selected = option => {
+      if (!option) return false;
+      if (option.selected === true) return true;
+      const cls = option.classList;
+      if (cls && (cls.contains("mat-button-toggle-checked") || cls.contains("selected") || cls.contains("active"))) return true;
+      if (option.getAttribute?.("aria-checked") === "true" || option.getAttribute?.("aria-pressed") === "true" || option.getAttribute?.("aria-selected") === "true") return true;
+      const innerBtn = option.querySelector?.("button");
+      if (innerBtn && (innerBtn.getAttribute?.("aria-checked") === "true" || innerBtn.getAttribute?.("aria-pressed") === "true" || innerBtn.getAttribute?.("aria-selected") === "true")) return true;
+      return false;
+    };
 
     let effectiveTarget = target;
     let option = options().find(item => secondsOf(item) === effectiveTarget);
     if (!option) {
       const availableOpts = options().map(item => ({ item, sec: secondsOf(item) })).filter(x => x.sec != null);
       if (availableOpts.length > 0) {
-        availableOpts.sort((a, b) => Math.abs(a.sec - target) - Math.abs(b.sec - target));
-        option = availableOpts[0].item;
-        effectiveTarget = availableOpts[0].sec;
-        console.warn(`[FlowUI] 当前模型不支持 ${target} 秒，已自动匹配最接近的可用时长: ${effectiveTarget} 秒`);
+        availableOpts.sort((a, b) => a.sec - b.sec);
+        // 离散时长模型（如 Veo 3.1 Lite 4/6/8 秒）优先向上取最接近的可用档位，避免口播被截断；超过最大档位则取最大档位
+        const ceilOpt = availableOpts.find(x => x.sec >= target) || availableOpts[availableOpts.length - 1];
+        option = ceilOpt.item;
+        effectiveTarget = ceilOpt.sec;
+        console.warn(`[FlowUI] 当前模型不支持 ${target} 秒，已自动匹配可用时长: ${effectiveTarget} 秒 (可选: ${availableOpts.map(x => x.sec).join("/")})`);
       } else {
         throw durationError(`当前模型不支持 ${target} 秒；可选时长：${options().map(secondsOf).filter(v => v != null).join("、") || "未识别"}`);
       }
     }
-    if (!selected(option)) {
+    const clickOptionBtn = async (optEl) => {
       if (group.tagName === "SELECT") {
-        group.value = option.value;
+        group.value = optEl.value;
         group.dispatchEvent(new Event("change", { bubbles: true }));
-      } else {
-        const button = option.querySelector("button") || option;
-        if (button.disabled || button.getAttribute("aria-disabled") === "true") throw durationError(`${effectiveTarget} 秒选项不可用`);
-        button.click();
+        return;
       }
+      const button = optEl.querySelector?.("button") || optEl;
+      if (button.disabled || button.getAttribute?.("aria-disabled") === "true") throw durationError(`${effectiveTarget} 秒选项不可用`);
+      if (typeof simulateClick === "function") simulateClick(button);
+      else button.click();
+    };
+    if (!selected(option)) {
+      await clickOptionBtn(option);
     }
+    let cdpTried = false;
     for (let attempt = 0; attempt < 10; attempt++) {
       group = findDurationGroup();
-      if (group && options().some(item => secondsOf(item) === effectiveTarget && selected(item))) return;
+      if (group && options().some(item => secondsOf(item) === effectiveTarget && selected(item))) {
+        const panelAfter = getOpenSettingsPanel();
+        lastObservedFlowPanelInfo = {
+          modelText: observedModelText || String(videoModel || ""),
+          creditCost: readFlowCreditCostFromOverlay(panelAfter) ?? observedCost,
+          hasDurationControl: true,
+          fixedDurationSec: null,
+          ts: Date.now(),
+        };
+        const costNote = lastObservedFlowPanelInfo.creditCost != null ? ` (计费=${lastObservedFlowPanelInfo.creditCost}积分)` : "";
+        console.log(`[FlowUI] ✅ Flow 时长按钮已确认为 ${effectiveTarget} 秒${costNote}`);
+        return effectiveTarget;
+      }
+      if (attempt === 3 && !cdpTried && group && typeof sendToExtension === "function") {
+        const curOpt = options().find(item => secondsOf(item) === effectiveTarget);
+        const btn = curOpt?.querySelector?.("button") || curOpt;
+        const rect = btn?.getBoundingClientRect?.();
+        if (rect && rect.width > 4 && rect.height > 4) {
+          cdpTried = true;
+          try {
+            await sendToExtension("nativeClick", { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) });
+          } catch (_) {}
+        }
+      }
       if (isStopRequested) throw durationError("任务已停止");
       await delay(200);
     }
@@ -4730,11 +7189,15 @@
   // 自动切换生成模型 (在设置面板内部操作)
   // ----------------------------------------------------
   const MODEL_DISPLAY_NAMES = {
-    "omni_1_1_flash": "Omni 1.1 Flash",
+    "omni_1_2_flash": "Omni 1.2 Flash",
+    "omni_1_1_flash": "Omni 1.2 Flash",
     "veo_3_1_lite": "Veo 3.1 - Lite",
+    "veo_3_1_lite_ultra": "Veo 3.1 - Lite",
+    "veo_3_1_lite_low_priority": "Veo 3.1 - Lite [Lower Priority]",
+    "veo-3.1-lite-no-watermark-public": "Veo 3.1 - Lite [Lower Priority]",
+    "veo_3_1_lite_no_watermark_public": "Veo 3.1 - Lite [Lower Priority]",
     "veo_3_1_fast": "Veo 3.1 - Fast",
     "veo_3_1_quality": "Veo 3.1 - Quality",
-    "veo_3_1_lite_low_priority": "Veo 3.1 - Lite [Lower Priority]",
     "veo_fast": "Veo 3.1 - Fast",
     "veo_2": "Veo 2",
     "VIDEO_REFERENCES": "VIDEO_REFERENCES"
@@ -4744,13 +7207,20 @@
     if (!candidateText || !targetDisplayName) return false;
     const candLower = candidateText.toLowerCase();
     const targLower = targetDisplayName.toLowerCase();
-    // 严格区分普通版与 [Lower Priority] 低优先级版本
-    const candIsLowPrio = /lower\s*priority|low\s*priority|低优先级|低優先/i.test(candLower);
-    const targIsLowPrio = targetModelId === "veo_3_1_lite_low_priority" || /lower\s*priority|low\s*priority|低优先级|低優先/i.test(targLower);
+    // 严格区分普通付费版 (Veo 3.1 - Lite) 与 Ultra 免费低优先级版 (Veo 3.1 - Lite [Lower Priority] / veo-3.1-lite-no-watermark-public)
+    const lowPrioRe = /lower\s*priority|low[\s\-_]*priority|no[\s\-_]*watermark|低优先级|低優先|无水印|無水印/i;
+    const candIsLowPrio = lowPrioRe.test(candLower);
+    const targIsLowPrio = (
+      targetModelId === "veo_3_1_lite_low_priority" ||
+      targetModelId === "veo-3.1-lite-no-watermark-public" ||
+      targetModelId === "veo_3_1_lite_no_watermark_public" ||
+      lowPrioRe.test(targLower)
+    );
     if (candIsLowPrio !== targIsLowPrio) return false;
 
     const stripTags = (s) => s
       .replace(/\[.*?\]/g, "")
+      .replace(/[()（）]/g, "")
       .replace(/测试版|測試版|beta|arrow_drop_down|check/gi, "")
       .replace(/[\s\-_.]+/g, "")
       .trim();
@@ -4758,100 +7228,224 @@
     const candNorm = stripTags(candLower);
     const targNorm = stripTags(targLower);
     if (!candNorm || !targNorm) return false;
+    if (candIsLowPrio && targIsLowPrio && candNorm.includes("veo31") && candNorm.includes("lite")) {
+      return true;
+    }
     return candNorm === targNorm || candNorm.includes(targNorm) || targNorm.includes(candNorm);
   }
 
-  // 在设置面板内部切换模型 (overlay = flow-prompt-box-settings 面板元素，兼容简中/繁中/英文)
+  function findModelTriggerButtonInOverlay(overlay) {
+    const isConnectedNode = (n) => !!n && n.isConnected !== false;
+    const looksLikeModelBtn = (btn) => {
+      if (!isConnectedNode(btn) || btn.getAttribute?.("role") === "menuitem") return false;
+      const txt = (btn.textContent || "").replace(/arrow_drop_down/gi, "").trim();
+      return /omni\s*1\.\d|veo\s*3\.\d|veo\s*2/i.test(txt);
+    };
+    const searchRoot = (root) => {
+      if (!isConnectedNode(root)) return null;
+      // 1) 优先通过 .model-select-trigger-content（最精确，不受其他 mat-mdc-menu-trigger 干扰）
+      const contentEl = root.querySelector(".model-select-trigger-content");
+      if (contentEl && isConnectedNode(contentEl)) {
+        const b = contentEl.closest("button");
+        if (isConnectedNode(b)) return b;
+      }
+      // 2) 通过模型专属 aria-label
+      const ariaBtn = root.querySelector(
+        'button[aria-label="选择模型系列"], button[aria-label="選取模型系列"], ' +
+        'button[aria-label*="模型"], button[aria-label*="model" i]'
+      );
+      if (isConnectedNode(ariaBtn) && ariaBtn.getAttribute?.("role") !== "menuitem") return ariaBtn;
+      // 3) 扫描所有按钮文本包含 Omni 1.2 / Veo 3.1 / Veo 2 的触发按钮（完全免疫 aria-label / class 改名）
+      const allBtns = Array.from(root.querySelectorAll("button"));
+      const textHit = allBtns.find(looksLikeModelBtn);
+      if (textHit) return textHit;
+      return null;
+    };
+
+    let btn = searchRoot(overlay);
+    if (btn) return btn;
+    const panelGlobal = Array.from(document.querySelectorAll(
+      ".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay"
+    )).find(isConnectedNode) || null;
+    if (panelGlobal && panelGlobal !== overlay) {
+      btn = searchRoot(panelGlobal);
+      if (btn) return btn;
+    }
+    const globalContent = document.querySelector(".model-select-trigger-content");
+    if (isConnectedNode(globalContent)) {
+      const b = globalContent.closest("button");
+      if (isConnectedNode(b)) return b;
+    }
+    return null;
+  }
+
+  function readModelTriggerText(triggerBtn) {
+    if (!triggerBtn) return "";
+    const span = triggerBtn.querySelector?.(".model-select-trigger-content") || triggerBtn.querySelector?.("span.label");
+    return (span?.textContent || triggerBtn.textContent || "").replace(/arrow_drop_down/gi, "").trim();
+  }
+
+  function findOpenModelMenuEntries() {
+    // 严格定位 Angular Material 模型下拉菜单 (.mat-mdc-menu-content flow-menu-item / [role="menuitem"])，绝不被设置面板里的无关 span.label 干扰
+    const containers = Array.from(document.querySelectorAll(
+      '.cdk-overlay-container .flow-model-picker-panel .mat-mdc-menu-content, .flow-model-picker-panel .mat-mdc-menu-content, .cdk-overlay-container .mat-mdc-menu-content, .mat-mdc-menu-content, .mat-mdc-menu-panel, .cdk-overlay-container [role="menu"]'
+    )).filter(box => box && box.isConnected !== false);
+    const seen = new Set();
+    const entries = [];
+    for (const box of containers) {
+      const btns = Array.from(box.querySelectorAll('flow-menu-item button[role="menuitem"], button.mat-mdc-menu-item[role="menuitem"], button[role="menuitem"], [role="menuitem"]'));
+      for (const btn of btns) {
+        if (!btn || btn.isConnected === false || seen.has(btn)) continue;
+        seen.add(btn);
+        const labelEl = btn.querySelector("span.label, .item-text .label, .item-text");
+        const text = (labelEl?.textContent || btn.textContent || "").replace(/check|arrow_drop_down/gi, "").trim();
+        if (!text) continue;
+        if (/omni|veo/i.test(text)) {
+          entries.push({ btn, text, isSelected: !!btn.closest?.("flow-menu-item.selected") });
+        }
+      }
+    }
+    return entries;
+  }
+
+  async function clickElementWithCdpFallback(el, useCdp = false) {
+    if (!el) return;
+    try { el.scrollIntoView?.({ block: "center", inline: "center" }); } catch (_) {}
+    if (!useCdp) {
+      try {
+        if (typeof simulateClick === "function") {
+          simulateClick(el);
+        } else {
+          el.click();
+        }
+      } catch (_) {
+        try { el.click(); } catch (_2) {}
+      }
+      return;
+    }
+    if (typeof sendToExtension === "function" && typeof el.getBoundingClientRect === "function") {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          await sendToExtension("nativeClick", {
+            x: Math.round(rect.left + rect.width / 2),
+            y: Math.round(rect.top + rect.height / 2),
+          });
+          return;
+        }
+      } catch (e) {
+        console.warn("[FlowUI] CDP nativeClick 模型菜单异常:", e);
+      }
+    }
+    try { el.click(); } catch (_) {}
+  }
+
+  // 在设置面板内部切换模型 (overlay = flow-prompt-box-settings 面板元素，兼容简中/繁中/英文，带闭环校验与 CDP 兜底)
   async function switchModelInPanel(overlay, targetModelId) {
     const targetDisplayName = MODEL_DISPLAY_NAMES[targetModelId] || targetModelId;
     console.log(`[FlowUI] 🔄 面板内模型切换: 目标="${targetDisplayName}" (ID=${targetModelId})`);
 
-    const modelBtnSelector = 'button[aria-label="选择模型系列"], button[aria-label="選取模型系列"], button[aria-label*="模型"], button[aria-label*="model" i], button.mat-mdc-menu-trigger';
-
-    // 1. 在设置面板内查找模型选择器按钮
-    let triggerBtn = overlay.querySelector(modelBtnSelector);
-    if (!triggerBtn) {
-      // 回退: 通过 .model-select-trigger-content 子元素
-      const triggerContent = overlay.querySelector('.model-select-trigger-content');
-      triggerBtn = triggerContent?.closest('button');
-      if (triggerBtn) console.log("[FlowUI] 通过 .model-select-trigger-content 回退找到模型按钮");
-    }
-    if (!triggerBtn) {
-      // 回退: 在整个页面中查找 (可能在 overlay 外层)
-      triggerBtn = document.querySelector('flow-prompt-box-settings ' + modelBtnSelector) ||
-                   document.querySelector('button[aria-label="选择模型系列"], button[aria-label="選取模型系列"], button[aria-label*="model family" i]');
-      if (!triggerBtn) {
-        const triggerContent = document.querySelector('.model-select-trigger-content');
-        triggerBtn = triggerContent?.closest('button');
-      }
-      if (triggerBtn) console.log("[FlowUI] 在页面全局找到模型按钮");
-    }
-
+    let triggerBtn = findModelTriggerButtonInOverlay(overlay);
     if (!triggerBtn) {
       console.warn("[FlowUI] ❌ 未找到模型选择按钮，跳过模型切换");
       return false;
     }
 
-    // 2. 读取当前模型名称
-    const currentModelSpan = triggerBtn.querySelector('.model-select-trigger-content');
-    const currentModelText = (currentModelSpan?.textContent || triggerBtn.textContent || "")
-      .replace(/arrow_drop_down/gi, "").trim();
+    // 1. 读取当前模型名称，若已匹配则无需切换
+    const currentModelText = readModelTriggerText(triggerBtn);
     console.log(`[FlowUI] 当前页面模型: "${currentModelText}"`);
-
-    // 3. 判断是否需要切换
     if (isModelNameMatch(currentModelText, targetDisplayName, targetModelId)) {
       console.log(`[FlowUI] ✅ 当前模型已经是 "${currentModelText}"，无需切换`);
-      return false; // 没有切换
+      return false;
     }
 
     console.log(`[FlowUI] ⚠️ 当前模型 "${currentModelText}" ≠ 目标 "${targetDisplayName}"，正在自动切换...`);
 
-    // 4. 点击触发按钮打开下拉菜单
-    console.log("[FlowUI] 点击模型选择器按钮...");
-    triggerBtn.click();
-    await delay(800);
+    const getLiveSettingsOverlay = () => {
+      const nodes = Array.from(document.querySelectorAll(
+        ".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay"
+      ));
+      const connected = nodes.find(el => el && el.isConnected !== false);
+      if (connected) return connected;
+      return (overlay && overlay.isConnected !== false) ? overlay : null;
+    };
 
-    // 5. 在下拉菜单中查找目标模型选项
-    let targetMenuItem = null;
-
-    // 策略 A: 查找 span.label 文本
-    const labelElements = document.querySelectorAll('.cdk-overlay-container span.label, .cdk-overlay-container .item-text .label, .cdk-overlay-container [role="menuitem"] span');
-    console.log(`[FlowUI] 下拉菜单中找到 ${labelElements.length} 个 label 元素`);
-    for (const label of labelElements) {
-      const labelText = (label.textContent || "").trim();
-      if (isModelNameMatch(labelText, targetDisplayName, targetModelId)) {
-        // 向上查找可点击的按钮
-        targetMenuItem = label.closest('button') || label.closest('flow-menu-item')?.querySelector('button') || label.closest('[role="menuitem"]') || label;
-        console.log(`[FlowUI] ✅ 找到目标: "${labelText}" -> ${targetMenuItem.tagName}`);
-        break;
+    const openDropdownAndGetEntries = async (preferCdp) => {
+      let existing = findOpenModelMenuEntries();
+      if (existing.length > 0) return existing;
+      const liveOv = getLiveSettingsOverlay();
+      const freshTrigger = findModelTriggerButtonInOverlay(liveOv) || (triggerBtn && triggerBtn.isConnected !== false ? triggerBtn : null);
+      if (!freshTrigger) return [];
+      await clickElementWithCdpFallback(freshTrigger, preferCdp);
+      for (let w = 0; w < 8; w++) {
+        await delay(180);
+        existing = findOpenModelMenuEntries();
+        if (existing.length > 0) return existing;
       }
-    }
+      return [];
+    };
 
-    // 策略 B: 遍历菜单按钮
-    if (!targetMenuItem) {
-      const allMenuBtns = document.querySelectorAll('.cdk-overlay-container button, .cdk-overlay-container [role="menuitem"]');
-      for (const btn of allMenuBtns) {
-        const btnText = (btn.textContent || "").trim();
-        if (isModelNameMatch(btnText, targetDisplayName, targetModelId)) {
-          targetMenuItem = btn;
-          console.log(`[FlowUI] ✅ 策略 B 找到: "${btnText.substring(0, 50)}"`);
-          break;
+    const verifyModelSwitched = async () => {
+      for (let chk = 0; chk < 8; chk++) {
+        await delay(200);
+        // 严禁回落到已脱离 DOM (isConnected=false) 的旧 overlay，否则会读到切模型前的旧文案（如 Omni 1.2 Flash）导致误判失败！
+        const curOverlay = getLiveSettingsOverlay();
+        const freshBtn = curOverlay ? findModelTriggerButtonInOverlay(curOverlay) : null;
+        if (!curOverlay || !freshBtn) {
+          // 切换模型有时会关闭整个设置面板，由调用方重新打开后再做最终校验
+          return { confirmed: true, panelClosed: true, text: "" };
+        }
+        const nowText = readModelTriggerText(freshBtn);
+        if (isModelNameMatch(nowText, targetDisplayName, targetModelId)) {
+          return { confirmed: true, panelClosed: false, text: nowText };
         }
       }
+      const curOverlay = getLiveSettingsOverlay();
+      const freshBtn = curOverlay ? findModelTriggerButtonInOverlay(curOverlay) : null;
+      return { confirmed: false, panelClosed: !curOverlay || !freshBtn, text: readModelTriggerText(freshBtn) };
+    };
+
+    // 2. 先尝试常规 DOM 点击，若菜单未弹出或点击未生效则自动升级为 CDP 硬件点击
+    let lastMenuLabels = [];
+    for (const useCdp of [false, true]) {
+      const entries = await openDropdownAndGetEntries(useCdp);
+      if (entries.length === 0) {
+        console.warn(`[FlowUI] ${useCdp ? "CDP 硬件点击" : "DOM 点击"}未能展开模型下拉菜单`);
+        continue;
+      }
+      lastMenuLabels = entries.map(e => e.text);
+      console.log(`[FlowUI] 下拉菜单可用模型 (${entries.length} 个): ${lastMenuLabels.join(" | ")}`);
+
+      const hit = entries.find(e => isModelNameMatch(e.text, targetDisplayName, targetModelId));
+      if (!hit) {
+        console.warn(`[FlowUI] ❌ 下拉菜单中未找到 "${targetDisplayName}"（当前菜单项: ${lastMenuLabels.join(" / ")}），关闭菜单`);
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, composed: true }));
+        await delay(300);
+        throw durationError(`Flow 模型下拉菜单中未找到「${targetDisplayName}」（可用模型：${lastMenuLabels.join("、")}），已阻止生成以免误用错误模型`);
+      }
+
+      console.log(`[FlowUI] 🎯 ${useCdp ? "[CDP 硬件点击]" : "[DOM 点击]"} 选中目标模型: "${hit.text}"`);
+      await clickElementWithCdpFallback(hit.btn, useCdp);
+      const v = await verifyModelSwitched();
+      if (v.confirmed) {
+        await delay(v.panelClosed ? 600 : 400);
+        console.log(`[FlowUI] ✅ 模型切换已确认生效: "${v.text || hit.text}"${v.panelClosed ? "（设置面板已收起，将在重开后复核）" : ""}`);
+        return true;
+      }
+      console.warn(`[FlowUI] ⚠️ ${useCdp ? "CDP" : "DOM"} 点击「${hit.text}」后当前模型仍显示为 "${v.text}"，准备降级重试...`);
     }
 
-    if (targetMenuItem) {
-      console.log(`[FlowUI] 🎯 正在点击目标模型...`);
-      targetMenuItem.click();
-      await delay(1500); // 等待模型切换后页面/面板更新
-      console.log(`[FlowUI] ✅ 模型切换完成!`);
-      return true; // 模型已切换
-    } else {
-      console.warn(`[FlowUI] ❌ 下拉菜单中未找到 "${targetDisplayName}"，关闭菜单`);
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
-      await delay(300);
-      return false;
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, composed: true }));
+    await delay(250);
+    const curOverlay = getLiveSettingsOverlay();
+    const finalText = curOverlay ? readModelTriggerText(findModelTriggerButtonInOverlay(curOverlay)) : "";
+    if (finalText && isModelNameMatch(finalText, targetDisplayName, targetModelId)) {
+      return true;
     }
+    throw durationError(
+      `未能将 Flow 模型切换为「${targetDisplayName}」（当前仍为「${finalText || currentModelText || "未识别"}」` +
+      `${lastMenuLabels.length ? "，菜单项：" + lastMenuLabels.join("、") : ""}），已阻止生成以免误用错误模型/误扣积分`
+    );
   }
 
   async function syncPageVideoSettings(settings) {
@@ -4872,7 +7466,7 @@
           resolution: targetRes,
           aspectRatio: targetAspect === "ASPECT_RATIO_9_16" ? "PORTRAIT" : (targetAspect === "ASPECT_RATIO_1_1" ? "SQUARE" : "LANDSCAPE"),
           outputsPerPrompt: targetCount,
-          videoModelFamilyId: videoModel || "omni_1_1_flash",
+          videoModelFamilyId: videoModel || "omni_1_2_flash",
           mode: targetFootage
         });
       }
@@ -4880,10 +7474,7 @@
       console.warn("[FlowUI] promptBoxStore 兜底更新提示:", storeErr);
     }
 
-    const findSettingsTriggerBtn = () =>
-      document.querySelector("button.settings-trigger-button") ||
-      document.querySelector("div.submit-controls button:not(.generate-icon-button)") ||
-      document.querySelector("button[aria-label*='设置'], button[aria-label*='設定'], button[aria-label*='Settings' i]");
+    const findSettingsTriggerBtn = findFlowSettingsTriggerButton;
 
     // 1. 定位页面底部的设置按钮 (模型切换后页面可能重新渲染，需要重试)
     let settingsBtn = null;
@@ -4943,8 +7534,45 @@
       throw durationError("未打开 Flow 设置面板，无法设置任务秒数");
     }
 
-    // 3. 通用切换助手：支持简中/繁中/英文多语言 aria-label 列表，并自带图标/文字全组扫描兜底
+    const querySettingsOverlay = () => {
+      const candidates = Array.from(document.querySelectorAll(
+        ".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay"
+      ));
+      return candidates.find(el => el && el.isConnected !== false && (typeof fcIsVisible !== "function" || fcIsVisible(el))) || candidates[0] || null;
+    };
+
+    const ensureSettingsOverlayOpen = async (reason = "") => {
+      let cur = (overlay && overlay.isConnected !== false && (typeof fcIsVisible !== "function" || fcIsVisible(overlay)))
+        ? overlay
+        : querySettingsOverlay();
+      if (cur) {
+        overlay = cur;
+        return overlay;
+      }
+      if (reason) console.log(`[FlowUI] 设置面板已关闭 (${reason})，正在自动重新打开...`);
+      for (let retry = 0; retry < 3; retry++) {
+        const freshBtn = findSettingsTriggerBtn() || settingsBtn;
+        if (freshBtn) freshBtn.click();
+        for (let wait = 0; wait < 8; wait++) {
+          await delay(350);
+          cur = querySettingsOverlay();
+          if (cur) {
+            overlay = cur;
+            return overlay;
+          }
+        }
+        await delay(400);
+      }
+      return null;
+    };
+
+    // 3. 通用切换助手：每次查询前自动校验 overlay 是否仍挂载在 DOM 中，防止切换模型/视频类型后误读已脱离的旧节点
     function setToggle(ariaLabels, matcher) {
+      if (!overlay || overlay.isConnected === false) {
+        const refreshed = querySettingsOverlay();
+        if (refreshed) overlay = refreshed;
+      }
+      if (!overlay) return false;
       const labelList = Array.isArray(ariaLabels) ? ariaLabels : [ariaLabels];
       let toggleGroup = null;
       for (const lbl of labelList) {
@@ -4977,10 +7605,11 @@
               const btn = t.querySelector("button.mat-button-toggle-button") || t.querySelector("button") || t;
               console.log(`[FlowUI] 切换设置 [${labelList[0]}] -> ${pureText || icon}`);
               btn.click();
+              return "switched";
             } else {
               console.log(`[FlowUI] 设置 [${labelList[0]}] 已经是目标状态: ${pureText || icon}`);
+              return "already";
             }
-            return true;
           }
         }
       }
@@ -4996,24 +7625,21 @@
     if (videoModel) {
       const modelSwitched = await switchModelInPanel(overlay, videoModel);
       if (modelSwitched) {
-        // 模型切换后设置面板可能已经关闭或重新渲染，需要重新打开
+        // 模型切换后设置面板可能已经关闭或重新渲染，需要重新打开并在新面板上二次确认目标模型已生效
         console.log("[FlowUI] 模型已切换，检查设置面板是否需要重新打开...");
-        overlay = document.querySelector(".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay");
-        if (!overlay) {
-          console.log("[FlowUI] 设置面板已关闭，重新打开...");
-          for (let retry = 0; retry < 3; retry++) {
-            const freshBtn = findSettingsTriggerBtn();
-            if (freshBtn) freshBtn.click();
-            for (let wait = 0; wait < 8; wait++) {
-              await delay(400);
-              overlay = document.querySelector(".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay");
-              if (overlay) break;
-            }
-            if (overlay) break;
-            await delay(500);
-          }
-          if (!overlay) {
-            throw durationError("模型切换后无法重新打开设置面板");
+        const liveOverlay = await ensureSettingsOverlayOpen("模型切换后");
+        if (!liveOverlay) {
+          throw durationError("模型切换后无法重新打开设置面板");
+        }
+        const postBtn = findModelTriggerButtonInOverlay(liveOverlay);
+        const postTxt = readModelTriggerText(postBtn);
+        const wantName = MODEL_DISPLAY_NAMES[videoModel] || videoModel;
+        if (postTxt && !isModelNameMatch(postTxt, wantName, videoModel)) {
+          console.warn(`[FlowUI] ⚠️ 重开设置面板后检测到模型仍为 "${postTxt}"，执行二次切换 -> "${wantName}"`);
+          await switchModelInPanel(liveOverlay, videoModel);
+          const liveOverlay2 = await ensureSettingsOverlayOpen("二次切换模型后");
+          if (!liveOverlay2) {
+            throw durationError("二次切换模型后无法重新打开设置面板");
           }
         }
         console.log("[FlowUI] 设置面板已就绪，继续配置其他参数...");
@@ -5021,18 +7647,22 @@
     }
 
     // (a) 模式: 再次确认切换为“视频 / 影片 / Video”
+    await ensureSettingsOverlayOpen("设置模式前");
     setToggle(["模式", "Mode"], (text, icon) => /(视频|影片|video)/i.test(text) || icon === "videocam");
     await delay(150);
 
     // (b) 视频类型: 切换为“帧 / 影格 / Frames”或“素材 / Ingredients”
+    await ensureSettingsOverlayOpen("设置视频类型前");
+    let footageSwitchRes = false;
     if (targetFootage === "VIDEO_FRAMES") {
-      setToggle(["视频类型", "影片類型", "Video type", "Type"], (text, icon) => /(帧|影格|frame)/i.test(text) || icon === "crop_free");
+      footageSwitchRes = setToggle(["视频类型", "影片類型", "Video type", "Type"], (text, icon) => /(帧|影格|frame)/i.test(text) || icon === "crop_free");
     } else {
-      setToggle(["视频类型", "影片類型", "Video type", "Type"], (text, icon) => /(素材|原料|ingredient|reference)/i.test(text) || icon === "chrome_extension");
+      footageSwitchRes = setToggle(["视频类型", "影片類型", "Video type", "Type"], (text, icon) => /(素材|原料|ingredient|reference)/i.test(text) || icon === "chrome_extension");
     }
-    await delay(150);
+    await delay(footageSwitchRes === "switched" ? 300 : 150);
 
     // (c) 宽高比 / 顯示比例 / Aspect ratio: 切换为“9:16”或“16:9”
+    await ensureSettingsOverlayOpen("设置宽高比前");
     if (targetAspect.includes("9_16")) {
       setToggle(["宽高比", "顯示比例", "長寬比", "Aspect ratio"], (text, icon) => text.includes("9:16") || icon === "crop_9_16");
     } else if (targetAspect.includes("1_1")) {
@@ -5042,29 +7672,180 @@
     }
     await delay(150);
 
-    // (d) 视频分辨率 / 影片解析度 / Video resolution: 切换为 720p 或 360p
-    setToggle(["视频分辨率", "影片解析度", "解析度", "分辨率", "Video resolution", "Resolution"], (text) => text.toLowerCase().includes(resKey));
+    // 3.0 专属分辨率切换与校验助手：精准定位 <flow-toggles aria-label="视频分辨率">，
+    // 优先读取 .toggle-text（自动忽略 360p 按钮内附带的 <mat-icon>info</mat-icon>），点击后校验 aria-checked="true" / .mat-button-toggle-checked。
+    const findResolutionToggleGroup = (rootOverlay) => {
+      if (!rootOverlay) return null;
+      const ariaLabels = ["视频分辨率", "影片解析度", "解析度", "分辨率", "Video resolution", "Output resolution", "Resolution"];
+      for (const lbl of ariaLabels) {
+        const hit = rootOverlay.querySelector(`flow-toggles[aria-label="${lbl}"]`) ||
+                    rootOverlay.querySelector(`flow-toggles[aria-label*="${lbl}" i]`);
+        if (hit && hit.querySelector("mat-button-toggle")) return hit;
+      }
+      const allGroups = Array.from(rootOverlay.querySelectorAll("flow-toggles, mat-button-toggle-group"));
+      for (const grp of allGroups) {
+        const toggles = Array.from(grp.querySelectorAll("mat-button-toggle"));
+        if (toggles.length < 2) continue;
+        const labels = toggles.map(t => {
+          const tt = t.querySelector(".toggle-text");
+          if (tt) return (tt.textContent || "").trim().toLowerCase();
+          const c = t.cloneNode(true);
+          c.querySelectorAll("mat-icon").forEach(ic => ic.remove());
+          return (c.textContent || "").trim().toLowerCase();
+        });
+        if (labels.some(l => /\b360p\b/.test(l)) && labels.some(l => /\b720p\b/.test(l))) {
+          return grp;
+        }
+      }
+      return null;
+    };
+
+    const readTogglePureLabel = (toggleEl) => {
+      const tt = toggleEl.querySelector(".toggle-text");
+      if (tt) return (tt.textContent || "").trim().toLowerCase();
+      const c = toggleEl.cloneNode(true);
+      c.querySelectorAll("mat-icon").forEach(ic => ic.remove());
+      return (c.textContent || "").trim().toLowerCase();
+    };
+
+    const isToggleOptionChecked = (toggleEl) => {
+      if (!toggleEl) return false;
+      const btn = toggleEl.querySelector("button.mat-button-toggle-button") || toggleEl.querySelector("button");
+      return (
+        toggleEl.classList.contains("mat-button-toggle-checked") ||
+        btn?.getAttribute("aria-checked") === "true" ||
+        btn?.getAttribute("aria-pressed") === "true"
+      );
+    };
+
+    const ensureResolutionInPanel = async (wantResKey, phaseLabel = "设置分辨率") => {
+      const curOverlay = await ensureSettingsOverlayOpen(phaseLabel);
+      if (!curOverlay) return "no_overlay";
+      let grp = findResolutionToggleGroup(curOverlay);
+      if (!grp) {
+        console.log(`[FlowUI] 当前模型设置面板未显示「视频分辨率」选项（${phaseLabel}），跳过分辨率切换`);
+        return "unavailable";
+      }
+
+      const findTargetToggle = (groupEl) => {
+        const toggles = Array.from(groupEl.querySelectorAll("mat-button-toggle"));
+        const wantLow = String(wantResKey || "720p").toLowerCase();
+        return toggles.find(t => readTogglePureLabel(t) === wantLow) ||
+               toggles.find(t => readTogglePureLabel(t).includes(wantLow)) ||
+               null;
+      };
+
+      let targetToggle = findTargetToggle(grp);
+      if (!targetToggle) {
+        console.warn(`[FlowUI] 分辨率切换组内未找到目标档位 ${wantResKey}`);
+        return "not_found";
+      }
+      if (isToggleOptionChecked(targetToggle)) {
+        console.log(`[FlowUI] ✅ 视频分辨率已是目标状态: ${wantResKey} (${phaseLabel})`);
+        return "already";
+      }
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const liveOv = querySettingsOverlay() || curOverlay;
+        grp = findResolutionToggleGroup(liveOv);
+        targetToggle = grp ? findTargetToggle(grp) : null;
+        if (!targetToggle) break;
+        if (isToggleOptionChecked(targetToggle)) {
+          console.log(`[FlowUI] ✅ 已确认视频分辨率 -> ${wantResKey} (${phaseLabel})`);
+          return "switched";
+        }
+        const btn = targetToggle.querySelector("button.mat-button-toggle-button") || targetToggle.querySelector("button") || targetToggle;
+        console.log(`[FlowUI] 切换设置 [视频分辨率] -> ${wantResKey} (${phaseLabel}, 尝试 ${attempt}/3)`);
+        try {
+          if (attempt === 1) {
+            btn.click();
+          } else {
+            const clickTarget = targetToggle.querySelector(".toggle-text") || btn;
+            const rect = clickTarget.getBoundingClientRect ? clickTarget.getBoundingClientRect() : { left: 0, top: 0, width: 10, height: 10 };
+            const cx = rect.left + Math.max(2, rect.width / 2);
+            const cy = rect.top + Math.max(2, rect.height / 2);
+            const opts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+            try { clickTarget.dispatchEvent(new PointerEvent("pointerdown", opts)); } catch (_) {}
+            try { clickTarget.dispatchEvent(new MouseEvent("mousedown", opts)); } catch (_) {}
+            try { clickTarget.dispatchEvent(new PointerEvent("pointerup", { ...opts, buttons: 0 })); } catch (_) {}
+            try { clickTarget.dispatchEvent(new MouseEvent("mouseup", { ...opts, buttons: 0 })); } catch (_) {}
+            btn.click();
+          }
+        } catch (clickErr) {
+          console.warn(`[FlowUI] 点击分辨率按钮 ${wantResKey} 异常:`, clickErr);
+        }
+        await delay(180);
+
+        const postOv = querySettingsOverlay() || curOverlay;
+        const postGrp = findResolutionToggleGroup(postOv);
+        const postToggle = postGrp ? findTargetToggle(postGrp) : null;
+        if (postToggle && isToggleOptionChecked(postToggle)) {
+          console.log(`[FlowUI] ✅ 已切换并确认视频分辨率 -> ${wantResKey} (${phaseLabel})`);
+          return "switched";
+        }
+      }
+      console.warn(`[FlowUI] ⚠️ 分辨率按钮 ${wantResKey} 点击后未检测到选中态，继续后续步骤`);
+      return "unverified";
+    };
+
+    // (d) 视频分辨率 / 影片解析度 / Video resolution: 精准切换并校验 360p / 720p (Veo 3.1 Lite 无此项时自动跳过)
+    await ensureResolutionInPanel(resKey, "设置分辨率前");
     await delay(150);
 
     // (e) 输出数量 / 生成數量 / Outputs: 强制切换为目标数量 (兼容 `x1` 与 `x 1`)
+    await ensureSettingsOverlayOpen("设置输出数量前");
     setToggle(["输出数量", "生成數量", "輸出數量", "Outputs", "Count"], (text) => text.replace(/\s+/g, "").toLowerCase() === `x${targetCount}`);
     await delay(150);
 
-    // 选择时长（若当前模型不支持目标秒数则自动匹配最近可用秒数）
+    // (f) 确保设置面板仍处于展开状态后再选择时长（Veo 3.1 Lite / Lower Priority 切视频类型后可能收起面板）
+    const overlayForDur = await ensureSettingsOverlayOpen("设置视频时长前");
+    if (!overlayForDur) {
+      throw durationError(`设置时长前无法打开 Flow 设置面板，无法确认 ${duration || "目标"} 秒`);
+    }
     try {
-      await applyDurationSetting(duration);
+      await applyDurationSetting(duration, videoModel);
     } catch (err) {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
       throw err;
     }
 
-    // 4. 关闭设置面板
+    // (g) 时长调整完成后二次复核视频分辨率（防止切换时长导致 Flow 面板把 360p 重置回 720p）
+    await ensureResolutionInPanel(resKey, "时长后复核分辨率");
+
+    // 4. 关闭设置面板（先记录最新计费信息，再使用 Escape + backdrop + 最新设置触发按钮关闭，绝不误点已失效的旧 settingsBtn 或反手重开）
+    try {
+      const ovBeforeClose = querySettingsOverlay();
+      if (ovBeforeClose) {
+        const liveCost = readFlowCreditCostFromOverlay(ovBeforeClose);
+        if (liveCost !== null) {
+          lastObservedFlowPanelInfo = {
+            ...lastObservedFlowPanelInfo,
+            modelText: readModelTriggerText(findModelTriggerButtonInOverlay(ovBeforeClose)) || lastObservedFlowPanelInfo.modelText,
+            creditCost: liveCost,
+            ts: Date.now(),
+          };
+        }
+      }
+    } catch (_) {}
     console.log("[FlowUI] 完成设置配置，关闭设置弹窗...");
     try {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
-      await delay(150);
-      if (document.querySelector(".settings-content-overlay")) {
-        settingsBtn.click();
+      const escEv = new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true, composed: true });
+      (document.activeElement && document.activeElement !== document.body ? document.activeElement : document.body)?.dispatchEvent?.(escEv);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true, composed: true }));
+      await delay(220);
+      if (querySettingsOverlay()) {
+        const backdrops = Array.from(document.querySelectorAll(".cdk-overlay-backdrop"));
+        if (backdrops.length > 0) {
+          backdrops.forEach(bd => { try { bd.click(); } catch (_) {} });
+          await delay(220);
+        }
+      }
+      if (querySettingsOverlay()) {
+        const freshCloseBtn = findSettingsTriggerBtn();
+        if (freshCloseBtn && freshCloseBtn.isConnected !== false) {
+          freshCloseBtn.click();
+          await delay(200);
+        }
       }
     } catch (e) {}
 
@@ -5263,15 +8044,16 @@
     return weakHits.length ? weakHits[weakHits.length - 1] : null;
   }
 
-  // 定位素材选择弹窗：优先含搜索框 / 图片 / 「添加到提示」按钮的最上层弹窗
+  // 定位素材选择弹窗：优先含搜索框 / 侧栏分类 / 图片 / 「添加到提示」按钮的最上层弹窗
   function findAssetPickerDialog(hintPanel) {
-    const cands = Array.from(document.querySelectorAll("mat-dialog-container, [role='dialog'], .cdk-overlay-pane"))
+    const cands = Array.from(document.querySelectorAll("mat-dialog-container, [role='dialog'], .cdk-overlay-pane, .add-menu-popover-container, .flow-menu-panel"))
       .filter(p => fcIsVisible(p) && !p.closest("#flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog"));
     if (hintPanel && fcIsVisible(hintPanel) && !cands.includes(hintPanel)) cands.push(hintPanel);
     let best = null, bestScore = 0;
     cands.forEach((p, i) => {
       let score = 0;
       if (findAssetSearchInput(p)) score += 4;
+      if (p.querySelector("flow-add-menu-side-nav, flow-add-menu-asset-list")) score += 3;
       if (p.querySelector("img")) score += 2;
       if (findAddToPromptButton(p, true)) score += 3;
       const heading = p.querySelector("h1, h2, h3, [role='heading'], .mat-mdc-dialog-title, [mat-dialog-title]");
@@ -5377,11 +8159,25 @@
         }
       });
     }
-    // 带缩略图（或加载圈）的列表行优先于只显示文字的元素（如预览区标题），其余按视觉顺序（从上到下、从左到右）
+    // 带缩略图（或加载圈）的列表行优先于只显示文字的元素（如预览区标题）；
+    // 当同项目存在多张同名图片（例如今日新传 FC0033.jpg 与旧项目遗留 FC0033.jpg）时，优先选中匹配本次新图 imgKey 的行，其余按最新上传的视觉顺序（从上到下、从左到右）
     const hasThumb = r => !!r.querySelector("img, [role='progressbar'], mat-progress-spinner, mat-spinner, [style*='background-image']");
+    const matchesRowKey = r => {
+      if (!imgKey || !r) return false;
+      const ownId = r.getAttribute?.("data-media-id") || r.getAttribute?.("data-tile-id") || "";
+      if (ownId && (ownId === imgKey || ownId.includes(imgKey))) return true;
+      const subIdEl = r.querySelector?.("[data-media-id], [data-tile-id]");
+      const subId = subIdEl ? (subIdEl.getAttribute("data-media-id") || subIdEl.getAttribute("data-tile-id") || "") : "";
+      if (subId && (subId === imgKey || subId.includes(imgKey))) return true;
+      return Array.from(r.querySelectorAll?.("img") || []).some(im => String(im.src || "").includes(imgKey));
+    };
     rows.sort((a, b) => {
       const ta = hasThumb(a), tb = hasThumb(b);
       if (ta !== tb) return ta ? -1 : 1;
+      if (imgKey) {
+        const ka = matchesRowKey(a), kb = matchesRowKey(b);
+        if (ka !== kb) return ka ? -1 : 1;
+      }
       const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
       if (Math.abs(ra.top - rb.top) > 4) return ra.top - rb.top;
       return ra.left - rb.left;
@@ -5449,6 +8245,22 @@
     return imgs.some(i => i.complete && i.naturalWidth > 0);
   }
 
+  function countAttachedReferenceChips() {
+    const bar = document.querySelector("flow-ingredient-bar.prompt-ingredient-bar, .prompt-ingredient-bar, flow-ingredient-bar");
+    if (bar) {
+      const chips = bar.querySelectorAll(
+        "flow-ingredient-chip.reference-ingredient-chip, flow-ingredient-chip:not(.frame-trigger), flow-voice-ingredient-chip, .voice-chip, .ingredient-chip"
+      );
+      if (chips.length > 0) return chips.length;
+      const imgChips = bar.querySelectorAll("flow-image-ingredient-chip, img.chip-image").length;
+      if (imgChips > 0) return imgChips;
+    }
+    const edChips = document.querySelectorAll(
+      "flow-rich-text-editor [data-chip-type], flow-rich-text-editor .ingredient-chip, flow-rich-text-editor flow-ingredient-chip, flow-rich-text-editor flow-voice-ingredient-chip"
+    );
+    return edChips.length;
+  }
+
   function isAssetRowSelected(row) {
     const check = n => {
       if (!n || typeof n.getAttribute !== "function") return false;
@@ -5456,7 +8268,7 @@
       const cur = n.getAttribute("aria-current");
       if (cur && cur !== "false") return true;
       const cls = typeof n.className === "string" ? n.className : "";
-      return /(^|[\s_-])(selected|is-selected|checked|mdc-list-item--selected|mat-mdc-list-item-selected)($|[\s_-])/i.test(cls);
+      return /(^|[\s_-])(selected|is-selected|checked|asset-item-active|mdc-list-item--selected|mat-mdc-list-item-selected)($|[\s_-])/i.test(cls);
     };
     return check(row) || !!Array.from(row.querySelectorAll("[aria-selected='true'], [aria-checked='true'], [aria-pressed='true']")).length;
   }
@@ -5468,13 +8280,19 @@
 
   /**
    * 在素材选择弹窗中按「完全一致的文件名」选中图片并点击「添加到提示」。
-   * @returns {Promise<{status:string, detail?:string, confirmed?:boolean, sampleNames?:string[]}>}
+   * @returns {Promise<{status:string, detail?:string, confirmed?:boolean, dialogOpen?:boolean, sampleNames?:string[]}>}
    *   status: selected | not_found | unrecognized | no_dialog | no_add_button
    */
-  async function selectAssetInPickerDialog(panelHint, targetName, { imgKey = "", slotLabel = "首帧" } = {}) {
+  async function selectAssetInPickerDialog(panelHint, targetName, { imgKey = "", slotLabel = "首帧", keepDialogOpen = false } = {}) {
     const tag = `[FlowUI][精确选图·${slotLabel}]`;
     const dialog = findAssetPickerDialog(panelHint);
     if (!dialog) return { status: "no_dialog", detail: "未检测到素材选择弹窗" };
+    // 若侧栏停留在「语音」分类（例如上一条任务添加了语音），切回「全部」或「图片」以便搜图
+    const curVoiceTab = findAddMenuCategoryTab(dialog, "voice");
+    if (curVoiceTab && isAddMenuTabSelected(curVoiceTab)) {
+      const switchedBack = await ensureAddMenuCategoryTab(dialog, "all") || await ensureAddMenuCategoryTab(dialog, "image");
+      if (switchedBack) await delay(250);
+    }
     const searchInput = findAssetSearchInput(dialog);
     let sawNames = false;
     let sampleNames = [];
@@ -5554,10 +8372,20 @@
       console.warn(`${tag} 已选中 "${targetName}"，但未找到「添加到提示」按钮`);
       return { status: "no_add_button", detail: "已选中图片，但未找到「添加到提示 / Add to prompt」按钮" };
     }
+    const beforeChips = countAttachedReferenceChips();
     console.log(`${tag} 点击「${fcButtonLabel(addBtn)}」`);
     simulateClick(addBtn);
-    await fcWaitFor(() => !dialog.isConnected || !fcIsVisible(dialog), 3000, 150);
-    return { status: "selected", confirmed };
+    await fcWaitFor(
+      () => !dialog.isConnected || !fcIsVisible(dialog) || countAttachedReferenceChips() > beforeChips,
+      3000,
+      150
+    );
+    const dialogOpen = Boolean(dialog.isConnected && fcIsVisible(dialog));
+    if (keepDialogOpen && dialogOpen) {
+      const inp = findAssetSearchInput(dialog);
+      if (inp && inp.value) setNativeInputValue(inp, "");
+    }
+    return { status: "selected", confirmed, dialogOpen };
   }
 
   // 关闭素材弹窗前清空搜索框，避免残留关键词影响下一次打开
@@ -5605,6 +8433,333 @@
     return !!slotEl.querySelector(
       "flow-image-ingredient-chip, img.chip-image, img, flow-tile, flow-media-tile, .chip-container, [role='img'], [style*='background-image']"
     ) || !!slotEl.querySelector("button:not(.empty-chip)");
+  }
+
+  async function attachReferenceImagesToPage(refImages) {
+    if (!Array.isArray(refImages) || !refImages.length) return 0;
+    const PANEL_SEL = ".cdk-overlay-pane, .flow-add-menu-dropdown-panel, .mat-mdc-menu-panel, [role='menu'], [role='dialog'], mat-dialog-container";
+    const ensurePickerDialog = async () => {
+      let dlg = findAssetPickerDialog(null);
+      if (dlg && fcIsVisible(dlg)) return dlg;
+      const addMenuBtn = document.querySelector(
+        "flow-add-menu button.add-menu-trigger, flow-add-menu button, button.add-menu-trigger, button.add-ingredient-button"
+      );
+      if (!addMenuBtn) {
+        const err = new Error("未找到 Flow 左下角添加素材 (+) 按钮");
+        err.imageSelectionError = true;
+        throw err;
+      }
+      simulateClick(addMenuBtn);
+      for (let w = 0; w < 20; w++) {
+        await delay(150);
+        dlg = findAssetPickerDialog(null);
+        if (!dlg) {
+          const panels = Array.from(document.querySelectorAll(PANEL_SEL))
+            .filter(p => fcIsVisible(p) && !p.closest("#flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog"));
+          if (panels.length) dlg = panels[panels.length - 1];
+        }
+        if (dlg && (findAssetSearchInput(dlg) || dlg.querySelector("flow-add-menu-asset-item, button.asset-item, img"))) {
+          return dlg;
+        }
+      }
+      return findAssetPickerDialog(null);
+    };
+
+    try {
+      for (let idx = 0; idx < refImages.length; idx++) {
+        if (isStopRequested) throw new Error("用户已停止任务");
+        const img = refImages[idx];
+        const exactTarget = getFilenameFromPath(img?.localImagePath || img?.path || "") || img?.targetName || img?.displayName || "";
+        const imgKey = img?.primaryMediaKey || img?.id || "";
+        const pickKey = (img?.displayName && exactTarget && isExactAssetNameMatch(exactTarget, img.displayName)) ? imgKey : "";
+        const slotLabel = `参考图#${idx + 1}`;
+        let attachedThisSlot = false;
+
+        for (let attempt = 0; attempt < 2 && !attachedThisSlot; attempt++) {
+          const beforeChips = countAttachedReferenceChips();
+          const dlg = await ensurePickerDialog();
+          if (!dlg) {
+            const err = new Error(`${slotLabel}「${exactTarget}」打开 Flow 素材选择弹窗失败`);
+            err.imageSelectionError = true;
+            throw err;
+          }
+          if (exactTarget) {
+            const pick = await selectAssetInPickerDialog(dlg, exactTarget, {
+              imgKey: pickKey,
+              slotLabel,
+              keepDialogOpen: idx < refImages.length - 1
+            });
+            if (pick.status !== "selected") {
+              if (attempt === 0) {
+                await closeAssetPickerDialog(dlg);
+                await delay(200);
+                continue;
+              }
+              await closeAssetPickerDialog(dlg);
+              const reason = pick.status === "not_found"
+                ? `${slotLabel}「${exactTarget}」在 Flow 素材弹窗中未找到，请确认已上传至当前项目。`
+                : `${slotLabel}「${exactTarget}」挂载失败（status=${pick.status}）。`;
+              const err = new Error(reason);
+              err.imageSelectionError = true;
+              throw err;
+            }
+          }
+          const okCount = await fcWaitFor(() => countAttachedReferenceChips() > beforeChips, 1500, 150);
+          if (okCount) {
+            attachedThisSlot = true;
+          } else if (attempt === 1) {
+            console.warn(`[FlowUI] [Ingredients] ⚠️ ${slotLabel} [${exactTarget}] 未观测到芯片数增加 (当前=${countAttachedReferenceChips()})`);
+          }
+        }
+        await delay(120);
+      }
+    } finally {
+      await closeAssetPickerDialog(null);
+    }
+    return countAttachedReferenceChips();
+  }
+
+  // ----------------------------------------------------
+  // Google Flow 素材模式「语音 (Voice)」分类切换与自动搜索添加
+  // ----------------------------------------------------
+  function isAddMenuTabSelected(tab) {
+    if (!tab) return false;
+    if (tab.getAttribute?.("aria-selected") === "true") return true;
+    const cls = String(tab.className || "");
+    return /(?:^|\s)(side-nav-list-item-active|mdc-list-item--activated|selected|active)(?:\s|$)/i.test(cls);
+  }
+
+  function findAddMenuCategoryTab(dialog, category) {
+    if (!dialog || typeof dialog.querySelectorAll !== "function") return null;
+    const tabs = Array.from(dialog.querySelectorAll(
+      "flow-add-menu-side-nav [role='tab'], flow-add-menu-side-nav mat-list-item, [role='tablist'] [role='tab']"
+    ));
+    if (!tabs.length) return null;
+    const rules = {
+      voice: { icons: ["voice_selection", "record_voice_over", "graphic_eq"], labelRe: /^(语音|語音|声音|聲音|voices?)$/i },
+      all: { icons: ["dashboard"], labelRe: /^(全部|all)$/i },
+      image: { icons: ["image", "photo"], labelRe: /^(图片|圖片|图像|圖像|images?)$/i },
+    };
+    const spec = rules[category];
+    if (!spec) return null;
+    for (const tab of tabs) {
+      const iconText = String(tab.querySelector?.("mat-icon")?.textContent || "").trim().toLowerCase();
+      if (iconText && spec.icons.includes(iconText)) return tab;
+      const titleEl = tab.querySelector?.(".side-nav-list-item-title, [matlistitemtitle]");
+      const titleText = String(titleEl?.textContent || "").trim();
+      if (titleText && spec.labelRe.test(titleText)) return tab;
+      const fullText = String(tab.textContent || "").replace(iconText, "").trim();
+      if (fullText && spec.labelRe.test(fullText)) return tab;
+    }
+    return null;
+  }
+
+  async function ensureAddMenuCategoryTab(dialog, category) {
+    const tab = findAddMenuCategoryTab(dialog, category);
+    if (!tab) return false;
+    if (isAddMenuTabSelected(tab)) return true;
+    console.log(`[FlowUI][语音/分类] 点击素材弹窗左侧分类标签 -> ${category}`);
+    simulateClick(tab);
+    const ok = await fcWaitFor(() => {
+      const fresh = findAddMenuCategoryTab(dialog, category);
+      if (fresh && isAddMenuTabSelected(fresh)) return true;
+      if (category === "voice" && dialog.querySelector?.(".asset-thumbnail-voice, flow-voice-preview-pane")) return true;
+      return false;
+    }, 2500, 150);
+    return !!ok;
+  }
+
+  function extractVoiceOptionTitle(row) {
+    if (!row) return "";
+    const titleEl = row.querySelector?.(".asset-title");
+    if (titleEl && (titleEl.textContent || "").trim()) return (titleEl.textContent || "").trim();
+    const textBox = row.querySelector?.(".asset-text");
+    if (textBox) {
+      const firstSpan = textBox.querySelector?.("span");
+      if (firstSpan && (firstSpan.textContent || "").trim()) return (firstSpan.textContent || "").trim();
+    }
+    return String(row.getAttribute?.("aria-label") || row.textContent || "").replace(/\s+/g, " ").trim();
+  }
+
+  function findVoiceOptionRows(dialog, voiceName) {
+    if (!dialog || typeof dialog.querySelectorAll !== "function") return { rows: [], sampleNames: [] };
+    const target = String(voiceName || "").trim();
+    const targetLower = target.toLowerCase();
+    const targetCompact = targetLower.replace(/[\s\-_]+/g, "");
+    const rawOpts = Array.from(dialog.querySelectorAll(
+      "flow-add-menu-asset-list button[role='option'].asset-item, flow-add-menu-asset-list [role='option'], button.asset-item[role='option'], button.asset-item"
+    )).filter(fcIsVisible);
+    const exact = [];
+    const ciExact = [];
+    const compactExact = [];
+    const partial = [];
+    const sampleNames = [];
+    for (const opt of rawOpts) {
+      const title = extractVoiceOptionTitle(opt);
+      if (!title) continue;
+      if (sampleNames.length < 10 && !sampleNames.includes(title)) sampleNames.push(title);
+      const low = title.toLowerCase();
+      const comp = low.replace(/[\s\-_]+/g, "");
+      if (title === target) exact.push(opt);
+      else if (low === targetLower) ciExact.push(opt);
+      else if (targetCompact && comp === targetCompact) compactExact.push(opt);
+      else if (targetLower && (low.startsWith(targetLower) || low.includes(targetLower))) partial.push(opt);
+    }
+    const rows = exact.length ? exact : (ciExact.length ? ciExact : (compactExact.length ? compactExact : partial));
+    return { rows, sampleNames };
+  }
+
+  function hasVoiceChipAttached(voiceName = "") {
+    const low = String(voiceName || "").trim().toLowerCase();
+    const roots = [
+      document.querySelector("flow-ingredient-bar.prompt-ingredient-bar, .prompt-ingredient-bar, flow-ingredient-bar"),
+      document.querySelector("flow-rich-text-editor"),
+    ].filter(Boolean);
+    for (const r of roots) {
+      if (r.querySelector("flow-voice-ingredient-chip, .voice-chip, [data-chip-type*='voice' i]")) return true;
+      const icons = Array.from(r.querySelectorAll("mat-icon"));
+      if (icons.some(ic => String(ic.textContent || "").trim() === "voice_selection")) return true;
+      if (low && String(r.textContent || "").toLowerCase().includes(low)) return true;
+    }
+    return false;
+  }
+
+  async function attachVoiceToPage(voiceName, voiceStyle = "") {
+    const cleanName = String(voiceName || "").trim();
+    const cleanStyle = String(voiceStyle || "").trim();
+    if (!cleanName) return false;
+    const tag = `[FlowUI][语音挂载·${cleanName}]`;
+    const PANEL_SEL = ".add-menu-popover-container, .flow-menu-panel, .cdk-overlay-pane, [role='dialog'], mat-dialog-container";
+
+    const ensureAddMenuDialog = async () => {
+      let dlg = findAssetPickerDialog(null);
+      if (dlg && fcIsVisible(dlg)) return dlg;
+      const addMenuBtn = document.querySelector(
+        "flow-add-menu button.add-menu-trigger, flow-add-menu button, button.add-menu-trigger, button.add-ingredient-button"
+      );
+      if (!addMenuBtn) {
+        throw new Error(`未找到 Flow 添加素材 (+) 按钮，无法添加语音「${cleanName}」（请确认当前为素材模式）`);
+      }
+      simulateClick(addMenuBtn);
+      for (let w = 0; w < 20; w++) {
+        await delay(150);
+        dlg = findAssetPickerDialog(null);
+        if (!dlg) {
+          const panels = Array.from(document.querySelectorAll(PANEL_SEL))
+            .filter(p => fcIsVisible(p) && !p.closest("#flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog"));
+          if (panels.length) dlg = panels[panels.length - 1];
+        }
+        if (dlg && (findAddMenuCategoryTab(dlg, "voice") || findAssetSearchInput(dlg))) {
+          return dlg;
+        }
+      }
+      return findAssetPickerDialog(null);
+    };
+
+    const dlg = await ensureAddMenuDialog();
+    if (!dlg) {
+      throw new Error(`未能打开 Flow 素材弹窗，无法添加语音「${cleanName}」`);
+    }
+
+    try {
+      // 1. 点击左侧「语音」标签
+      const switched = await ensureAddMenuCategoryTab(dlg, "voice");
+      if (!switched) {
+        console.warn(`${tag} 未检测到「语音」分类标签，尝试直接搜索...`);
+      }
+      await delay(250);
+
+      // 2. 在「搜索资源」输入框输入语音名称
+      const searchInput = findAssetSearchInput(dlg);
+      if (searchInput) {
+        console.log(`${tag} 在「搜索资源」输入语音名称: "${cleanName}"`);
+        setNativeInputValue(searchInput, cleanName);
+        await delay(350);
+      }
+
+      // 3. 查找匹配的语音项（支持虚拟滚动列表兜底）
+      const scanVoice = () => findVoiceOptionRows(dlg, cleanName);
+      let found = null;
+      const hit = await fcWaitFor(() => {
+        const s = scanVoice();
+        return s.rows.length ? s : null;
+      }, 5000, 200);
+      if (hit) {
+        await delay(200);
+        const again = scanVoice();
+        found = (again.rows.length ? again.rows : hit.rows)[0];
+      }
+      if (!found) {
+        found = await scrollAssetListForTarget(dlg, scanVoice, 80);
+      }
+      if (!found && searchInput && searchInput.value) {
+        // 清空搜索后再全表滚动兜底一次
+        setNativeInputValue(searchInput, "");
+        await delay(400);
+        found = await scrollAssetListForTarget(dlg, scanVoice, 80);
+      }
+      if (!found) {
+        const samples = scanVoice().sampleNames;
+        throw new Error(
+          `在 Flow「语音」列表中未找到语音「${cleanName}」` +
+          (samples.length ? `（当前可见示例：${samples.slice(0, 6).join("、")}）` : "")
+        );
+      }
+
+      // 4. 点击选中语音行，等待右侧预览详情与「添加到提示」按钮就绪
+      try { found.scrollIntoView?.({ block: "center", inline: "nearest" }); } catch (_) {}
+      console.log(`${tag} 🎯 命中语音项「${extractVoiceOptionTitle(found)}」，点击选中`);
+      simulateClick(found);
+      await delay(250);
+
+      // 5. 若配置了「自定义演绎风格」，填入右侧 performance-input
+      if (cleanStyle) {
+        const perfInput = await fcWaitFor(() =>
+          dlg.querySelector?.("flow-voice-preview-pane textarea.performance-input, textarea.performance-input, textarea[id*='performance' i]"),
+          2000, 150
+        );
+        if (perfInput) {
+          console.log(`${tag} 填入自定义演绎风格: "${cleanStyle.slice(0, 40)}"`);
+          setNativeInputValue(perfInput, cleanStyle);
+          await delay(150);
+        }
+      }
+
+      // 6. 点击右侧「添加到提示」按钮
+      if (!dlg.isConnected || !fcIsVisible(dlg)) {
+        console.log(`${tag} ✅ 点击语音后弹窗已自动关闭并添加到提示`);
+        return true;
+      }
+      let addBtn = null;
+      await fcWaitFor(() => {
+        addBtn =
+          dlg.querySelector?.("flow-add-menu-detail-pane button.detail-add-to-prompt-btn, button.detail-add-to-prompt-btn") ||
+          findAddToPromptButton(dlg, true) ||
+          findAddToPromptButton(document.querySelector(".cdk-overlay-container"), true);
+        return addBtn && fcIsButtonEnabled(addBtn) ? addBtn : null;
+      }, 3000, 150);
+
+      if (!addBtn) {
+        throw new Error(`已选中语音「${cleanName}」，但未找到「添加到提示」按钮`);
+      }
+      const beforeChips = countAttachedReferenceChips();
+      console.log(`${tag} 点击「${fcButtonLabel(addBtn)}」添加到提示`);
+      simulateClick(addBtn);
+      await fcWaitFor(
+        () => !dlg.isConnected || !fcIsVisible(dlg) || countAttachedReferenceChips() > beforeChips || hasVoiceChipAttached(cleanName),
+        3500, 150
+      );
+      console.log(`${tag} ✅ 语音已添加到提示！`);
+      return true;
+    } finally {
+      // 清空搜索并将侧栏切回「全部」，避免下一条任务搜图时仍停留在「语音」标签
+      if (dlg && dlg.isConnected && fcIsVisible(dlg)) {
+        const inp = findAssetSearchInput(dlg);
+        if (inp && inp.value) setNativeInputValue(inp, "");
+        await ensureAddMenuCategoryTab(dlg, "all");
+        await closeAssetPickerDialog(dlg);
+      }
+    }
   }
 
   // ----------------------------------------------------
@@ -6040,48 +9195,61 @@
   }
 
   // 精准定位 Google Flow 底部提示词框的发送/生成按钮 (包含 <mat-icon>arrow_forward</mat-icon> 或 generate-icon-button)
-  // 严格按优先级查找，绝不使用包含宽泛 [aria-label*='开始'] 的单次 querySelector，防止误匹配首帧按钮或顶部导航栏按钮
+  // 严格限定在当前提示词框 (.base-prompt-box / flow-prompt-box) 内优先查找，并排除插件自身 UI、弹层、首帧槽位、设置与智能体开关
   function findFlowGenerateButton() {
+    const isRejectedBtn = (el) => {
+      if (!el || !el.isConnected) return true;
+      if (el.closest?.("#flow-batch-root, #flow-batch-overlay, #flow-import-dialog, #flow-alarm-dialog, .cdk-overlay-container")) return true;
+      if (el.closest?.(".frame-trigger, flow-agent-mode-switch, flow-add-menu")) return true;
+      if (el.classList?.contains("settings-trigger-button") || el.classList?.contains("empty-chip") || el.classList?.contains("add-menu-trigger")) return true;
+      return false;
+    };
     const isVisible = (el) => {
-      if (!el || !el.isConnected) return false;
+      if (isRejectedBtn(el)) return false;
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden" && getComputedStyle(el).display !== "none";
     };
+    const hasSubmitIcon = (b) => Array.from(b.querySelectorAll("mat-icon, .google-symbols"))
+      .some(ic => /^(arrow_forward|arrow_upward|send|play_arrow|auto_awesome|spark)$/i.test((ic.textContent || "").trim()));
 
     const editor = document.querySelector("flow-rich-text-editor div.ProseMirror") ||
                    document.querySelector("div.ProseMirror[contenteditable='true']");
-    const promptRoot = editor?.closest("flow-prompt-box, .prompt-box-container, .prompt-box, form") ||
-                       document.querySelector("flow-prompt-box, .prompt-box-container, .prompt-box") ||
+    const promptRoot = editor?.closest("flow-prompt-box, .base-prompt-box, .prompt-box-container, .prompt-box, form") ||
+                       document.querySelector("flow-prompt-box, .base-prompt-box, .prompt-box-container, .prompt-box") ||
                        document;
+    const submitZone = promptRoot.querySelector?.(".submit-controls, .submit-button-slot, .bottom-controls") || promptRoot;
 
-    // 优先级 1: 明确带有 generate-icon-button 类名或位于 flow-generate-icon-button 内的 button
-    const directCandidates = [
-      ...Array.from(promptRoot.querySelectorAll("button.generate-icon-button, flow-generate-icon-button button")),
-      ...Array.from(document.querySelectorAll("button.generate-icon-button, flow-generate-icon-button button"))
-    ];
-    const visDirect = directCandidates.find(b => isVisible(b) && Array.from(b.querySelectorAll("mat-icon, .google-symbols")).some(ic => (ic.textContent || "").trim() === "arrow_forward")) ||
-                      directCandidates.find(isVisible) ||
-                      directCandidates[0];
-    if (visDirect) return visDirect;
+    // 优先级 1: 当前提示词框内部明确带有 generate-icon-button 或位于 flow-generate-icon-button 内的 button
+    const localDirect = Array.from(promptRoot.querySelectorAll("button.generate-icon-button, flow-generate-icon-button button")).filter(b => !isRejectedBtn(b));
+    const visLocalDirect = localDirect.find(b => isVisible(b) && hasSubmitIcon(b)) || localDirect.find(isVisible);
+    if (visLocalDirect) return visLocalDirect;
 
-    // 优先级 2: 通过内部 <mat-icon class="... google-symbols ...">arrow_forward</mat-icon> 精准反查父级 button（跨简/繁/英完全通用）
-    const arrowIcons = Array.from(promptRoot.querySelectorAll("mat-icon, .google-symbols")).filter(ic => (ic.textContent || "").trim() === "arrow_forward");
-    for (const ic of arrowIcons) {
-      const btn = ic.closest("button");
-      if (btn && isVisible(btn)) return btn;
+    // 优先级 2: 在 .submit-controls / .bottom-controls 内查找带提交图标或 type="submit" / 开始生成 aria-label 的可见按钮
+    const zoneButtons = Array.from(submitZone.querySelectorAll("button")).filter(isVisible);
+    const zoneSubmitHit =
+      zoneButtons.find(b => hasSubmitIcon(b) && (b.getAttribute("type") === "submit" || /(开始生成|開始產生|開始生成|generate|start\s*generat)/i.test(b.getAttribute("aria-label") || ""))) ||
+      zoneButtons.find(b => Array.from(b.querySelectorAll("mat-icon, .google-symbols")).some(ic => (ic.textContent || "").trim() === "arrow_forward")) ||
+      zoneButtons.find(b => b.getAttribute("type") === "submit");
+    if (zoneSubmitHit) return zoneSubmitHit;
+
+    // 优先级 3: 全局查找 flow-generate-icon-button / button.generate-icon-button（按视口靠下优先）
+    const globalDirect = Array.from(document.querySelectorAll("button.generate-icon-button, flow-generate-icon-button button")).filter(isVisible);
+    if (globalDirect.length > 0) {
+      globalDirect.sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
+      return globalDirect.find(hasSubmitIcon) || globalDirect[0];
     }
 
+    // 优先级 4: 全局通过内部 <mat-icon>arrow_forward</mat-icon> 精准反查父级 button（取页面最底部按钮）
     const globalArrowBtns = Array.from(document.querySelectorAll("mat-icon, .google-symbols"))
       .filter(ic => (ic.textContent || "").trim() === "arrow_forward")
       .map(ic => ic.closest("button"))
       .filter(btn => btn && isVisible(btn));
     if (globalArrowBtns.length > 0) {
-      // 选择页面最底部（提示词框所在位置）的 arrow_forward 按钮
       globalArrowBtns.sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
       return globalArrowBtns[0];
     }
 
-    // 优先级 3: 精确匹配生成按钮的 aria-label 或 type="submit"（绝不模糊匹配“开始”，防止误点首帧槽位）
+    // 优先级 5: 精确匹配生成按钮的 aria-label 或 type="submit"（绝不模糊匹配“开始”，防止误点首帧槽位）
     const exactSelectors = [
       "button[type='submit'][aria-label='开始生成']",
       "button[type='submit'][aria-label='開始產生']",
@@ -6098,7 +9266,7 @@
       if (found.length > 0) return found[found.length - 1];
     }
 
-    return null;
+    return localDirect[0] || null;
   }
 
   // 把光标移到提示词编辑器末尾（折叠选区），确保随后从「+」菜单插入的图片芯片不会替换掉已填入的文本
@@ -6150,19 +9318,25 @@
 
   // 注入提示词至 ProseMirror 并触发 Angular 提交
   async function submitTaskToPage(params) {
-    const { image, endImage, lineText, presetBefore, presetAfter, footageType, count, duration, rowIndex, lineIndex, resolution, aspectRatio, videoModel } = params;
+    const { image, referenceImages, endImage, voiceName, voiceStyle, lineText, presetBefore, presetAfter, footageType, count, duration, rowIndex, lineIndex, resolution, aspectRatio, videoModel } = params;
 
     // 关键步骤 0：在准备填入新任务之前，先点击右上角“清除提示” (✕) 按钮，彻底清空上一任务遗留的图片和描述词！
     await clearFlowPromptBox(`任务 #${rowIndex + 1}-${lineIndex + 1} 提交前清空旧内容`);
 
-    const hasImageToAttach = !!(image && (image.displayName || image.src || image.primaryMediaKey || image.localImagePath));
+    const refImgList = Array.isArray(referenceImages)
+      ? referenceImages.filter(r => r && (r.displayName || r.src || r.primaryMediaKey || r.localImagePath || r.path))
+      : [];
     const hasEndImageToAttach = !!(endImage && (endImage.displayName || endImage.src || endImage.primaryMediaKey || endImage.localImagePath));
+    const hasImageToAttach = !!(image && (image.displayName || image.src || image.primaryMediaKey || image.localImagePath));
+    const targetVoiceName = String(voiceName || "").trim();
+    const targetVoiceStyle = String(voiceStyle || "").trim();
 
     // 1. 同步视频尺寸比例、分辨率、视频类型(帧/素材)、输出数量与生成模型（存在尾帧时强制使用 VIDEO_FRAMES 帧模式）
     const targetRes = resolution || state.settings.resolution || "VIDEO_RESOLUTION_720P";
     const targetAspect = aspectRatio || state.settings.aspectRatio || "ASPECT_RATIO_9_16";
-    const targetModel = (videoModel && videoModel !== "VIDEO_REFERENCES" ? videoModel : null) || state.settings.videoModel || "omni_1_1_flash";
-    const targetFootage = hasEndImageToAttach ? "VIDEO_FRAMES" : (footageType || state.settings.footageType || "VIDEO_FRAMES");
+    const targetModel = (videoModel && videoModel !== "VIDEO_REFERENCES" ? videoModel : null) || state.settings.videoModel || "omni_1_2_flash";
+    const targetFootage = hasEndImageToAttach ? "VIDEO_FRAMES" : (footageType || state.settings.footageType || (targetVoiceName ? "VIDEO_REFERENCES" : "VIDEO_FRAMES"));
+    const useMultiRefFlow = !hasEndImageToAttach && targetFootage === "VIDEO_REFERENCES" && refImgList.length > 0;
     const targetCount = count || state.settings.defaultCount || 1;
 
     // 关键修复 1：先同步页面设置（切换到目标模式如“帧”模式），确保 flow-ingredient-bar 显示出首尾帧槽位，且设置切换不会清除刚挂载的图片！
@@ -6272,7 +9446,7 @@ ${presetAfter || ""}`.trim();
         });
         editor.replaceChildren(...paragraphs);
       } else if (typeof editor.appendChild === "function") {
-        editor.innerHTML = "";
+        setSafeHTML(editor, "");
         const lines = finalPrompt.split("\n");
         lines.forEach(l => {
           const p = document.createElement("p");
@@ -6292,8 +9466,13 @@ ${presetAfter || ""}`.trim();
     window.promptBoxStore?.getState?.().actions?.setPrompt?.(finalPrompt);
     await delay(300);
 
-    // 5.5 填好提示词后再挂载参考图片 / 首帧素材 / 尾帧素材
-    if (hasImageToAttach) {
+    // 5.5 填好提示词后再挂载参考图片数组（素材模式）或 首帧/尾帧素材
+    if (useMultiRefFlow) {
+      placeCaretAtEditorEnd(editor);
+      await attachReferenceImagesToPage(refImgList);
+      await delay(300);
+      ensurePromptTextPresent(editor, finalPrompt);
+    } else if (hasImageToAttach) {
       placeCaretAtEditorEnd(editor);
       try {
         await attachImageToPage(image, targetFootage, "start");
@@ -6317,8 +9496,30 @@ ${presetAfter || ""}`.trim();
       ensurePromptTextPresent(editor, finalPrompt);
     }
 
-    // 6. 提交前首帧与尾帧挂载状态二次复核与补救
-    if (hasImageToAttach) {
+    // 5.6 素材模式下先添加图片，再添加「语音 (Voice)」原料（支持 Veo 3.1 / Veo 3.1 Lite / Lower Priority / Omni 1.2）
+    if (targetVoiceName && targetFootage === "VIDEO_REFERENCES" && !hasEndImageToAttach) {
+      await cleanupPageOverlays();
+      placeCaretAtEditorEnd(editor);
+      await attachVoiceToPage(targetVoiceName, targetVoiceStyle);
+      await delay(300);
+      ensurePromptTextPresent(editor, finalPrompt);
+    }
+
+    // 6. 提交前首帧 / 多参考图与尾帧挂载状态二次复核与补救
+    if (useMultiRefFlow) {
+      let curCnt = countAttachedReferenceChips();
+      if (curCnt < refImgList.length) {
+        console.warn(`[FlowUI] ⚠️ 多参考图期望 ${refImgList.length} 张，当前已挂载 ${curCnt} 张，等待复检...`);
+        await delay(400);
+        curCnt = countAttachedReferenceChips();
+      }
+      if (curCnt === 0) {
+        const err = new Error(`Flow 素材模式未能挂载任何参考图（要求 ${refImgList.length} 张），已阻止提交`);
+        err.imageSelectionError = true;
+        throw err;
+      }
+      console.log(`[FlowUI] ✅ 提交前素材模式参考图校验: ${curCnt}/${refImgList.length} 张`);
+    } else if (hasImageToAttach) {
       let isMounted = verifyImageAttached(image, targetFootage, "start");
       if (!isMounted) {
         console.warn(`[FlowUI] ⚠️ 提交前首次检查发现首帧素材 [${image.displayName || "图片"}] 尚未挂载，等待后复检...`);
@@ -6366,11 +9567,84 @@ ${presetAfter || ""}`.trim();
 
     // 7. 查找生成按钮 (button.generate-icon-button / <mat-icon>arrow_forward</mat-icon>) 并确保可点击发送
     const isBtnReady = (b) => b && !b.disabled && !b.hasAttribute("disabled") && b.getAttribute("aria-disabled") !== "true" && !b.classList.contains("mat-mdc-button-disabled") && !b.classList.contains("flow-icon-button-disabled");
+    const checkObservedCreditsShortfall = () => {
+      const info = lastObservedFlowPanelInfo;
+      if (!info || info.creditCost == null || info.creditCost <= 0 || (Date.now() - (info.ts || 0)) > 120000) return "";
+      const livePts = (typeof window.__flowCueGetCachedPoints === "function") ? window.__flowCueGetCachedPoints() : null;
+      if (livePts !== null && Number.isFinite(livePts) && livePts < info.creditCost) {
+        const tierHint = info.hasDurationControl === false ? `普通版 ${info.modelText || "Veo 3.1 - Lite"} 固定 ${info.fixedDurationSec || 8} 秒需消耗 ${info.creditCost} 积分` : `本次生成需消耗 ${info.creditCost} 积分`;
+        return `当前账号余额仅 ${livePts} 积分，不足 ${tierHint}`;
+      }
+      return "";
+    };
     let button;
+    let durationResynced = false;
+    let editorRewoken = false;
     for (let i = 0; i < 40; i++) {
       if (isStopRequested) throw new Error("用户已停止任务");
       button = findFlowGenerateButton();
-      if (!state.isSuspended && isBtnReady(button)) break;
+      if (isBtnReady(button)) break;
+      if (i >= 3) {
+        const shortfall = checkObservedCreditsShortfall();
+        if (shortfall) {
+          throw new Error(shortfall);
+        }
+        if (detectInsufficientCreditsWarning()) {
+          const costSuffix = lastObservedFlowPanelInfo?.creditCost ? `（当前模型需 ${lastObservedFlowPanelInfo.creditCost} 积分）` : "";
+          throw new Error(`当前账号积分不足以生成 ${duration || "目标"} 秒视频${costSuffix}`);
+        }
+      }
+      if (i === 4 && button && !isBtnReady(button) && !editorRewoken && finalPrompt) {
+        editorRewoken = true;
+        // 若 Angular 表单未感知到 DOM 写入（例如切换模型后编辑器失焦），温和唤醒 ProseMirror 触发校验
+        try {
+          const curEd = document.querySelector("flow-rich-text-editor div.ProseMirror") || editor;
+          if (curEd) {
+            curEd.focus();
+            if (curEd.pmViewDesc && curEd.pmViewDesc.view) {
+              const v = curEd.pmViewDesc.view;
+              const curTxt = String(curEd.textContent || "").trim();
+              if (!curTxt) {
+                v.dispatch(v.state.tr.insertText(finalPrompt));
+              } else {
+                v.dispatch(v.state.tr.insertText(" ", v.state.doc.content.size));
+                v.dispatch(v.state.tr.delete(v.state.doc.content.size - 1, v.state.doc.content.size));
+              }
+            } else {
+              placeCaretAtEditorEnd(curEd);
+              try {
+                document.execCommand("insertText", false, " ");
+                document.execCommand("delete", false, null);
+              } catch (_) {}
+            }
+            curEd.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertText", data: finalPrompt }));
+            curEd.dispatchEvent(new Event("input", { bubbles: true }));
+            curEd.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        } catch (_) {}
+      }
+      const isFixedNoDurModel = lastObservedFlowPanelInfo && lastObservedFlowPanelInfo.hasDurationControl === false && (Date.now() - (lastObservedFlowPanelInfo.ts || 0)) < 60000;
+      if (i === 6 && (!button || !isBtnReady(button)) && duration != null && !durationResynced && !isFixedNoDurModel) {
+        durationResynced = true;
+        console.warn(`[FlowUI] ⚠️ 生成按钮暂不可用（可能存在积分不足叹号或时长被重置），自动重新同步目标时长 ${duration} 秒...`);
+        try {
+          await syncPageVideoSettings({
+            resolution: targetRes,
+            aspectRatio: targetAspect,
+            videoModel: targetModel,
+            footageType: targetFootage,
+            count: targetCount,
+            duration: duration
+          });
+          await cleanupPageOverlays();
+          await delay(400);
+        } catch (resyncErr) {
+          if (resyncErr && resyncErr.configurationError) throw resyncErr;
+          console.warn("[FlowUI] 重新同步时长异常:", resyncErr);
+        }
+        button = findFlowGenerateButton();
+        if (isBtnReady(button)) break;
+      }
       // 若按钮仍 disabled，尝试重新派发输入事件激活
       if (button && !isBtnReady(button)) {
         editor.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertText", data: finalPrompt }));
@@ -6382,15 +9656,24 @@ ${presetAfter || ""}`.trim();
     }
     if (!button) {
       button = findFlowGenerateButton();
-      if (button) {
-        console.warn("[FlowUI] ⚠️ 生成按钮超时未就绪，强制解除 disabled 限制触发点击");
-        button.removeAttribute("disabled");
-        button.disabled = false;
-        button.setAttribute("aria-disabled", "false");
-        button.classList.remove("mat-mdc-button-disabled", "flow-icon-button-disabled");
-      } else {
+      const shortfallFinal = checkObservedCreditsShortfall();
+      if (shortfallFinal) {
+        throw new Error(shortfallFinal);
+      }
+      if (!button) {
+        if (detectInsufficientCreditsWarning()) {
+          throw new Error(`当前账号积分不足以生成 ${duration || "目标"} 秒视频（已确认时长设置，页面仍提示积分不足）`);
+        }
         throw new Error("Flow 生成按钮尚未就绪，请检查页面提示");
       }
+      if (!isBtnReady(button) && detectInsufficientCreditsWarning()) {
+        throw new Error(`当前账号积分不足以生成 ${duration || "目标"} 秒视频（生成按钮已被页面锁定）`);
+      }
+      console.warn("[FlowUI] ⚠️ 生成按钮超时未就绪，强制解除 disabled 限制触发点击");
+      button.removeAttribute("disabled");
+      button.disabled = false;
+      button.setAttribute("aria-disabled", "false");
+      button.classList.remove("mat-mdc-button-disabled", "flow-icon-button-disabled");
     }
 
     await sendToExtension("setActiveTask", {
@@ -6418,15 +9701,87 @@ ${presetAfter || ""}`.trim();
     state.activeTasksQueue = [params];
 
     // 重新获取最新 DOM 引用，防止异步等待期间按钮被 Angular 重绘替换
+    const dismissBlockingBackdrops = () => {
+      try {
+        const bds = document.querySelectorAll(".cdk-overlay-backdrop");
+        if (bds.length > 0) {
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+          bds.forEach(bd => { try { bd.click(); } catch (_) {} });
+        }
+      } catch (_) {}
+    };
+    const describeEl = (el) => {
+      if (!el) return "null";
+      const tag = (el.tagName || "").toLowerCase();
+      const cls = String(el.className || "").trim().split(/\s+/).filter(Boolean).slice(0, 3).join(".");
+      const aria = el.getAttribute?.("aria-label") || "";
+      return `${tag}${cls ? "." + cls : ""}${aria ? `[aria=${aria}]` : ""}`;
+    };
+    const withFlowPanelPassThrough = async (fn) => {
+      const panels = [
+        document.getElementById("flow-batch-root"),
+        document.getElementById("flow-batch-overlay"),
+        document.getElementById("flow-batch-fab-container"),
+      ].filter(Boolean);
+      const prev = panels.map(p => ({ el: p, pe: p.style?.pointerEvents || "" }));
+      try {
+        for (const item of prev) {
+          if (item.el.style) item.el.style.pointerEvents = "none";
+        }
+        return await fn();
+      } finally {
+        for (const item of prev) {
+          try { if (item.el.style) item.el.style.pointerEvents = item.pe; } catch (_) {}
+        }
+      }
+    };
+    const getCurEditor = () =>
+      document.querySelector("flow-rich-text-editor div.ProseMirror") ||
+      document.querySelector("div.ProseMirror[contenteditable='true']");
+    const isSubmissionAccepted = () => {
+      const boundIdsNow = task.mediaBindings?.[lineIndex]?.mediaIds || [];
+      if (params.generateRequestSent || boundIdsNow.length > 0 || isFlowCurrentlyGenerating()) return true;
+      const curEd = getCurEditor();
+      if (curEd && finalPrompt && !(curEd.textContent || "").trim()) return true;
+      return false;
+    };
+    const waitForSubmissionAccepted = async (maxMs) => {
+      const startTs = Date.now();
+      while (Date.now() - startTs < maxMs) {
+        if (isStopRequested) throw new Error("用户已停止任务");
+        if (isSubmissionAccepted()) return true;
+        await delay(150);
+      }
+      return isSubmissionAccepted();
+    };
+    const getButtonCenter = (btn) => {
+      const rect = btn?.getBoundingClientRect?.();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        return { cx: Math.round(rect.left + rect.width / 2), cy: Math.round(rect.top + rect.height / 2), rect };
+      }
+      const ic = btn?.querySelector?.("mat-icon, .google-symbols");
+      const r2 = ic?.getBoundingClientRect?.();
+      if (r2 && r2.width > 0 && r2.height > 0) {
+        return { cx: Math.round(r2.left + r2.width / 2), cy: Math.round(r2.top + r2.height / 2), rect: r2 };
+      }
+      return { cx: 0, cy: 0, rect: null };
+    };
+
+    dismissBlockingBackdrops();
     button = findFlowGenerateButton() || button;
+    try { button.scrollIntoView?.({ block: "center", inline: "nearest" }); } catch (_) {}
     const arrowIcon = Array.from(button.querySelectorAll("mat-icon, .google-symbols")).find(ic => (ic.textContent || "").trim() === "arrow_forward") || button.querySelector("mat-icon");
     const clickEl = arrowIcon || button;
-    const rect = clickEl.getBoundingClientRect();
-    const cx = rect.width > 0 ? Math.round(rect.left + rect.width / 2) : 0;
-    const cy = rect.height > 0 ? Math.round(rect.top + rect.height / 2) : 0;
+    const { cx, cy } = getButtonCenter(button);
+    const topEl = (cx > 0 && cy > 0 && typeof document.elementFromPoint === "function") ? document.elementFromPoint(cx, cy) : null;
+    const btnDesc = describeEl(button);
+    const topDesc = describeEl(topEl);
+    const curEd0 = getCurEditor();
+    const editorLen = (curEd0?.textContent || "").trim().length;
 
-    console.log("[FlowUI] 🚀 正在触发生成按钮单次点击发送 (目标 button & mat-icon arrow_forward):", { button, arrowIcon, cx, cy });
+    console.log(`[FlowUI] 🚀 触发生成按钮发送 (模型=${targetModel}, 按钮=${btnDesc}, 坐标=(${cx},${cy}), 顶层元素=${topDesc}, 提示词=${editorLen}字)`);
     try {
+      if (typeof button.focus === "function") button.focus();
       if (typeof PointerEvent !== "undefined") {
         clickEl.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, pointerId: 1, isPrimary: true, button: 0, buttons: 1 }));
         clickEl.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, pointerId: 1, isPrimary: true, button: 0, buttons: 0 }));
@@ -6435,18 +9790,79 @@ ${presetAfter || ""}`.trim();
       clickEl.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 0 }));
     } catch (_) {}
     button.click();
-    await delay(1800);
 
-    // 仅当首次点击 1.8s 后完全未发出任何生成请求 (generateRequestSent !== true) 且无绑定 ID 时，才执行单次兜底点击，严禁连续点击 3 次
-    const boundIds = task.mediaBindings?.[lineIndex]?.mediaIds || [];
-    if (!params.generateRequestSent && boundIds.length === 0 && !isFlowCurrentlyGenerating()) {
-      const curEditor = document.querySelector("flow-rich-text-editor div.ProseMirror") || document.querySelector("div.ProseMirror[contenteditable='true']");
+    let accepted = await waitForSubmissionAccepted(1800);
+
+    // 阶段 2 兜底：若首次合成 DOM 点击 1.8s 后未触发任何生成请求（常见于 Flow 校验 isTrusted / 窗口未聚焦 / 悬浮层遮挡），升级为 CDP 硬件级真实点击 (isTrusted=true)
+    if (!accepted) {
+      dismissBlockingBackdrops();
+      const curEditor = getCurEditor();
       const editorHasText = curEditor && (curEditor.textContent || "").trim().length > 0;
       const curBtn = findFlowGenerateButton();
       if (editorHasText && curBtn && isBtnReady(curBtn)) {
-        console.log("[FlowUI] 🔁 首次点击 1.8s 后未检测到生成网络请求，执行单次兜底点击...");
-        curBtn.click();
-        await delay(600);
+        try { curBtn.scrollIntoView?.({ block: "center", inline: "nearest" }); } catch (_) {}
+        await delay(100);
+        const pt2 = getButtonCenter(curBtn);
+        if (typeof sendToExtension === "function" && pt2.cx > 0 && pt2.cy > 0) {
+          console.log(`[FlowUI] 🔁 首次 DOM 点击 1.8s 后未检测到生成请求，升级为 CDP 硬件级真实点击 (isTrusted=true) @(${pt2.cx}, ${pt2.cy})...`);
+          let ncRes = null;
+          try {
+            ncRes = await withFlowPanelPassThrough(() => sendToExtension("nativeClick", { x: pt2.cx, y: pt2.cy }));
+          } catch (ncErr) {
+            console.warn("[FlowUI] CDP 硬件点击发送按钮异常:", ncErr);
+          }
+          if (!ncRes || ncRes.ok === false) {
+            console.warn("[FlowUI] ⚠️ CDP 硬件点击返回未成功，补充触发 DOM click:", ncRes?.error || "unknown");
+            curBtn.click();
+          }
+        } else {
+          console.log("[FlowUI] 🔁 首次点击 1.8s 后未检测到生成网络请求，执行单次兜底点击...");
+          curBtn.click();
+        }
+        accepted = await waitForSubmissionAccepted(2400);
+      }
+    }
+
+    // 阶段 3 兜底：若硬件点击仍未触发生成且提示词仍留在框内，聚焦 ProseMirror 发送原生 Enter（或 form.requestSubmit）
+    if (!accepted) {
+      const curEditor = getCurEditor();
+      const editorHasText = curEditor && (curEditor.textContent || "").trim().length > 0;
+      const curBtn = findFlowGenerateButton();
+      if (editorHasText && curEditor && (!curBtn || isBtnReady(curBtn))) {
+        console.log("[FlowUI] 🔁 硬件点击后仍未检测到生成请求，聚焦提示词框并尝试原生 Enter 提交...");
+        placeCaretAtEditorEnd(curEditor);
+        let keyOk = false;
+        if (typeof sendToExtension === "function") {
+          try {
+            const kr = await sendToExtension("nativeKeyPress", { key: "Enter" });
+            keyOk = !!(kr && kr.ok);
+          } catch (kErr) {
+            console.warn("[FlowUI] CDP 原生 Enter 发送异常:", kErr);
+          }
+        }
+        if (!keyOk) {
+          curEditor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+          curEditor.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
+          const parentForm = curBtn?.closest?.("form") || curEditor.closest?.("form");
+          if (parentForm && typeof parentForm.requestSubmit === "function") {
+            try { parentForm.requestSubmit(curBtn || undefined); } catch (_) {}
+          }
+        }
+        accepted = await waitForSubmissionAccepted(2400);
+      }
+    }
+
+    if (!accepted) {
+      if (detectInsufficientCreditsWarning()) {
+        throw new Error(`当前账号积分不足以生成 ${duration || "目标"} 秒视频（提交被 Flow 拦截）`);
+      }
+      const curEditor = getCurEditor();
+      const stillHasText = !!(curEditor && (curEditor.textContent || "").trim().length > 0);
+      const curBtn = findFlowGenerateButton();
+      if (stillHasText && curBtn && isBtnReady(curBtn) && !isFlowCurrentlyGenerating()) {
+        const pt3 = getButtonCenter(curBtn);
+        const top3 = (pt3.cx > 0 && pt3.cy > 0 && typeof document.elementFromPoint === "function") ? describeEl(document.elementFromPoint(pt3.cx, pt3.cy)) : "unknown";
+        throw new Error(`点击发送按钮后未触发 Flow 生成请求（模型=${targetModel}，按钮=${describeEl(curBtn)}，顶层元素=${top3}，已依次尝试 DOM/硬件点击/Enter）`);
       }
     }
   }
@@ -6461,15 +9877,59 @@ ${presetAfter || ""}`.trim();
 
 
   function resolveDownloadPath(downloadPath, processInfo = {}) {
+    // 统一约定：
+    //   - 合拍任务（以 "合拍/" 开头）：直接保留「浏览器默认下载路径/合拍/<YYYY-MM-DD>/<文件名>.mp4」结构，不套 Flow/ 或逐任务子夹
+    //   - 常规 Flow 任务：落入「浏览器默认下载路径/Flow/<任务名>/<文件名>.mp4」
+    const fallbackProject = sanitizePathName(
+      processInfo?.projectName || processInfo?.project_name || getProjectName() || "Default"
+    ) || "Default";
+    const wrapperDirNames = new Set(["flow", "flowcue_story", "runninghub-minimax-h3"]);
+
     if (typeof downloadPath === "string" && downloadPath.trim()) {
-      const parts = downloadPath.trim().replace(/\\/g, "/").replace(/^[a-zA-Z]:\//, "").split("/").filter(Boolean);
-      const filename = sanitizePathName(parts.pop());
-      const downloadsIndex = parts.indexOf("downloads");
-      const folder = downloadsIndex > 0 ? parts[downloadsIndex - 1] : parts[parts.length - 1];
-      return `Flow/${sanitizePathName(folder || getProjectName())}/${filename}`;
+      const normalized = downloadPath.trim().replace(/\\/g, "/");
+      const parts = normalized.replace(/^[a-zA-Z]:\//, "").replace(/^\/+/, "").split("/").filter(Boolean);
+      const duetRootIdx = parts.findIndex(p => p === "合拍");
+      if (duetRootIdx >= 0 && duetRootIdx < parts.length - 1) {
+        const duetSegs = parts.slice(duetRootIdx).filter(p => p !== "." && p !== "..");
+        let rawFn = duetSegs.pop() || "";
+        let fn = sanitizePathName(rawFn);
+        if (!fn) {
+          const baseName = sanitizePathName((processInfo.image?.displayName || `task_${(processInfo.rowIndex || 0) + 1}`).replace(/\.\w*$/, "")) || "video";
+          fn = `${baseName}.mp4`;
+        } else if (!/\.mp4$/i.test(fn)) {
+          fn = `${fn}.mp4`;
+        }
+        const safeDirs = duetSegs.map(s => sanitizePathName(s)).filter(Boolean);
+        if (safeDirs.length === 0) safeDirs.push("合拍");
+        return `${safeDirs.join("/")}/${fn}`;
+      }
+      let rawFilename = parts.length > 0 ? parts.pop() : "";
+      let filename = sanitizePathName(rawFilename);
+      if (!filename) {
+        const baseName = sanitizePathName((processInfo.image?.displayName || `task_${(processInfo.rowIndex || 0) + 1}`).replace(/\.\w*$/, "")) || "video";
+        filename = `${baseName}-${(processInfo.lineIndex || 0) + 1}.mp4`;
+      } else if (!/\.mp4$/i.test(filename)) {
+        filename = `${filename}.mp4`;
+      }
+
+      let folder = "";
+      const downloadsIndex = parts.findIndex(p => p.toLowerCase() === "downloads");
+      if (downloadsIndex > 0) {
+        folder = parts[downloadsIndex - 1];
+      } else if (parts.length >= 2 && parts[parts.length - 1].toLowerCase() === "videos") {
+        folder = parts[parts.length - 2];
+      } else if (parts.length >= 1) {
+        const tail = parts[parts.length - 1];
+        if (!wrapperDirNames.has(tail.toLowerCase())) {
+          folder = tail;
+        }
+      }
+
+      const safeFolder = sanitizePathName(folder) || fallbackProject;
+      return `Flow/${safeFolder}/${filename}`;
     }
-    const name = sanitizePathName((processInfo.image?.displayName || `task_${(processInfo.rowIndex || 0) + 1}`).replace(/\.\w*$/, ""));
-    return `Flow/${sanitizePathName(getProjectName())}/${name}-${(processInfo.lineIndex || 0) + 1}.mp4`;
+    const name = sanitizePathName((processInfo.image?.displayName || `task_${(processInfo.rowIndex || 0) + 1}`).replace(/\.\w*$/, "")) || "video";
+    return `Flow/${fallbackProject}/${name}-${(processInfo.lineIndex || 0) + 1}.mp4`;
   }
 
   function isStaticShowcaseAsset(url) {
@@ -6533,14 +9993,25 @@ ${presetAfter || ""}`.trim();
     return null;
   }
 
+  function queryVideoTileElements(root = document) {
+    if (!root || typeof root.querySelectorAll !== "function") return [];
+    const tiles = new Set(root.querySelectorAll("flow-video-tile"));
+    root.querySelectorAll("flow-grid-tile-container").forEach(el => {
+      if (!el.querySelector("flow-image-tile")) tiles.add(el);
+    });
+    return Array.from(tiles);
+  }
+
   function isVideoThumbnailImg(imgEl) {
     if (!imgEl || imgEl.tagName !== "IMG") return false;
     if (typeof imgEl.closest === "function" && imgEl.closest("flow-image-tile")) return false;
     const alt = (imgEl.getAttribute("alt") || "").trim();
     const cls = (imgEl.className || "").toString();
     if (/视频缩略图|影片縮圖|video\s*thumbnail/i.test(alt)) return true;
-    if (cls.includes("thumbnail") && typeof imgEl.closest === "function" && (imgEl.closest("flow-video-tile") || imgEl.closest("flow-grid-tile-container:not(:has(flow-image-tile))"))) {
-      return true;
+    if (cls.includes("thumbnail") && typeof imgEl.closest === "function") {
+      if (imgEl.closest("flow-video-tile")) return true;
+      const gridC = imgEl.closest("flow-grid-tile-container");
+      if (gridC && !gridC.querySelector("flow-image-tile")) return true;
     }
     return false;
   }
@@ -6550,22 +10021,22 @@ ${presetAfter || ""}`.trim();
     document.querySelectorAll("video").forEach(v => {
       const src = (v.getAttribute("src") || v.currentSrc || v.src || "").trim().replace(/&amp;/g, "&");
       if (src) {
-        downloadedUrlsSet.add(src);
+        markDownloadedUrl(src);
         const vId = mediaIdFromVideoUrl(src);
         if (vId) {
-          downloadedUrlsSet.add(`https://flow-content.google/video/${vId}`);
-          downloadedUrlsSet.add(`https://flow.google.com/asb/${vId}`);
+          markDownloadedUrl(`https://flow-content.google/video/${vId}`);
+          markDownloadedUrl(`https://flow.google.com/asb/${vId}`);
         }
       }
     });
     document.querySelectorAll("flow-video-tile img, img.thumbnail, img[src*='flow-content.google/image/'], img[src*='flow.google.com/asb/']").forEach(img => {
       if (isVideoThumbnailImg(img)) {
         const src = (img.getAttribute("src") || img.src || "").trim().replace(/&amp;/g, "&");
-        if (src) downloadedUrlsSet.add(src);
+        if (src) markDownloadedUrl(src);
         const mId = mediaIdFromImageThumbnailUrl(src);
         if (mId) {
-          downloadedUrlsSet.add(`https://flow-content.google/video/${mId}`);
-          downloadedUrlsSet.add(`https://flow.google.com/asb/${mId}`);
+          markDownloadedUrl(`https://flow-content.google/video/${mId}`);
+          markDownloadedUrl(`https://flow.google.com/asb/${mId}`);
         }
       }
     });
@@ -6573,7 +10044,7 @@ ${presetAfter || ""}`.trim();
 
   function wasVideoSeen(url, videoEl = null) {
     const identity = videoIdentity(url);
-    if (Array.from(downloadedUrlsSet).some(seen => videoIdentity(seen) === identity)) return true;
+    if (seenVideoIdentitySet.has(identity) || downloadedUrlsSet.has(url)) return true;
     const mId = mediaIdFromVideoUrl(url);
     if (mId) {
       const bound = findMediaBinding(mId);
@@ -6591,7 +10062,7 @@ ${presetAfter || ""}`.trim();
       if (tile) {
         const thumbImg = tile.querySelector("img.thumbnail, img[src*='flow.google.com/asb/'], img[src*='flow-content.google/image/']");
         const thumbSrc = thumbImg ? (thumbImg.getAttribute("src") || thumbImg.src || "").trim().replace(/&amp;/g, "&") : "";
-        if (thumbSrc && Array.from(downloadedUrlsSet).some(seen => videoIdentity(seen) === videoIdentity(thumbSrc))) {
+        if (thumbSrc && (seenVideoIdentitySet.has(videoIdentity(thumbSrc)) || downloadedUrlsSet.has(thumbSrc))) {
           return true;
         }
       }
@@ -6684,16 +10155,8 @@ ${presetAfter || ""}`.trim();
       if (src && isValidFlowVideoUrl(src) && await triggerAutoDownload(src)) return true;
     }
 
-    // 备用通道: 点击当前批次专属的原生批量下载按钮
-    const dlSelector = "button[aria-label='批量下载'], button[aria-label='批次下載'], button[aria-label*='下载'], button[aria-label*='下載'], button[aria-label*='Download' i]";
-    const newestDownloadBtn = targetBatchContainer ? 
-      targetBatchContainer.querySelector(dlSelector) : 
-      document.querySelector(`.batch-container ${dlSelector}, flow-batch-info ${dlSelector}, ${dlSelector}`);
-    if (newestDownloadBtn && !newestDownloadBtn.disabled) {
-      console.log("[FlowUI] 备用通道: 尝试点击当前批次专属的 [批量下载] 按钮...");
-      newestDownloadBtn.click();
-      return true;
-    }
+    // 禁止点击 Flow 页面原生 [批量下载] 按钮（原生按钮会触发浏览器另存为文件管理器弹框）
+    console.log("[FlowUI] 暂未从当前批次容器提取到签名视频直链，继续等待直链就绪（不点击页面原生下载按钮以避免另存为弹框）");
     return false;
   }
 
@@ -6762,6 +10225,542 @@ ${presetAfter || ""}`.trim();
     return triggerAutoDownload(url, mediaId);
   }
 
+  function resolveAbsoluteDesktopTargetPath(task) {
+    if (!task || typeof task !== "object") return "";
+    const cands = [task.target_video_path, task.download_path];
+    for (const raw of cands) {
+      const s = String(raw || "").trim();
+      if (!s) continue;
+      if (/^[a-zA-Z]:[\\/]/.test(s) && s.toLowerCase().endsWith(".mp4")) {
+        return s;
+      }
+    }
+    return "";
+  }
+
+  function bytesToBase64Chunked(bytes) {
+    let binary = "";
+    const step = 0x8000;
+    for (let i = 0; i < bytes.length; i += step) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
+    return btoa(binary);
+  }
+
+  async function saveFlowVideoViaDesktop(cleanUrl, absTargetPath) {
+    if (!absTargetPath || !isDesktopWsConnected()) {
+      return { success: false, error: "桌面端未连接或无目标路径" };
+    }
+    // 通道 1：桌面端 Python 直接流式下载至目标路径（零浏览器下载、零另存为弹框、直接落盘项目目录）
+    if (typeof desktopFlowDownload === "function") {
+      try {
+        const directRes = await desktopFlowDownload(cleanUrl, absTargetPath, 90000);
+        if (directRes && directRes.success) {
+          console.log(`[FlowUI] [DesktopDirect] ✅ 桌面端直链下载成功: ${directRes.saved_path} (${directRes.size || 0} bytes)`);
+          return { success: true, saved_path: directRes.saved_path || absTargetPath, channel: "desktop_direct" };
+        }
+        console.log(`[FlowUI] [DesktopDirect] 直链需要浏览器登录态/代理，自动切换为浏览器抓包分片直传桌面:`, directRes?.error || "");
+      } catch (e) {
+        console.warn("[FlowUI] [DesktopDirect] 直链通道异常:", e);
+      }
+    }
+
+    // 通道 2：利用浏览器登录态抓取视频字节，分片经 WebSocket 直传桌面端落盘（依然零浏览器下载、零另存为弹框）
+    if (typeof desktopFlowVideoChunk !== "function") {
+      return { success: false, error: "分片直传通道未就绪" };
+    }
+
+    let rawBytes = null;
+    let b64Full = "";
+    // 2a) 优先页面内 fetch（同源或允许 CORS 时最快）
+    try {
+      const resp = await fetch(cleanUrl, { credentials: "include" });
+      if (resp.ok) {
+        const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+        if (!ctype.startsWith("text/") && !ctype.includes("xml") && !ctype.includes("json")) {
+          const buf = await resp.arrayBuffer();
+          if (buf && buf.byteLength >= 10240) {
+            const u8 = new Uint8Array(buf);
+            let k = 0;
+            while (k < Math.min(64, u8.length) && (u8[k] === 32 || u8[k] === 9 || u8[k] === 10 || u8[k] === 13)) k++;
+            if (k < u8.length && u8[k] !== 60 && u8[k] !== 123) {
+              rawBytes = u8;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 2b) 若页面 CORS 限制，则由后台 Service Worker 带 Cookie 抓取（host_permissions 免受 CORS 限制）
+    if (!rawBytes) {
+      try {
+        const bgRes = await sendToExtension("fetchFlowVideoBase64", { url: cleanUrl });
+        if (bgRes && bgRes.ok && bgRes.base64) {
+          b64Full = bgRes.base64;
+        } else {
+          return { success: false, error: bgRes?.error || "浏览器后台抓取视频失败" };
+        }
+      } catch (e) {
+        return { success: false, error: String(e?.message || e) };
+      }
+    }
+
+    const uploadId = "flup_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now().toString(36);
+    const startRes = await desktopFlowVideoChunk({ phase: "start", upload_id: uploadId, target_path: absTargetPath }, 15000);
+    if (!startRes || !startRes.success) {
+      return { success: false, error: startRes?.error || "启动桌面分片写入失败" };
+    }
+    try {
+      if (rawBytes) {
+        const CHUNK_BYTES = 384 * 1024;
+        for (let off = 0; off < rawBytes.length; off += CHUNK_BYTES) {
+          const slice = rawBytes.subarray(off, Math.min(rawBytes.length, off + CHUNK_BYTES));
+          const cRes = await desktopFlowVideoChunk({
+            phase: "chunk",
+            upload_id: uploadId,
+            data: bytesToBase64Chunked(slice)
+          }, 30000);
+          if (!cRes || !cRes.success) {
+            throw new Error(cRes?.error || "桌面分片写入中断");
+          }
+        }
+      } else if (b64Full) {
+        // base64 必须按 4 的倍数切片以保证每片可独立解码
+        const B64_CHUNK = 512 * 1024;
+        for (let off = 0; off < b64Full.length; off += B64_CHUNK) {
+          const piece = b64Full.slice(off, off + B64_CHUNK);
+          const cRes = await desktopFlowVideoChunk({
+            phase: "chunk",
+            upload_id: uploadId,
+            data: piece
+          }, 30000);
+          if (!cRes || !cRes.success) {
+            throw new Error(cRes?.error || "桌面分片写入中断");
+          }
+        }
+      }
+      const finRes = await desktopFlowVideoChunk({ phase: "finish", upload_id: uploadId }, 20000);
+      if (!finRes || !finRes.success) {
+        throw new Error(finRes?.error || "桌面分片收尾校验失败");
+      }
+      console.log(`[FlowUI] [DesktopChunk] ✅ 浏览器抓包分片直存成功: ${finRes.saved_path} (${finRes.size || 0} bytes)`);
+      return { success: true, saved_path: finRes.saved_path || absTargetPath, channel: "desktop_ws_chunks" };
+    } catch (err) {
+      try { await desktopFlowVideoChunk({ phase: "abort", upload_id: uploadId }, 5000); } catch (_) {}
+      return { success: false, error: String(err?.message || err) };
+    }
+  }
+
+  const FLOW_MEDIA_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const rejectedAsbSuffixes = new Set();
+
+  function redactFlowUrlForLog(url) {
+    if (typeof url !== "string" || !url) return "";
+    try {
+      const u = new URL(url);
+      if (u.searchParams.has("Signature")) {
+        u.searchParams.set("Signature", "[redacted]");
+      }
+      return u.toString();
+    } catch (_) {
+      return url.replace(/(Signature=)[^&\s"'<>]+/gi, "$1[redacted]");
+    }
+  }
+
+  function getEffectiveTaskResolution(task) {
+    const raw = String(
+      task?.resolution ||
+      task?.video_resolution ||
+      task?._resolution_label ||
+      state?.settings?.resolution ||
+      "VIDEO_RESOLUTION_720P"
+    ).toUpperCase();
+    if (raw.includes("360")) return "360p";
+    if (raw.includes("1080")) return "1080p";
+    return "720p";
+  }
+
+  function isFlowAsbUrl(value) {
+    try {
+      const u = new URL(String(value || ""));
+      return u.hostname === "flow.google.com" && u.pathname.startsWith("/asb/");
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isFlowContentVideoUrl(value) {
+    try {
+      const u = new URL(String(value || ""));
+      return u.hostname === "flow-content.google" && /^\/video\/[a-zA-Z0-9_-]+$/.test(u.pathname);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function getCurrentFlowProjectUuidFromLocation() {
+    try {
+      const m = String(location.pathname || "").match(/\/project\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+      return m ? m[1].toLowerCase() : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function isUuidClaimedByOtherTask(uuid, rowIndex, lineIndex) {
+    const clean = String(uuid || "").trim().toLowerCase();
+    if (!clean || !Array.isArray(state?.tasks)) return false;
+    for (let r = 0; r < state.tasks.length; r++) {
+      const t = state.tasks[r];
+      const bindings = t?.mediaBindings;
+      if (!Array.isArray(bindings)) continue;
+      for (let l = 0; l < bindings.length; l++) {
+        if (r === rowIndex && l === lineIndex) continue;
+        const b = bindings[l];
+        if (!b || !Array.isArray(b.mediaIds)) continue;
+        const claimed = t.downloaded?.[l] || b.downloadInitiated || b.downloading || t.downloadIds?.[l];
+        if (!claimed) continue;
+        if (b.mediaIds.some(id => String(id || "").trim().toLowerCase() === clean)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function collectCandidateOriginalUuids(asbMediaId, binding, rowIndex, lineIndex) {
+    const projUuid = getCurrentFlowProjectUuidFromLocation();
+    const out = [];
+    const seen = new Set();
+    const pushUuid = (raw) => {
+      const s = String(raw || "").trim().toLowerCase();
+      if (!FLOW_MEDIA_UUID_RE.test(s)) return;
+      if (s === projUuid || seen.has(s)) return;
+      if (isUuidClaimedByOtherTask(s, rowIndex, lineIndex)) return;
+      seen.add(s);
+      out.push(s);
+    };
+
+    try {
+      if (typeof window.__flowProxyLookupUuidForAsb === "function" && asbMediaId) {
+        pushUuid(window.__flowProxyLookupUuidForAsb(asbMediaId));
+      }
+    } catch (_) {}
+
+    try {
+      const videos = typeof document !== "undefined" && typeof document.querySelectorAll === "function"
+        ? Array.from(document.querySelectorAll("flow-video-tile video, flow-grid-tile-container video, video"))
+        : [];
+      const vEl = videos.find(v => {
+        const vSrc = (typeof v?.getAttribute === "function" ? v.getAttribute("src") : null) || v?.currentSrc || v?.src || "";
+        return vSrc && mediaIdFromVideoUrl(vSrc) === asbMediaId;
+      });
+      const tile = vEl && typeof vEl.closest === "function"
+        ? (vEl.closest("flow-video-tile") || vEl.closest("flow-grid-tile-container"))
+        : null;
+      if (tile) {
+        const attrNames = ["data-media-id", "data-asset-id", "data-tile-id", "data-generation-id", "data-id"];
+        const nodes = [tile];
+        if (typeof tile.closest === "function") {
+          const outer = tile.closest("flow-grid-tile-container");
+          if (outer && outer !== tile) nodes.push(outer);
+        }
+        if (typeof tile.querySelectorAll === "function") {
+          tile.querySelectorAll("[data-media-id], [data-asset-id], [data-tile-id], [data-generation-id]").forEach(n => nodes.push(n));
+        }
+        for (const n of nodes) {
+          for (const attr of attrNames) {
+            const val = typeof n?.getAttribute === "function" ? n.getAttribute(attr) : "";
+            if (!val) continue;
+            if (FLOW_MEDIA_UUID_RE.test(val.trim())) {
+              pushUuid(val);
+            } else {
+              const m = val.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+              if (m) pushUuid(m[0]);
+            }
+          }
+        }
+        const thumbImg = typeof tile.querySelector === "function"
+          ? tile.querySelector("img.thumbnail, img[src*='flow-content.google/image/'], img[src*='flow.google.com/asb/']")
+          : null;
+        const thumbSrc = thumbImg ? ((typeof thumbImg.getAttribute === "function" ? thumbImg.getAttribute("src") : null) || thumbImg.src || "").trim().replace(/&amp;/g, "&") : "";
+        if (thumbSrc) {
+          const thumbId = mediaIdFromImageThumbnailUrl(thumbSrc);
+          if (thumbId) {
+            if (FLOW_MEDIA_UUID_RE.test(thumbId)) {
+              pushUuid(thumbId);
+            } else if (typeof window.__flowProxyLookupUuidForAsb === "function") {
+              pushUuid(window.__flowProxyLookupUuidForAsb(thumbId));
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    if (Array.isArray(binding?.mediaIds)) {
+      for (const id of binding.mediaIds) pushUuid(id);
+    }
+    if (binding?.urls && typeof binding.urls === "object") {
+      for (const id of Object.keys(binding.urls)) pushUuid(id);
+    }
+    return out;
+  }
+
+  function findCachedOriginalVideoUrl(uuids, binding) {
+    for (const uuid of uuids) {
+      const fromBinding = binding?.urls?.[uuid];
+      if (fromBinding && isFlowContentVideoUrl(fromBinding) && isValidFlowVideoUrl(fromBinding)) {
+        return { url: fromBinding, mediaId: uuid, source: "cached_original" };
+      }
+      const fromDiscovered = discoveredVideoUrlsById.get(uuid);
+      if (fromDiscovered && isFlowContentVideoUrl(fromDiscovered) && isValidFlowVideoUrl(fromDiscovered)) {
+        return { url: fromDiscovered, mediaId: uuid, source: "cached_original" };
+      }
+    }
+    return null;
+  }
+
+  function buildAsbUpgradeCandidates(originalUrl, wantRes) {
+    try {
+      const parsed = new URL(originalUrl);
+      const m = parsed.pathname.match(/^(\/asb\/[a-zA-Z0-9_-]+)(=.+)?$/);
+      if (!m) return [originalUrl];
+      const base = `${parsed.origin}${m[1]}`;
+      const suffixes = wantRes === "1080p" ? ["=dv", "=m37", "=m22", "=mm,37,22"] : ["=dv", "=m22", "=mm,22"];
+      const list = [];
+      for (const s of suffixes) {
+        if (rejectedAsbSuffixes.has(s)) continue;
+        const cand = `${base}${s}`;
+        if (cand !== originalUrl) list.push(cand);
+      }
+      list.push(originalUrl);
+      return list;
+    } catch (_) {
+      return [originalUrl];
+    }
+  }
+
+  async function checkAsbHeadAllowed(candidateUrl, suffix) {
+    if (typeof fetch !== "function") return { allowed: true };
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => { try { controller.abort(); } catch (_) {} }, 5000) : null;
+    try {
+      const resp = await fetch(candidateUrl, {
+        method: "HEAD",
+        redirect: "manual",
+        credentials: "include",
+        cache: "no-store",
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!resp) return { allowed: true };
+      if (resp.type === "opaqueredirect" || resp.status === 0 || resp.status === 200 || resp.status === 206 || (resp.status >= 300 && resp.status < 400)) {
+        return { allowed: true };
+      }
+      if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+        if (suffix) rejectedAsbSuffixes.add(suffix);
+        return { allowed: false, transient: false };
+      }
+      if (resp.status === 404 || resp.status === 503) {
+        return { allowed: false, transient: true };
+      }
+      return { allowed: true };
+    } catch (_) {
+      return { allowed: true };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function probeVideoStreamDimensions(videoUrl, timeoutMs = 7000) {
+    if (typeof document === "undefined" || typeof document.createElement !== "function") {
+      return Promise.resolve({ ok: false, reason: "UNSUPPORTED" });
+    }
+    let v;
+    try {
+      v = document.createElement("video");
+    } catch (_) {
+      return Promise.resolve({ ok: false, reason: "UNSUPPORTED" });
+    }
+    if (!v || typeof v.addEventListener !== "function") {
+      return Promise.resolve({ ok: false, reason: "UNSUPPORTED" });
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { v.removeEventListener?.("loadedmetadata", onLoaded); } catch (_) {}
+        try { v.removeEventListener?.("error", onError); } catch (_) {}
+        try { v.removeAttribute?.("src"); } catch (_) {}
+        try { v.src = ""; } catch (_) {}
+        try { v.load?.(); } catch (_) {}
+        resolve(res);
+      };
+      const onLoaded = () => {
+        finish({ ok: true, width: Number(v.videoWidth) || 0, height: Number(v.videoHeight) || 0 });
+      };
+      const onError = () => finish({ ok: false, reason: "ERROR" });
+      const timer = setTimeout(() => finish({ ok: false, reason: "TIMEOUT" }), Math.max(1000, timeoutMs));
+      v.muted = true;
+      v.playsInline = true;
+      v.preload = "metadata";
+      v.addEventListener("loadedmetadata", onLoaded, { once: true });
+      v.addEventListener("error", onError, { once: true });
+      try {
+        v.src = videoUrl;
+        if (typeof v.load === "function") v.load();
+      } catch (_) {
+        finish({ ok: false, reason: "ERROR" });
+      }
+    });
+  }
+
+  function matchesPromptSnippet(taskPromptClean, snippet) {
+    if (!taskPromptClean || taskPromptClean.length < 6 || !snippet) return false;
+    const cleanSnip = String(snippet).replace(/\s+/g, "");
+    if (!cleanSnip) return false;
+    const needle = taskPromptClean.slice(0, Math.min(20, taskPromptClean.length));
+    return cleanSnip.includes(needle) || taskPromptClean.includes(cleanSnip.slice(0, Math.min(20, cleanSnip.length)));
+  }
+
+  // 解析最佳高清下载直链：非 360p 任务命中 /asb/=mm,22,18,15 预览流时，
+  // 1) 优先通过 as29s RPC 获取 GCS 原始 flow-content.google/video/<uuid> 直链（与手动点下载同源，绝不降级 360p）；
+  // 2) 若无可用 UUID 或 RPC 不可用，则探测 /asb/ 不降级变体并实测 videoWidth/videoHeight 等待高清就绪。
+  async function resolveBestFlowDownloadUrl({ cleanUrl, mediaId, task, binding, rowIndex, lineIndex }) {
+    if (isFlowContentVideoUrl(cleanUrl)) {
+      return { url: cleanUrl, mediaId, source: "direct_original" };
+    }
+    const wantRes = getEffectiveTaskResolution(task);
+    if (wantRes === "360p") {
+      return { url: cleanUrl, mediaId, source: "target_360p" };
+    }
+    if (!isFlowAsbUrl(cleanUrl)) {
+      return { url: cleanUrl, mediaId, source: "passthrough" };
+    }
+
+    const candidateUuids = collectCandidateOriginalUuids(mediaId, binding, rowIndex, lineIndex);
+    const cachedHit = findCachedOriginalVideoUrl(candidateUuids, binding);
+    if (cachedHit) {
+      console.log(`[FlowUI] [AutoDownload] ✨ 命中已缓存 GCS 原始高清直链 (mediaId=${cachedHit.mediaId})，跳过 /asb/ 预览流`);
+      return cachedHit;
+    }
+
+    const taskPromptClean = String(binding?.lineText || task?.text || "").replace(/\s+/g, "").slice(0, 40);
+    if (candidateUuids.length > 0 && typeof window.__flowProxyResolveOriginalVideo === "function") {
+      if (typeof updateLineStatus === "function" && !task?.downloaded?.[lineIndex]) {
+        updateLineStatus(rowIndex, lineIndex, "generating", `视频已就绪，正在通过原片接口获取 ${wantRes} 高清直链...`);
+      }
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        if (!state.isRunning || isStopRequested) return { aborted: true };
+        const freshCache = findCachedOriginalVideoUrl(candidateUuids, binding);
+        if (freshCache) return freshCache;
+
+        let firstValid = null;
+        let anyTransient = false;
+        let hitFatal = false;
+        for (const uuid of candidateUuids) {
+          if (!state.isRunning || isStopRequested) return { aborted: true };
+          let res = null;
+          try {
+            res = await window.__flowProxyResolveOriginalVideo(uuid, { timeoutMs: 12000 });
+          } catch (err) {
+            res = { ok: false, error: String(err?.message || "ERR") };
+          }
+          if (res?.ok && res.url && isFlowContentVideoUrl(res.url) && isValidFlowVideoUrl(res.url)) {
+            const sizeMb = res.fileSize ? `${(res.fileSize / (1024 * 1024)).toFixed(2)} MB` : "未知大小";
+            if (candidateUuids.length === 1 || matchesPromptSnippet(taskPromptClean, res.promptSnippet)) {
+              console.log(`[FlowUI] [AutoDownload] ✨ 已通过 as29s 获取 GCS 原始高清直链 (mediaId=${uuid}, size=${sizeMb}, 尝试=${attempt}/3)，跳过 /asb/ 预览流`);
+              return { url: res.url, mediaId: uuid, source: "as29s_original", fileSize: res.fileSize || 0 };
+            }
+            if (!firstValid) firstValid = { url: res.url, mediaId: uuid, sizeMb, fileSize: res.fileSize || 0 };
+          } else if (res?.fatal || res?.error === "MISSING_XSRF" || res?.error === "NO_FETCH") {
+            console.warn(`[FlowUI] [AutoDownload] ⚠️ as29s 原片接口不可用 (${res?.error || "fatal"})，转入 /asb/ 分辨率实测兜底`);
+            hitFatal = true;
+            break;
+          } else {
+            anyTransient = true;
+            console.log(`[FlowUI] [AutoDownload] ⏳ as29s 暂未返回视频直链 (uuid=${uuid}, reason=${res?.error || "unknown"}, 尝试=${attempt}/3)`);
+          }
+        }
+        if (firstValid) {
+          console.log(`[FlowUI] [AutoDownload] ✨ 已通过 as29s 获取 GCS 原始高清直链 (mediaId=${firstValid.mediaId}, size=${firstValid.sizeMb}, 尝试=${attempt}/3)，跳过 /asb/ 预览流`);
+          return { url: firstValid.url, mediaId: firstValid.mediaId, source: "as29s_original", fileSize: firstValid.fileSize };
+        }
+        if (hitFatal || !anyTransient) break;
+        if (attempt < 3) await delay(1500);
+      }
+    } else if (candidateUuids.length === 0) {
+      console.log(`[FlowUI] [AutoDownload] ℹ️ 未找到 /asb/ 对应的媒体 UUID，跳过 as29s，启用 /asb/ 分辨率实测兜底 (目标=${wantRes})`);
+    }
+
+    const minShortEdge = wantRes === "1080p" ? 900 : 600;
+    const maxWaitMs = Number(window.__flowAsbHdMaxWaitMs) > 0 ? Number(window.__flowAsbHdMaxWaitMs) : 45000;
+    const retryIntervalMs = Number(window.__flowAsbHdRetryMs) > 0 ? Number(window.__flowAsbHdRetryMs) : 3000;
+    const probeTimeoutMs = Number(window.__flowAsbHdProbeMs) > 0 ? Number(window.__flowAsbHdProbeMs) : 7000;
+    const startAt = Date.now();
+    let lastW = 0;
+    let lastH = 0;
+    let round = 0;
+
+    while (state.isRunning && !isStopRequested) {
+      round += 1;
+      const lateUuids = collectCandidateOriginalUuids(mediaId, binding, rowIndex, lineIndex);
+      const lateCache = findCachedOriginalVideoUrl(lateUuids, binding);
+      if (lateCache) {
+        console.log(`[FlowUI] [AutoDownload] ✨ 等待期间捕获到 GCS 原始高清直链 (mediaId=${lateCache.mediaId})，立即切换下载`);
+        return lateCache;
+      }
+
+      const candidates = buildAsbUpgradeCandidates(cleanUrl, wantRes);
+      let sawUnsupported = false;
+      for (const cand of candidates) {
+        if (!state.isRunning || isStopRequested) return { aborted: true };
+        const isOrig = cand === cleanUrl;
+        if (!isOrig) {
+          const eqIdx = cand.lastIndexOf("=");
+          const suffix = eqIdx >= 0 ? cand.slice(eqIdx) : "";
+          if (suffix && rejectedAsbSuffixes.has(suffix)) continue;
+          const headRes = await checkAsbHeadAllowed(cand, suffix);
+          if (!headRes.allowed) continue;
+        } else if (round > 1 && typeof fetch === "function") {
+          try {
+            await fetch(cand, { method: "HEAD", cache: "reload", redirect: "manual", credentials: "include" });
+          } catch (_) {}
+        }
+
+        const probe = await probeVideoStreamDimensions(cand, probeTimeoutMs);
+        if (probe.reason === "UNSUPPORTED") {
+          sawUnsupported = true;
+          break;
+        }
+        if (probe.ok && probe.width > 0 && probe.height > 0) {
+          const shortEdge = Math.min(probe.width, probe.height);
+          const tag = isOrig ? "原链" : cand.slice(cand.lastIndexOf("="));
+          if (shortEdge >= minShortEdge) {
+            console.log(`[FlowUI] [AutoDownload] ✅ /asb/ 分辨率实测通过 (${probe.width}×${probe.height}, 变体=${tag}, 耗时=${((Date.now() - startAt) / 1000).toFixed(1)}s)`);
+            return { url: cand, mediaId, source: isOrig ? "asb_verified" : "asb_upgraded", width: probe.width, height: probe.height };
+          }
+          lastW = probe.width;
+          lastH = probe.height;
+          console.log(`[FlowUI] [AutoDownload] ⏳ /asb/ 变体(${tag}) 当前仅 ${probe.width}×${probe.height}（目标 ${wantRes}），暂不抢下...`);
+        }
+      }
+      if (sawUnsupported) break;
+      const elapsedMs = Date.now() - startAt;
+      if (elapsedMs >= maxWaitMs) break;
+      if (typeof updateLineStatus === "function" && !task?.downloaded?.[lineIndex]) {
+        const curLabel = lastW ? `${lastW}×${lastH}` : "探测中";
+        updateLineStatus(rowIndex, lineIndex, "generating", `当前预览流仅 ${curLabel}，正在等待 ${wantRes} 就绪 (${Math.round(elapsedMs / 1000)}s/${Math.round(maxWaitMs / 1000)}s)...`);
+      }
+      await delay(retryIntervalMs);
+    }
+
+    if (!state.isRunning || isStopRequested) return { aborted: true };
+    console.warn(`[FlowUI] [AutoDownload] ⚠️ 等待 ${Math.round(maxWaitMs / 1000)}s 后仍未拿到 ${wantRes}（最后实测=${lastW ? `${lastW}×${lastH}` : "未知"}），退回下载原可用流避免卡死批次`);
+    return { url: cleanUrl, mediaId, source: "asb_fallback_timeout" };
+  }
+
   async function triggerAutoDownload(videoUrl, mediaName) {
     if (!state.isRunning) {
       console.warn("[FlowUI] [AutoDownload] 🚫 拒绝下载: state.isRunning 为 false (批量任务已停止)");
@@ -6792,7 +10791,7 @@ ${presetAfter || ""}`.trim();
       const activeTask = state.tasks[state.currentIndex];
       const activeBinding = activeTask?.mediaBindings?.[state.currentLineIndex];
       const isGenerating = activeTask?.status?.[state.currentLineIndex] === "generating" && !activeTask?.downloaded?.[state.currentLineIndex];
-      if (isGenerating && activeBinding && (!activeBinding.readyIds || activeBinding.readyIds.length === 0) && !isStaticShowcaseAsset(cleanUrl)) {
+      if (isGenerating && activeBinding && !activeBinding.downloading && !activeBinding.downloadInitiated && (!activeBinding.readyIds || activeBinding.readyIds.length === 0) && !isStaticShowcaseAsset(cleanUrl)) {
         const isFlowProjectVideoUrl = /^https:\/\/flow-content\.google\/video\/[a-zA-Z0-9_-]+/i.test(cleanUrl) || /^https:\/\/flow\.google\.com\/asb\/[a-zA-Z0-9_-]+/i.test(cleanUrl);
         const matchingVideoEl = Array.from(document.querySelectorAll("flow-video-tile video, flow-grid-tile-container video, video")).find(v => {
           if (!v) return false;
@@ -6850,35 +10849,77 @@ ${presetAfter || ""}`.trim();
     binding.downloadInitiated = true;
     inFlightOrCompletedDownloads.add(`media:${mediaId}`);
     if (binding.submissionId) inFlightOrCompletedDownloads.add(`sub:${binding.submissionId}`);
-    downloadedUrlsSet.add(cleanUrl);
+    const origWasInDownloaded = downloadedUrlsSet.has(cleanUrl);
+    markDownloadedUrl(cleanUrl);
+    let downloadUrl = cleanUrl;
+    let downloadMediaId = mediaId;
     try {
+      const resolved = await resolveBestFlowDownloadUrl({ cleanUrl, mediaId, task, binding, rowIndex, lineIndex });
+      if (resolved?.aborted || !state.isRunning) {
+        binding.downloadInitiated = false;
+        inFlightOrCompletedDownloads.delete(`media:${mediaId}`);
+        if (binding.submissionId) inFlightOrCompletedDownloads.delete(`sub:${binding.submissionId}`);
+        if (!origWasInDownloaded) downloadedUrlsSet.delete(cleanUrl);
+        return false;
+      }
+      if (resolved?.url && isValidFlowVideoUrl(resolved.url)) {
+        downloadUrl = resolved.url;
+        downloadMediaId = resolved.mediaId || mediaIdFromVideoUrl(downloadUrl) || mediaId;
+      }
+      if (downloadMediaId !== mediaId) {
+        inFlightOrCompletedDownloads.add(`media:${downloadMediaId}`);
+        binding.mediaIds = Array.isArray(binding.mediaIds) ? binding.mediaIds : [];
+        if (!binding.mediaIds.includes(downloadMediaId)) binding.mediaIds.push(downloadMediaId);
+        binding.readyIds = Array.isArray(binding.readyIds) ? binding.readyIds : [];
+        if (!binding.readyIds.includes(downloadMediaId)) binding.readyIds.push(downloadMediaId);
+        binding.urls = binding.urls || {};
+        binding.urls[downloadMediaId] = downloadUrl;
+      }
+      if (downloadUrl !== cleanUrl) markDownloadedUrl(downloadUrl);
+      if (isFlowAsbUrl(cleanUrl)) markDownloadedUrl(`https://flow.google.com/asb/${mediaId}`);
+
       task.videoUrls = task.videoUrls || [];
-      task.videoUrls[lineIndex] = cleanUrl;
+      task.videoUrls[lineIndex] = downloadUrl;
       await saveState();
-      console.log(`[FlowUI] [AutoDownload] 🚀 发送下载请求到后台: URL=${cleanUrl}, Filename=${binding.downloadPath}, MediaId=${mediaId}`);
+
+      // 统一走浏览器原生下载：严格保存到用户浏览器设置的指定下载路径下的 Flow/<任务文件夹>/<文件名>.mp4，
+      // 避免跨路径权限/网络/代理冲突导致下载出错。
+      const finalRelDownloadPath = resolveDownloadPath(binding.downloadPath || task.download_path, {
+        image: task?.image,
+        rowIndex,
+        lineIndex,
+        projectName: task?.project_name || ""
+      });
+      binding.downloadPath = finalRelDownloadPath;
+      const flatFileName = finalRelDownloadPath.split("/").pop() || `${String(rowIndex + 1).padStart(2, "0")}.mp4`;
+
+      console.log(`[FlowUI] [AutoDownload] 🚀 发送浏览器原生下载指令: URL=${redactFlowUrlForLog(downloadUrl)}, Filename=${finalRelDownloadPath}, MediaId=${downloadMediaId}, Source=${resolved?.source || "direct"}`);
       const result = await sendToExtension("download", {
-        url: cleanUrl, filename: binding.downloadPath,
+        url: downloadUrl, filename: finalRelDownloadPath,
         task: { rowIndex, lineIndex, taskId: task.taskId, submissionId: binding.submissionId,
-          mediaId, projectId: getStorageKey(), download_path: binding.downloadPath }
+          mediaId: downloadMediaId, projectId: getStorageKey(), download_path: finalRelDownloadPath, flatFilename: flatFileName }
       });
       console.log("[FlowUI] [AutoDownload] 后台下载响应结果:", result);
       if (!result?.success) {
         binding.downloadInitiated = false;
         inFlightOrCompletedDownloads.delete(`media:${mediaId}`);
+        if (downloadMediaId !== mediaId) inFlightOrCompletedDownloads.delete(`media:${downloadMediaId}`);
         if (binding.submissionId) inFlightOrCompletedDownloads.delete(`sub:${binding.submissionId}`);
         console.error(`[FlowUI] [AutoDownload] ❌ 对应视频下载失败: ${result?.error || "无下载响应"}`);
         updateLineStatus(rowIndex, lineIndex, "failed", `对应视频下载失败: ${result?.error || "无下载响应"}`);
         return false;
       }
       task.downloadIds = task.downloadIds || [];
-      if (!task.downloaded?.[lineIndex]) {
+      task.downloaded = task.downloaded || [];
+      if (!task.downloaded[lineIndex]) {
         task.downloadIds[lineIndex] = result.downloadId;
       }
       // 同步把该视频卡片所属的缩略图 URL 登记进 downloadedUrlsSet，防止 /asb/ 缩略图与视频 ID 不同时被后续任务重复识别
       try {
         const vEl = Array.from(document.querySelectorAll("flow-video-tile video, flow-grid-tile-container video, video")).find(v => {
           const vSrc = (v.getAttribute("src") || v.currentSrc || v.src || "").trim().replace(/&amp;/g, "&");
-          return vSrc && mediaIdFromVideoUrl(vSrc) === mediaId;
+          const vId = vSrc ? mediaIdFromVideoUrl(vSrc) : null;
+          return vId && (vId === mediaId || vId === downloadMediaId);
         });
         if (vEl) {
           try {
@@ -6889,15 +10930,18 @@ ${presetAfter || ""}`.trim();
         const tile = vEl && typeof vEl.closest === "function" ? (vEl.closest("flow-video-tile") || vEl.closest("flow-grid-tile-container")) : null;
         const thumbImg = tile ? tile.querySelector("img.thumbnail, img[src*='flow.google.com/asb/'], img[src*='flow-content.google/image/']") : null;
         const thumbSrc = thumbImg ? (thumbImg.getAttribute("src") || thumbImg.src || "").trim().replace(/&amp;/g, "&") : "";
-        if (thumbSrc) downloadedUrlsSet.add(thumbSrc);
+        if (thumbSrc) markDownloadedUrl(thumbSrc);
       } catch (_) {}
-      console.log(`[FlowUI] [AutoDownload] ✅ 下载成功启动! downloadId=${result.downloadId}`);
-      if (!task.downloaded?.[lineIndex] && task.status?.[lineIndex] !== "failed") updateLineStatus(rowIndex, lineIndex, "generating", `正在下载 ${binding.downloadPath}`);
+      console.log(`[FlowUI] [AutoDownload] ✅ 下载请求已提交，等待完成或轮询结果: ID=${result.downloadId}`);
+      if (!task.downloaded?.[lineIndex] && task.status?.[lineIndex] !== "failed") {
+        updateLineStatus(rowIndex, lineIndex, "generating", `正在下载 ${binding.downloadPath}`);
+      }
       await saveState();
       return true;
     } catch (err) {
       binding.downloadInitiated = false;
       inFlightOrCompletedDownloads.delete(`media:${mediaId}`);
+      if (downloadMediaId !== mediaId) inFlightOrCompletedDownloads.delete(`media:${downloadMediaId}`);
       if (binding.submissionId) inFlightOrCompletedDownloads.delete(`sub:${binding.submissionId}`);
       throw err;
     } finally { binding.downloading = false; }
@@ -7111,7 +11155,9 @@ ${presetAfter || ""}`.trim();
         }
       }, true);
     }
-    // 监听 DOM 树中新增的 <video> 或新视频卡片
+    // 监听 DOM 树中新增的 <video> 或新视频卡片（按需启停：仅在任务运行期间挂载观察器，闲置时断开零开销）
+    let domObserverActive = false;
+    let domFallbackInterval = null;
     const observer = new MutationObserver((mutations) => {
       if (!state.isRunning) return;
       for (const m of mutations) {
@@ -7137,23 +11183,42 @@ ${presetAfter || ""}`.trim();
       }
     });
 
-    observer.observe(document.documentElement || document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["src"]
-    });
-
-    // 周期性保底扫描 (每 4 秒，且仅在未由 batchPromise 主循环轮询时触发，避免双重全表扫描)
-    setInterval(() => {
-      if (!state.isRunning || batchPromise) return;
-      const hasActiveWork = (state.activeTasksQueue && state.activeTasksQueue.length > 0) ||
-                            (state.tasks && state.tasks.some(t => t.status && t.status.some(s => s === "generating")));
-      if (hasActiveWork) {
-        document.querySelectorAll("flow-video-tile").forEach(triggerTileHover);
-        document.querySelectorAll("flow-video-tile video, video").forEach(checkVideoElement);
+    setDomWatcherActive = (active) => {
+      const want = !!active;
+      if (want) {
+        if (!domObserverActive && (document.documentElement || document.body)) {
+          observer.observe(document.documentElement || document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ["src"]
+          });
+          domObserverActive = true;
+        }
+        if (!domFallbackInterval) {
+          domFallbackInterval = setInterval(() => {
+            if (!state.isRunning || batchPromise) return;
+            const hasActiveWork = (state.activeTasksQueue && state.activeTasksQueue.length > 0) ||
+                                  (state.tasks && state.tasks.some(t => t.status && t.status.some(s => s === "generating")));
+            if (hasActiveWork) {
+              document.querySelectorAll("flow-video-tile").forEach(triggerTileHover);
+              document.querySelectorAll("flow-video-tile video, video").forEach(checkVideoElement);
+            }
+          }, 4000);
+        }
+      } else {
+        if (domObserverActive) {
+          observer.disconnect();
+          domObserverActive = false;
+        }
+        if (domFallbackInterval) {
+          clearInterval(domFallbackInterval);
+          domFallbackInterval = null;
+        }
       }
-    }, 4000);
+    };
+
+    if (state.isRunning) setDomWatcherActive(true);
   }
 
   function setupEvents() {
@@ -7195,6 +11260,25 @@ ${presetAfter || ""}`.trim();
       console.log("[FlowUI] ℹ️ 收到 flow-task-binding-missing 提示 (保持 generating 状态继续通过轮询帧/DOM 认领):", event.detail);
       if (!state.isRunning || !process || process.submissionId !== event.detail?.submissionId) {
         return;
+      }
+    });
+    window.addEventListener("flow-task-media-failed", event => {
+      const { submissionId, mediaId, status, reason } = event.detail || {};
+      const process = window.currentProcess;
+      if (!state.isRunning || !process) return;
+      const task = state.tasks[process.rowIndex];
+      const binding = task?.mediaBindings?.[process.lineIndex];
+      const boundIds = binding?.mediaIds || [];
+      const matchesSub = submissionId && process.submissionId === submissionId;
+      const matchesMedia = mediaId && boundIds.includes(mediaId);
+      if (matchesSub || matchesMedia) {
+        console.warn(`[FlowUI] 📥 收到 flow-task-media-failed 事件: submissionId=${submissionId}, mediaId=${mediaId}, status=${status}, reason=${reason}`);
+        process.rpcFailure = {
+          mediaId: mediaId || "",
+          status: status || "FAILED",
+          reason: String(reason || status || "RPC 返回失败"),
+          at: Date.now()
+        };
       }
     });
     window.addEventListener("flow-task-media-ready", async event => {
@@ -7239,8 +11323,10 @@ ${presetAfter || ""}`.trim();
   // ----------------------------------------------------
   // 9. 辅助工具方法
   // ----------------------------------------------------
+  // 已废除按换行符拆分多任务功能：保留同名兼容函数但始终返回单条完整提示词
   function splitTextToLines(text) {
-    return text ? text.split("\n").map(l => l.trim()).filter(Boolean) : [];
+    const raw = String(text || "").trim();
+    return raw ? [raw] : [];
   }
 
   function calculateDuration(text) {
@@ -7295,10 +11381,21 @@ ${presetAfter || ""}`.trim();
   }
 
   function sanitizePathName(name) {
-    return String(name || "").replace(/[\\/:*?"<>|\r\n\t]/g, "_").replace(/\.+$/, "").trim();
+    let cleaned = String(name || "")
+      .replace(/[\x00-\x1f\\/:*?"<>|]/g, "_")
+      .trim()
+      .replace(/[.\s]+$/, "")
+      .trim();
+    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i.test(cleaned)) {
+      cleaned = `_${cleaned}`;
+    }
+    return cleaned;
   }
 
   function delay(ms) {
+    if (typeof window.__flowDelay === "function" && window.__flowKeepAwakeActive) {
+      return window.__flowDelay(ms);
+    }
     return new Promise(r => setTimeout(r, ms));
   }
 
@@ -7345,128 +11442,7 @@ ${presetAfter || ""}`.trim();
   }
 
   // ----------------------------------------------------
-  // 9. 异常活动（安全限制）监测与声光报警逻辑
-  // ----------------------------------------------------
-  let alarmTimer = null;
-  let alarmCountdown = 45;
-  let activityCheckInterval = null;
-
-  function checkForUnusualActivity() {
-    // 使用 textContent 替代 innerText，避免每轮检查触发全页面同步 Layout 重排
-    const text = (document.body && document.body.textContent) || "";
-    return text.includes("异常活动") || text.includes("異常活動") || text.includes("不尋常的活動") || text.includes("Unusual activity") || text.includes("unusual activity");
-  }
-
-  function playAlarmSound() {
-    try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      const playBeep = (freq, startTime, duration) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(freq, startTime);
-        gain.gain.setValueAtTime(0.35, startTime);
-        gain.gain.exponentialRampToValueAtTime(0.01, startTime + duration);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(startTime);
-        osc.stop(startTime + duration);
-      };
-      playBeep(880, ctx.currentTime, 0.15);
-      playBeep(880, ctx.currentTime + 0.25, 0.15);
-    } catch (e) {
-      console.warn("[FlowUI] 无法播放报警提示音:", e);
-    }
-  }
-
-  function startActivityCheck() {
-    if (activityCheckInterval) clearInterval(activityCheckInterval);
-    activityCheckInterval = setInterval(() => {
-      if (state.isRunning && !state.isSuspended) {
-        if (checkForUnusualActivity()) {
-          handleUnusualActivityDetected();
-        }
-      }
-    }, 2500);
-  }
-
-  function stopActivityCheck() {
-    if (activityCheckInterval) {
-      clearInterval(activityCheckInterval);
-      activityCheckInterval = null;
-    }
-  }
-
-  function handleUnusualActivityDetected() {
-    console.warn("[FlowUI] 🚨 触发安全限制警告 (检测到异常活动)！已挂起任务。");
-    state.isSuspended = true;
-    saveState();
-    
-    if (alarmDialogEl) {
-      alarmDialogEl.style.display = "flex";
-    }
-    
-    playAlarmSound();
-    
-    alarmCountdown = 45;
-    const msgEl = document.getElementById("flow-alarm-message");
-    if (msgEl) {
-      msgEl.style.color = "#f59e0b";
-      msgEl.innerText = `系统将在 ${alarmCountdown} 秒后自动刷新网页以尝试恢复，您也可以立即进行手动处理...`;
-    }
-    
-    if (alarmTimer) clearInterval(alarmTimer);
-    alarmTimer = setInterval(() => {
-      alarmCountdown--;
-      if (alarmCountdown <= 0) {
-        clearInterval(alarmTimer);
-        console.log("[FlowUI] 安全倒计时结束，执行网页刷新恢复...");
-        saveState().then(() => {
-          location.reload();
-        });
-      } else {
-        if (msgEl) {
-          msgEl.innerText = `系统将在 ${alarmCountdown} 秒后自动刷新网页以尝试恢复，您也可以立即进行手动处理...`;
-        }
-        if (alarmCountdown % 3 === 0) {
-          playAlarmSound();
-        }
-      }
-    }, 1000);
-  }
-
-  function pauseAlarmCountdown() {
-    if (alarmTimer) {
-      clearInterval(alarmTimer);
-      alarmTimer = null;
-    }
-    const msgEl = document.getElementById("flow-alarm-message");
-    if (msgEl) {
-      msgEl.innerText = "倒计时已暂停。请手动消除网页弹窗限制，消除后点击下方“继续运行”。";
-      msgEl.style.color = "#10b981";
-    }
-    showToast("自动刷新倒计时已暂停，等待您的手动处理。");
-  }
-
-  function resumeFromAlarm() {
-    if (alarmTimer) {
-      clearInterval(alarmTimer);
-      alarmTimer = null;
-    }
-    if (alarmDialogEl) {
-      alarmDialogEl.style.setProperty("display", "none", "important");
-    }
-    state.isSuspended = false;
-    saveState();
-    showToast("安全限制挂起解除，继续批量生成...");
-    
-    if (state.isRunning && !batchPromise) {
-      startBatch();
-    }
-  }
-
-  // ----------------------------------------------------
-  // 10. 初始化与断点重载自启动运行
+  // 9. 初始化与断点重载自启动运行（已移除极易误报的异常活动安全警报弹窗与倒计时逻辑）
   // ----------------------------------------------------
   let cachedExtVersion = "";
   function applyExtVersionBadge(ver) {
@@ -7474,8 +11450,9 @@ ${presetAfter || ""}`.trim();
     if (!cachedExtVersion) return;
     const badge = document.getElementById("flow-ext-version-badge");
     if (badge) {
-      badge.textContent = `v${cachedExtVersion}`;
-      badge.style.display = "inline-block";
+      const nextTxt = `v${cachedExtVersion}`;
+      if (badge.textContent !== nextTxt) badge.textContent = nextTxt;
+      if (badge.style.display !== "inline-block") badge.style.display = "inline-block";
     }
   }
 
@@ -7483,17 +11460,40 @@ ${presetAfter || ""}`.trim();
     console.log("[FlowUI] DOMContentLoaded 触发，开始正式初始化 init()...");
     createUI();
     applyExtVersionBadge();
+    if (isVidsPage()) {
+      // 由 FlowCue 托管启动的 Vids 页面（携带 fc_pid）：打开后自动监听并叉掉欢迎弹窗，避免阻塞后续点击
+      let isFlowCueVidsLaunch = false;
+      try {
+        isFlowCueVidsLaunch = location.hash.includes("fc_pid=") || !!sessionStorage.getItem("__flowcue_launch_pid");
+      } catch (_) {}
+      if (isFlowCueVidsLaunch) {
+        let tries = 0;
+        const autoDismissTimer = setInterval(async () => {
+          tries++;
+          if (findVidsWelcomeDialog()) {
+            clearInterval(autoDismissTimer);
+            await dismissVidsWelcomeDialog({ maxAttempts: 5 });
+          } else if (tries >= 20) {
+            clearInterval(autoDismissTimer);
+          }
+        }, 800);
+      }
+    }
     sendToExtension("getBgVersion", { checkDiskUpdate: !state.isRunning && !batchPromise }).then(r => {
       if (r && r.ext_version) applyExtVersionBadge(r.ext_version);
     }).catch(() => {});
 
-    // 如果之前在 document_start 时挂在 documentElement 上，移入正式的 document.body
+    // 如果之前在 document_start 时挂在 documentElement 上，全部移入正式的 document.body
     if (document.body) {
-      if (fabEl && fabEl.parentNode !== document.body) {
-        document.body.appendChild(fabEl);
-      }
-      if (overlayEl && overlayEl.parentNode !== document.body) {
-        document.body.appendChild(overlayEl);
+      for (const el of [
+        fabEl || document.getElementById("flow-batch-fab"),
+        overlayEl || document.getElementById("flow-batch-overlay"),
+        importDialogEl || document.getElementById("flow-import-dialog"),
+        document.getElementById("flow-batch-toast")
+      ]) {
+        if (el && el.parentNode !== document.body) {
+          document.body.appendChild(el);
+        }
       }
     }
 
@@ -7507,11 +11507,13 @@ ${presetAfter || ""}`.trim();
     snapshotExistingVideos();
     window.addEventListener("load", () => snapshotExistingVideos());
 
-    // 启动单页应用保活检查：防止 Google Flow 路由二次重绘冲掉挂载在 body 上的 FAB
+    // 启动单页应用保活检查：防止 Google Flow 路由二次重绘冲掉挂载在 body 上的 FAB（后台闲置标签页跳过轮询）
     setInterval(() => {
+      const hidden = typeof window.__flowNativeIsHidden === "function" ? window.__flowNativeIsHidden() : !!document.hidden;
+      if (hidden && !state.isRunning && document.getElementById("flow-batch-fab")) return;
       createUI();
       applyExtVersionBadge();
-    }, 3500);
+    }, 5000);
 
     // 加载先前保存的状态（重新打开浏览器或刷新界面时，绝不自动启动未完成的任务，Flow 与 Vids 均保持停止待命）
     await loadState();
@@ -7580,12 +11582,76 @@ ${presetAfter || ""}`.trim();
     let cachedEmail = "";
     let lastProbeAt = 0;
     let probing = null;
+    let dormantProbeRound = 0;
+    let lastAttemptAt = 0;
+    const isTabHidden = () => {
+      try {
+        return typeof window.__flowNativeIsHidden === "function"
+          ? window.__flowNativeIsHidden()
+          : !!document.hidden;
+      } catch (_) {
+        return false;
+      }
+    };
+    function nextDormantDelay() {
+      const hidden = isTabHidden();
+      if (refusedStreak <= 2) return DORMANT_PROBE_MS;
+      if (refusedStreak <= 5) return hidden ? 12000 : 8000;
+      return hidden ? 20000 : 12000;
+    }
 
     const log = (...a) => console.log("[FlowAccount]", ...a);
-    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const sleep = (ms) => delay(ms);
     const EMAIL_RE = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/;
 
     // ===== 浏览器唯一身份（由插件后台生成并永久保存在本浏览器配置中）=====
+    const FC_PID_STORAGE_KEY = "__flowcue_launch_pid";
+    function captureLaunchProfileId() {
+      let pid = "";
+      try {
+        const rawHash = String(location.hash || "");
+        if (rawHash.includes("fc_pid=")) {
+          const inner = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
+          const kept = [];
+          for (const part of inner.split("&")) {
+            if (!part) continue;
+            const m = /^fc_pid=([A-Za-z0-9_-]{1,64})$/.exec(part);
+            if (m) {
+              if (!pid) pid = m[1];
+              continue;
+            }
+            kept.push(part);
+          }
+          if (pid) {
+            try { sessionStorage.setItem(FC_PID_STORAGE_KEY, pid); } catch (_) {}
+            try {
+              const newHash = kept.length ? ("#" + kept.join("&")) : "";
+              history.replaceState(history.state, "", location.pathname + location.search + newHash);
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+      if (!pid) {
+        try { pid = String(sessionStorage.getItem(FC_PID_STORAGE_KEY) || "").trim(); } catch (_) {}
+      }
+      return pid;
+    }
+    const launchProfileId = captureLaunchProfileId();
+    function cleanCurrentUrl() {
+      const raw = String(location.href || "");
+      if (!raw.includes("fc_pid=")) return raw;
+      try {
+        const u = new URL(raw);
+        if (u.hash && u.hash.includes("fc_pid=")) {
+          const kept = u.hash.slice(1).split("&").filter((p) => p && !/^fc_pid=/.test(p));
+          u.hash = kept.length ? ("#" + kept.join("&")) : "";
+        }
+        return u.toString();
+      } catch (_) {
+        return raw.replace(/([#&])fc_pid=[^&]*&?/g, "$1").replace(/[&#]+$/, "");
+      }
+    }
+
     let identity = { instance_id: "", instance_name: "", browser_session: "" };
     let identityLoading = null;
     async function loadIdentity() {
@@ -7612,7 +11678,9 @@ ${presetAfter || ""}`.trim();
       return identityLoading;
     }
     function identityFields() {
-      return { instance_id: identity.instance_id, instance_name: identity.instance_name, browser_session: identity.browser_session };
+      const f = { instance_id: identity.instance_id, instance_name: identity.instance_name, browser_session: identity.browser_session };
+      if (launchProfileId) f.launch_profile_id = launchProfileId;
+      return f;
     }
 
     // 在窗口标题前加上 [FC-XXXXX 名称]，多开 100+ 个浏览器时可在任务栏 / Alt+Tab 中直接看到是哪一个
@@ -7626,7 +11694,13 @@ ${presetAfter || ""}`.trim();
       try {
         const cur = document.title || "";
         const closeMark = (cur.match(CLOSE_MARK_RE) || [""])[0];
-        let rest = cur.replace(CLOSE_MARK_RE, "").replace(/^📍+\s*/, "").replace(TITLE_BADGE_RE, "");
+        let rest = cur.replace(CLOSE_MARK_RE, "");
+        // 循环剥离所有前置定位图钉与 [FC-XXXXX] 徽章，彻底杜绝 [FC-XXXXX] 📍 [FC-XXXXX] 叠加
+        let prevRest = "";
+        while (rest !== prevRest) {
+          prevRest = rest;
+          rest = rest.replace(/^\s*(?:📍+|\[FC-[0-9A-Z]{4,8}[^\]]*\])\s*/, "");
+        }
         const pin = Date.now() < locateFlashUntil ? "📍📍📍 " : "";
         const badge = `[${identity.instance_id}${identity.instance_name ? " " + identity.instance_name : ""}] `;
         const want = closeMark + pin + badge + rest;
@@ -7641,7 +11715,12 @@ ${presetAfter || ""}`.trim();
       if (badgeTimer) { clearInterval(badgeTimer); badgeTimer = null; }
       try {
         const cur = document.title || "";
-        const cleaned = cur.replace(/^📍+\s*/, "").replace(TITLE_BADGE_RE, "");
+        let cleaned = cur;
+        let prev = "";
+        while (cleaned !== prev) {
+          prev = cleaned;
+          cleaned = cleaned.replace(/^\s*(?:📍+|\[FC-[0-9A-Z]{4,8}[^\]]*\])\s*/, "");
+        }
         if (cleaned !== cur) document.title = cleaned;
       } catch (_) {}
     }
@@ -7741,15 +11820,21 @@ ${presetAfter || ""}`.trim();
         }
         const containers = document.querySelectorAll("flow-account-panel, .flow-account-panel-overlay, .cdk-overlay-pane");
         for (const panel of containers) {
+          // 严禁把设置弹窗里的「生成将消耗 10 个点数」(flow-credit-cost-label) 误读为账号剩余积分！
+          if (panel.matches?.("flow-prompt-box-settings, .settings-content-overlay") || panel.querySelector?.("flow-prompt-box-settings, .settings-content-overlay")) {
+            continue;
+          }
           for (const el of panel.querySelectorAll("span, div, a, p, button")) {
             if (el.children.length > 3) continue;
+            if (el.closest?.("flow-prompt-box-settings, .settings-content-overlay, flow-credit-cost-label, .settings-credit-cost, .credit-cost-label")) continue;
             const t = (el.textContent || "").trim();
             if (!t) continue;
+            if (/生成将消耗|生成將消耗|will\s+use|cost/i.test(t)) continue;
             if (t.includes("点数") || t.includes("點數") || t.includes("积分") || t.includes("積分") || /credits|points|ai\s*credits/i.test(t) || /\b[\d,]+\s*點\b/.test(t)) {
               let n = parseCreditNumber(t);
               if (n !== null) return n;
               // 兼容英文/窄窗口下文字与数字分属相邻兄弟节点的情况 (例如 <span>AI Credits</span><span>1,000</span>)
-              if (el.parentElement) {
+              if (el.parentElement && !/生成将消耗|生成將消耗|will\s+use|cost/i.test(el.parentElement.textContent || "")) {
                 n = parseCreditNumber(el.parentElement.textContent);
                 if (n !== null) return n;
               }
@@ -7760,26 +11845,81 @@ ${presetAfter || ""}`.trim();
       return null;
     }
 
-    async function doProbe() {
+    async function doProbe(opts = {}) {
+      const force = !!(opts && opts.force);
+      const expectChangeFrom = (opts && opts.expectChangeFrom != null && Number.isFinite(Number(opts.expectChangeFrom)))
+        ? Number(opts.expectChangeFrom)
+        : null;
+      const settleWaitMs = Math.max(0, Math.min(5000, Number(opts && opts.settleWaitMs) || 0));
+
       if (isVidsPage()) {
         readEmailCheap();
         return 9999; // Google Vids 无积分上限限制
       }
-      // 菜单已打开时直接读
-      let pts = readPointsFromDom();
-      if (pts !== null) { readEmailCheap(); return pts; }
+      if (force && settleWaitMs > 0) {
+        await sleep(settleWaitMs);
+      }
 
-      const avatarBtn = document.querySelector('div.header-user-button[role="button"]') ||
-                        document.querySelector("div.header-user-button") ||
-                        document.querySelector('[aria-label="账号详情"], [aria-label="帳戶詳細資料"], [aria-label*="账号"], [aria-label*="帳戶"], [aria-label*="帳號"], [aria-label*="Account" i], [aria-label*="Google Account" i], [aria-label*="profile" i]') ||
-                        document.querySelector('flow-header-user-icon [role="button"], flow-header-user-icon button, flow-header-user-icon img.avatar');
-      if (!avatarBtn) { log("未找到头像按钮"); return null; }
+      const closeAccountPanel = async () => {
+        const panelOpen = document.querySelector("flow-account-panel, .flow-account-panel-overlay");
+        if (!panelOpen) return false;
+        const closer = document.querySelector("flow-account-panel button.close-button") ||
+                       document.querySelector(".cdk-overlay-backdrop");
+        if (closer) closer.click();
+        else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await sleep(220);
+        return true;
+      };
+
+      const findAvatarBtn = () => (
+        document.querySelector('div.header-user-button[role="button"]') ||
+        document.querySelector("div.header-user-button") ||
+        document.querySelector('[aria-label="账号详情"], [aria-label="帳戶詳細資料"], [aria-label*="账号"], [aria-label*="帳戶"], [aria-label*="帳號"], [aria-label*="Account" i], [aria-label*="Google Account" i], [aria-label*="profile" i]') ||
+        document.querySelector('flow-header-user-icon [role="button"], flow-header-user-icon button, flow-header-user-icon img.avatar')
+      );
+
+      // 非强刷模式下，菜单已打开时直接读；强刷模式必须重开账号面板触发 Flow 重新拉取最新余额，避免读到旧缓存 DOM
+      if (!force) {
+        let pts = readPointsFromDom();
+        if (pts !== null) { readEmailCheap(); return pts; }
+      } else {
+        await closeAccountPanel();
+      }
+
+      let avatarBtn = findAvatarBtn();
+      // 慢加载页面头像按钮可能尚未挂载，短暂等待最多 1.8 秒（非强刷期间也可尝试直接读 DOM 积分）
+      for (let w = 0; w < 6 && !avatarBtn; w++) {
+        await sleep(300);
+        if (!force) {
+          const quickPts = readPointsFromDom();
+          if (quickPts !== null) { readEmailCheap(); return quickPts; }
+        }
+        avatarBtn = findAvatarBtn();
+      }
+      if (!avatarBtn) {
+        if (force) {
+          const fallbackPts = readPointsFromDom();
+          if (fallbackPts !== null) { readEmailCheap(); return fallbackPts; }
+        }
+        log("未找到头像按钮（页面仍在加载）");
+        return null;
+      }
 
       avatarBtn.click();
-      // 等待菜单渲染（最多约 3 秒）
-      for (let i = 0; i < 10 && pts === null; i++) {
+      // 等待菜单渲染并获取最新余额；强刷且与旧余额相同时额外观察 ~1.8s，确保捕获 Flow 异步刷新的扣分/退款结果
+      let pts = null;
+      let firstPtsAt = 0;
+      const maxSteps = force ? 14 : 10;
+      for (let i = 0; i < maxSteps; i++) {
         await sleep(300);
-        pts = readPointsFromDom();
+        const curPts = readPointsFromDom();
+        if (curPts !== null) {
+          pts = curPts;
+          if (!firstPtsAt) firstPtsAt = Date.now();
+          if (!force) break;
+          if (expectChangeFrom === null || curPts !== expectChangeFrom) break;
+          if (Date.now() - firstPtsAt >= 1800) break;
+        }
       }
       const panel = document.querySelector("flow-account-panel, .flow-account-panel-overlay, .cdk-overlay-pane");
       if (panel) {
@@ -7795,16 +11935,24 @@ ${presetAfter || ""}`.trim();
       return pts;
     }
 
-    async function probePoints() {
-      // 3 秒内重复请求直接返回缓存，避免频繁点击
-      if (Date.now() - lastProbeAt < 3000 && cachedPoints !== null) return cachedPoints;
-      if (probing) return probing;
+    try {
+      window.__flowCueGetCachedPoints = () => (cachedPoints !== null && Number.isFinite(Number(cachedPoints))) ? Number(cachedPoints) : null;
+    } catch (_) {}
+
+    async function probePoints(opts = {}) {
+      const force = !!(opts && opts.force);
+      // 非强刷时，3 秒内重复请求直接返回缓存，避免频繁点击；强刷模式强制绕过缓存重新向 Flow 面板读取最新积分
+      if (!force && Date.now() - lastProbeAt < 3000 && cachedPoints !== null) return cachedPoints;
+      if (probing) {
+        if (!force) return probing;
+        try { await probing; } catch (_) {}
+      }
       probing = (async () => {
         try {
-          const pts = await doProbe();
+          const pts = await doProbe(opts);
           if (pts !== null) cachedPoints = pts;
           lastProbeAt = Date.now();
-          log("积分:", cachedPoints, "账号:", cachedEmail || readEmailCheap());
+          log(force ? "强制刷新最新积分:" : "积分:", cachedPoints, "账号:", cachedEmail || readEmailCheap());
           return cachedPoints;
         } catch (e) {
           log("读取积分失败", e);
@@ -7818,12 +11966,21 @@ ${presetAfter || ""}`.trim();
 
     function countMediaTiles() {
       const main = document.querySelector("main") || document.body;
+      const excludeSel = "#flow-batch-overlay, #flow-import-dialog, header, nav, flow-header, .base-prompt-box, flow-prompt-box, .cdk-overlay-container";
       const imgs = Array.from(main.querySelectorAll("img")).filter(i => {
+        if (i.closest(excludeSel)) return false;
         const r = i.getBoundingClientRect();
-        return r.width > 60 && r.height > 60 && !i.closest("#flow-batch-overlay");
+        return r.width > 60 && r.height > 60;
       });
-      const vids = Array.from(main.querySelectorAll("video")).filter(v => !v.closest("#flow-batch-overlay"));
-      return imgs.length + vids.length;
+      const vids = Array.from(main.querySelectorAll("video")).filter(v => !v.closest(excludeSel));
+      const tileSel = "flow-grid-tile-container, flow-image-tile, flow-video-tile, flow-error-tile, flow-media-tile";
+      const tiles = Array.from(main.querySelectorAll(tileSel)).filter(el => {
+        if (el.closest(excludeSel)) return false;
+        // 避免把外层容器与其子 tile 重复计数
+        if (el.parentElement && el.parentElement.closest(tileSel)) return false;
+        return true;
+      });
+      return Math.max(imgs.length + vids.length, tiles.length);
     }
 
     function fireKey(type, key, code, keyCode, ctrl) {
@@ -7844,46 +12001,274 @@ ${presetAfter || ""}`.trim();
       });
     }
 
-    async function clearFlowMedia() {
+    // Ctrl+A 全选后，如 Delete 热键未直接触发删除，尝试点击页面多选浮动工具栏上的「删除」按钮
+    function findSelectionDeleteButton() {
+      const excludeSel = "#flow-batch-overlay, #flow-import-dialog, .base-prompt-box, flow-prompt-box, header, nav, flow-header";
+      const btns = Array.from(document.querySelectorAll("button")).filter(b => {
+        if (b.disabled || b.hasAttribute?.("disabled") || b.closest(excludeSel)) return false;
+        if (!_isFlowElementShown(b)) return false;
+        const aria = (b.getAttribute?.("aria-label") || "").trim();
+        const title = (b.getAttribute?.("title") || "").trim();
+        const txt = (b.textContent || "").trim();
+        const icons = Array.from(b.querySelectorAll("mat-icon, .google-symbols")).map(ic => (ic.textContent || "").trim());
+        const combined = [aria, title, txt].join(" ");
+        if (/(取消|关闭|關閉|cancel|close|智能体|智慧體|agent|设置|設定|settings)/i.test(combined)) return false;
+        if (icons.some(ic => /^(delete|delete_outline|delete_forever|trash)$/i.test(ic))) return true;
+        if (/^(删除|刪除|永久删除|永久刪除|移除|移至回收站|移到回收站|移至垃圾桶|Delete|Remove|Move to trash)$/i.test(txt)) return true;
+        if (/(删除|刪除|移至回收站|移到回收站|移至垃圾桶|\bdelete\b|\bmove to trash\b)/i.test(aria + " " + title)) return true;
+        return false;
+      });
+      return btns[0] || null;
+    }
+
+    function isFlowWorkspaceReady() {
+      try {
+        if (document.querySelector(".base-prompt-box, flow-prompt-box, flow-rich-text-editor div.ProseMirror, div.ProseMirror[contenteditable='true'], flow-add-menu")) {
+          return true;
+        }
+        if (countMediaTiles() > 0) return true;
+        const projPage = document.querySelector("flow-project-page");
+        if (projPage && (projPage.querySelector("button") || projPage.querySelector("[role='textbox']"))) {
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    }
+
+    async function clearFlowMedia({ waitForRenderMs = 0, pageReadyTimeoutMs = 0 } = {}) {
+      // 安全护栏：「清空 Flow 媒体」只允许作用于 Flow 项目页，绝不清理 Google Vids 页面的媒体
+      if (isVidsPage()) {
+        log("🛡️ 当前为 Google Vids 页面，已跳过「清空 Flow 媒体」（Vids 媒体不受影响）");
+        return {
+          success: true,
+          skipped: true,
+          platform: "vids",
+          note: "Google Vids 页面，已跳过（不清理 Vids 媒体）",
+          before: 0,
+          after: 0,
+          confirmed: false,
+          agentWasOn: false,
+          agentClosed: false,
+        };
+      }
+      const stageStart = Date.now();
+      const budgetMs = Math.max(0, Number(pageReadyTimeoutMs) || 0);
+      const stageDeadline = budgetMs > 0 ? (stageStart + budgetMs) : 0;
+      const stageRemaining = (fallbackMs) => stageDeadline > 0 ? Math.max(0, stageDeadline - Date.now()) : fallbackMs;
+
+      // 阶段 1a：若页面仍在加载中，耐心等待 Flow 主工作区挂载完成（已加载则 0ms 立即进入下一步；最长等待 pageReadyTimeoutMs = 30s）
+      if (stageDeadline > 0 && !isFlowWorkspaceReady()) {
+        log(`⏳ 等待 Flow 主页面加载完成（最长 ${Math.round(budgetMs / 1000)}s，就绪后立即执行清理）...`);
+        while (!isFlowWorkspaceReady() && Date.now() < stageDeadline) {
+          await sleep(300);
+        }
+        if (!isFlowWorkspaceReady()) {
+          const sec = Math.round(budgetMs / 1000);
+          log(`⏱️ Flow 页面加载超时（超过 ${sec} 秒仍未挂载主界面）`);
+          return {
+            success: false,
+            timedOut: true,
+            before: 0,
+            after: 0,
+            confirmed: false,
+            agentWasOn: false,
+            agentClosed: false,
+            error: `Flow 页面加载超时（超过 ${sec} 秒）`,
+          };
+        }
+      }
+
+      // 第一步：若浏览器打开时处于「Flow 智能体」模式，先自动关闭智能体回到常规媒体网格与生成界面
+      let agentInfo = { wasOn: false, closed: false };
+      try {
+        const agentMaxWait = Math.min(4500, stageRemaining(4500));
+        const agentProbeWait = Math.min(waitForRenderMs > 0 ? 1200 : 0, stageRemaining(1200));
+        if (agentMaxWait > 0) {
+          agentInfo = await ensureFlowAgentModeOff({ maxWaitMs: agentMaxWait, probeWaitMs: agentProbeWait });
+        }
+      } catch (_) {}
+
       // 关闭插件面板，避免焦点在面板/输入框里（否则 Ctrl+A 会选中文字）
       try { if (typeof closePanel === "function") closePanel(); } catch (e) {}
       try { if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur(); } catch (e) {}
-      window.focus();
-      await sleep(300);
+      // 若当前有残留非删除弹层遮挡，先轻按一次 Escape 释放键盘快捷键监听
+      try {
+        if (document.querySelector(".cdk-overlay-pane") && !findConfirmDeleteButton()) {
+          fireKey("keydown", "Escape", "Escape", 27, false);
+          fireKey("keyup", "Escape", "Escape", 27, false);
+        }
+      } catch (_) {}
+      try { window.focus(); } catch (_) {}
+      await sleep(250);
 
-      const before = countMediaTiles();
-      if (before === 0) return { success: true, before: 0, after: 0, note: "当前页面没有媒体" };
+      let before = countMediaTiles();
+      if (before === 0 && waitForRenderMs > 0) {
+        try { scrollFlowGridToTop(); } catch (_) {}
+        const renderWait = Math.min(Math.max(0, Number(waitForRenderMs) || 0), stageRemaining(waitForRenderMs));
+        const waitDeadline = Date.now() + renderWait;
+        while (before === 0 && Date.now() < waitDeadline) {
+          await sleep(250);
+          before = countMediaTiles();
+        }
+      }
+      if (before === 0) {
+        try { clearProjectUploadRegistry(); } catch (_) {}
+        return {
+          success: true,
+          before: 0,
+          after: 0,
+          confirmed: false,
+          note: "当前页面没有媒体",
+          agentWasOn: !!agentInfo?.wasOn,
+          agentClosed: !!agentInfo?.closed,
+        };
+      }
 
-      fireKey("keydown", "a", "KeyA", 65, true);
-      fireKey("keyup", "a", "KeyA", 65, true);
-      await sleep(800);
-      fireKey("keydown", "Delete", "Delete", 46, false);
-      fireKey("keyup", "Delete", "Delete", 46, false);
-
-      // 若弹出确认框，自动点击确认
       let confirmed = false;
-      for (let i = 0; i < 10; i++) {
-        await sleep(300);
-        const b = findConfirmDeleteButton();
-        if (b) { b.click(); confirmed = true; break; }
+      let after = before;
+      for (let attempt = 0; attempt < 2 && after > 0; attempt++) {
+        if (stageDeadline > 0 && Date.now() >= stageDeadline) break;
+        const prevCount = after;
+        try {
+          if (document.activeElement && document.activeElement !== document.body) {
+            document.activeElement.blur();
+          }
+          window.focus();
+        } catch (_) {}
+        await sleep(150);
+
+        // Ctrl+A 全选页面媒体
+        fireKey("keydown", "a", "KeyA", 65, true);
+        fireKey("keyup", "a", "KeyA", 65, true);
+        await sleep(750);
+
+        // 先尝试 Delete 键删除
+        fireKey("keydown", "Delete", "Delete", 46, false);
+        fireKey("keyup", "Delete", "Delete", 46, false);
+
+        // 若弹出确认框，自动点击确认
+        let roundConfirmed = false;
+        for (let i = 0; i < 8; i++) {
+          await sleep(250);
+          const b = findConfirmDeleteButton();
+          if (b) { b.click(); roundConfirmed = true; confirmed = true; break; }
+        }
+
+        // 若 Delete 键未弹出确认框且媒体数尚未减少，尝试点击多选工具栏的「删除」按钮
+        if (!roundConfirmed && countMediaTiles() >= prevCount) {
+          const delBtn = findSelectionDeleteButton();
+          if (delBtn) {
+            log("Ctrl+A 后点击多选工具栏删除按钮...");
+            try { delBtn.click(); } catch (_) {}
+            for (let i = 0; i < 8; i++) {
+              await sleep(250);
+              const b = findConfirmDeleteButton();
+              if (b) { b.click(); roundConfirmed = true; confirmed = true; break; }
+            }
+          }
+        }
+
+        // 等待媒体消失
+        after = countMediaTiles();
+        let stableAfterDrop = 0;
+        for (let i = 0; i < 14 && after > 0; i++) {
+          await sleep(350);
+          const cur = countMediaTiles();
+          if (cur === after && cur < prevCount) {
+            stableAfterDrop += 1;
+            if (stableAfterDrop >= 3) break;
+          } else {
+            stableAfterDrop = 0;
+          }
+          after = cur;
+        }
+        if (after > 0 && attempt === 0) {
+          try { scrollFlowGridToTop(); } catch (_) {}
+          await sleep(350);
+        }
       }
 
-      // 等待媒体消失
-      let after = countMediaTiles();
-      for (let i = 0; i < 15 && after > 0; i++) {
-        await sleep(400);
-        after = countMediaTiles();
+      log(`清空媒体: 删除前 ${before} 个, 删除后 ${after} 个, 确认框=${confirmed}, 关闭智能体=${!!agentInfo?.wasOn}->${!!agentInfo?.closed}`);
+      if (after === 0 || after < before) {
+        try { clearProjectUploadRegistry(); } catch (_) {}
       }
-      log(`清空媒体: 删除前 ${before} 个, 删除后 ${after} 个, 确认框=${confirmed}`);
-      if (after < before) { try { clearProjectUploadRegistry(); } catch (_) {} }
-      return { success: after < before, before, after, confirmed,
-               error: after >= before ? "模拟 Ctrl+A / Delete 未生效" : "" };
+      return {
+        success: after === 0 || after < before,
+        before,
+        after,
+        confirmed,
+        agentWasOn: !!agentInfo?.wasOn,
+        agentClosed: !!agentInfo?.closed,
+        error: after >= before ? "模拟 Ctrl+A / Delete 未生效" : "",
+      };
     }
+
+    const pendingLocalImageReads = new Map();
+    const pendingFlowDownloads = new Map();
+    const pendingFlowChunks = new Map();
+    isDesktopWsConnected = () => !!(socket && socket.readyState === 1 && bridgeActive);
+
+    desktopLocalImageReader = (localPath, timeoutMs = 8000) => new Promise((resolve) => {
+      if (!socket || socket.readyState !== 1) {
+        resolve(null);
+        return;
+      }
+      const reqId = "img_" + Math.random().toString(36).substring(2, 10) + "_" + Date.now().toString(36);
+      const timer = setTimeout(() => {
+        pendingLocalImageReads.delete(reqId);
+        resolve(null);
+      }, timeoutMs);
+      pendingLocalImageReads.set(reqId, (resp) => {
+        clearTimeout(timer);
+        pendingLocalImageReads.delete(reqId);
+        resolve(resp);
+      });
+      send({ action: "read_local_image", request_id: reqId, path: localPath });
+    });
+
+    desktopFlowDownload = (url, targetPath, timeoutMs = 90000) => new Promise((resolve) => {
+      if (!socket || socket.readyState !== 1) {
+        resolve({ success: false, error: "桌面端 WebSocket 未连接" });
+        return;
+      }
+      const reqId = "fdl_" + Math.random().toString(36).substring(2, 10) + "_" + Date.now().toString(36);
+      const timer = setTimeout(() => {
+        pendingFlowDownloads.delete(reqId);
+        resolve({ success: false, need_browser_fetch: true, error: "桌面直链下载超时" });
+      }, timeoutMs);
+      pendingFlowDownloads.set(reqId, (resp) => {
+        clearTimeout(timer);
+        pendingFlowDownloads.delete(reqId);
+        resolve(resp || { success: false, error: "空响应" });
+      });
+      send({ type: "flow_desktop_download", request_id: reqId, url, target_path: targetPath });
+    });
+
+    desktopFlowVideoChunk = (payload, timeoutMs = 30000) => new Promise((resolve) => {
+      if (!socket || socket.readyState !== 1) {
+        resolve({ success: false, error: "桌面端 WebSocket 未连接" });
+        return;
+      }
+      const reqId = "fchk_" + Math.random().toString(36).substring(2, 10) + "_" + Date.now().toString(36);
+      const timer = setTimeout(() => {
+        pendingFlowChunks.delete(reqId);
+        resolve({ success: false, error: "桌面分片写入超时" });
+      }, timeoutMs);
+      pendingFlowChunks.set(reqId, (resp) => {
+        clearTimeout(timer);
+        pendingFlowChunks.delete(reqId);
+        resolve(resp || { success: false, error: "空响应" });
+      });
+      send({ type: "flow_video_chunk", request_id: reqId, ...payload });
+    });
 
     function send(obj) {
       try {
         if (socket && socket.readyState === 1) {
-          if (identity.instance_id && obj && typeof obj === "object" && !obj.instance_id) Object.assign(obj, identityFields());
+          if (obj && typeof obj === "object") {
+            if (identity.instance_id && !obj.instance_id) Object.assign(obj, identityFields());
+            else if (launchProfileId && !obj.launch_profile_id) obj.launch_profile_id = launchProfileId;
+          }
           socket.send(JSON.stringify(obj));
         }
       } catch (e) {}
@@ -7904,28 +12289,73 @@ ${presetAfter || ""}`.trim();
       bridgeActive = true;
       relayBrokenCount = 0;
       refusedStreak = 0;
+      dormantProbeRound = 0;
       failLogCount = 0;
       sessionWorkingMode = lastMode === "relay" ? "relay" : "native";
       try { localStorage.setItem("flowcue_ws_ep", String(endpointIdx % WS_ENDPOINTS.length)); } catch (_) {}
       try { localStorage.setItem("flowcue_ws_mode", sessionWorkingMode); } catch (_) {}
       preferredIdx = endpointIdx % WS_ENDPOINTS.length;
       startBadge();
+      lastReportedUrl = cleanCurrentUrl();
       sendToExtension("keepTabAwake", {}).catch(() => {});
       log(`✅ 已连接桌面软件 (${wsUrl}，通道=${sessionWorkingMode === "native" ? "页面直连" : "插件后台中转"})，全局托管功能已启用`);
     }
 
     async function handleMessage(msg, wsUrl) {
       const action = msg.action || msg.type;
+      if (action === "read_local_image_response" && msg.request_id && pendingLocalImageReads.has(msg.request_id)) {
+        const resolver = pendingLocalImageReads.get(msg.request_id);
+        if (resolver) resolver(msg);
+        return;
+      }
+      if (action === "flow_desktop_download_response" && msg.request_id && pendingFlowDownloads.has(msg.request_id)) {
+        const resolver = pendingFlowDownloads.get(msg.request_id);
+        if (resolver) resolver(msg);
+        return;
+      }
+      if (action === "flow_video_chunk_response" && msg.request_id && pendingFlowChunks.has(msg.request_id)) {
+        const resolver = pendingFlowChunks.get(msg.request_id);
+        if (resolver) resolver(msg);
+        return;
+      }
+      if (action === "gpt_task_result_ack" && msg.request_id && pendingFlowImageResultAcks.has(msg.request_id)) {
+        const resolver = pendingFlowImageResultAcks.get(msg.request_id);
+        pendingFlowImageResultAcks.delete(msg.request_id);
+        if (resolver) resolver(msg);
+        return;
+      }
       if (action === "server_hello" || action === "pong" || msg.server === "FlowCue") {
         confirmHandshake(wsUrl);
         if (action === "server_hello" || action === "pong") return;
       }
-      if (["ping", "get_points", "clear_tasks", "clear_media", "upload_images", "run_tasks", "execute_tasks", "stop_tasks", "close_browser",
-           "locate_browser", "set_instance_name", "reset_instance_id"].includes(action)) {
+      if (["ping", "get_points", "get_current_url", "clear_tasks", "clear_media", "upload_images", "run_tasks", "execute_tasks", "stop_tasks", "close_browser",
+           "locate_browser", "set_instance_name", "reset_instance_id", "execute_gpt_tasks", "stop_gpt_tasks"].includes(action)) {
         confirmHandshake(wsUrl);
       }
 
       if (action === "ping") { send({ type: "pong" }); return; }
+
+      if (action === "get_current_url") {
+        const curUrl = cleanCurrentUrl();
+        const em = cachedEmail || readEmailCheap();
+        const plat = isVidsPage() ? "vids" : "flow";
+        send({
+          action: "get_current_url_response",
+          request_id: msg.request_id,
+          success: true,
+          client_id: clientId,
+          email: em,
+          url: curUrl,
+          platform: plat,
+          data: {
+            url: curUrl,
+            email: em,
+            platform: plat,
+            client_id: clientId
+          }
+        });
+        return;
+      }
 
       // ===== 定位浏览器 / 全局巡航：窗口切到最前 + 页面横幅 + 标题闪烁 =====
       if (action === "locate_browser") {
@@ -7952,7 +12382,7 @@ ${presetAfter || ""}`.trim();
         if (r && r.instance_id) identity.instance_name = r.instance_name || "";
         applyTitleBadge();
         send({ action: "set_instance_name_response", request_id: msg.request_id, success: !!(r && r.instance_id), client_id: clientId });
-        send({ type: "online", client_id: clientId, email: readEmailCheap(), url: location.href });
+        send({ type: "online", client_id: clientId, email: readEmailCheap(), url: cleanCurrentUrl(), platform: isVidsPage() ? "vids" : "flow" });
         return;
       }
 
@@ -7969,16 +12399,24 @@ ${presetAfter || ""}`.trim();
       }
 
       if (action === "get_points") {
-        const pts = await probePoints();
+        const p = msg.params || {};
+        const pts = await probePoints({
+          force: !!p.force,
+          expectChangeFrom: (p.expect_change_from != null && p.expect_change_from !== "") ? Number(p.expect_change_from) : null,
+          settleWaitMs: Math.max(0, Math.min(5000, Number(p.settle_wait_ms) || 0)),
+        });
+        const curUrl = cleanCurrentUrl();
         send({
           action: "get_points_response",
           request_id: msg.request_id,
           success: pts !== null,
           client_id: clientId,
           email: cachedEmail || readEmailCheap(),
+          url: curUrl,
           data: {
             remaining_points: pts,
             email: cachedEmail || readEmailCheap(),
+            url: curUrl,
             client_id: clientId,
             mode: isVidsPage() ? "vids" : "flow",
             unlimited: isVidsPage()
@@ -8014,7 +12452,23 @@ ${presetAfter || ""}`.trim();
 
       if (action === "clear_media") {
         let result = { success: false };
-        try { result = await clearFlowMedia(); } catch (e) { result = { success: false, error: String(e && e.message || e) }; }
+        const p = msg.params || {};
+        if (isVidsPage()) {
+          // Google Vids 页面：绝不执行清空，直接回复「已跳过」
+          log("🛡️ 收到 clear_media 指令，但当前为 Google Vids 页面，已跳过（不清理 Vids 媒体）");
+          send({ action: "clear_media_response", request_id: msg.request_id, success: true, error: "",
+                 data: { success: true, skipped: true, platform: "vids", before: 0, after: 0,
+                         note: "Google Vids 页面，已跳过（不清理 Vids 媒体）" } });
+          return;
+        }
+        try {
+          result = await clearFlowMedia({
+            waitForRenderMs: Math.max(0, Number(p.wait_for_render_ms) || 0),
+            pageReadyTimeoutMs: Math.max(0, Number(p.page_ready_timeout_sec) || 0) * 1000,
+          });
+        } catch (e) {
+          result = { success: false, error: String(e && e.message || e) };
+        }
         send({ action: "clear_media_response", request_id: msg.request_id, success: !!result.success,
                error: result.error || "", data: result });
         return;
@@ -8024,19 +12478,68 @@ ${presetAfter || ""}`.trim();
       if (action === "upload_images") {
         try { await sendToExtension("keepTabAwake", {}); } catch (_) {}
         const p = msg.params || {};
+        const needRestoreAwake = !isVidsPage() && !state.isRunning && !batchPromise;
+        if (needRestoreAwake) {
+          try { enableTabKeepAlive(); } catch (_) {}
+        }
         let data;
-        if (isVidsPage()) {
-          // Google Vids 模式下无需预先批量上传图片，而是在执行任务时逐个上传到「添加动画」输入框
-          data = { uploaded: p.paths || [], skipped: [], failed: [], errors: {}, mode: "vids" };
-        } else {
-          try {
-            data = await uploadPathsToFlow(p.paths || [], { timeoutMs: Math.max(10, Number(p.timeout_seconds) || 60) * 1000 });
-          } catch (e) {
-            data = { uploaded: [], skipped: [], failed: p.paths || [], errors: { _all: String(e && e.message || e) } };
+        let clearInfo = null;
+        let agentInfo = null;
+        try {
+          if (isVidsPage()) {
+            // Google Vids 模式下无需预先批量上传图片，而是在执行任务时逐个上传到「添加动画」输入框
+            data = { uploaded: p.paths || [], skipped: [], failed: [], errors: {}, mode: "vids" };
+          } else {
+            let stage1TimedOut = false;
+            if (p.clear_before_upload) {
+              try {
+                clearInfo = await clearFlowMedia({
+                  waitForRenderMs: Math.max(0, Number(p.wait_for_render_ms) || 1800),
+                  pageReadyTimeoutMs: Math.max(0, Number(p.page_ready_timeout_sec) || 0) * 1000,
+                });
+                agentInfo = { wasOn: !!clearInfo.agentWasOn, closed: !!clearInfo.agentClosed };
+                if (clearInfo && clearInfo.timedOut) stage1TimedOut = true;
+              } catch (ce) {
+                clearInfo = { success: false, error: String(ce && ce.message || ce) };
+                log("上传前清空页面媒体异常（继续尝试关闭智能体并上传）:", ce);
+                try { agentInfo = await ensureFlowAgentModeOff({ maxWaitMs: 4500, probeWaitMs: 800 }); } catch (_) {}
+              }
+            } else {
+              try {
+                agentInfo = await ensureFlowAgentModeOff({ maxWaitMs: 4500, probeWaitMs: 800 });
+              } catch (_) {}
+            }
+            if (stage1TimedOut) {
+              const errMsg = clearInfo?.error || "Flow 页面加载超时（超过 30 秒）";
+              const allPaths = Array.isArray(p.paths) ? p.paths : [];
+              const errs = {};
+              allPaths.forEach(fp => { errs[fp] = errMsg; });
+              data = { uploaded: [], skipped: [], failed: allPaths, errors: errs, timed_out: true };
+            } else {
+              try {
+                data = await uploadPathsToFlow(p.paths || [], { timeoutMs: Math.max(10, Number(p.timeout_seconds) || 60) * 1000 });
+              } catch (e) {
+                data = { uploaded: [], skipped: [], failed: p.paths || [], errors: { _all: String(e && e.message || e) } };
+              }
+            }
+          }
+        } finally {
+          if (needRestoreAwake && !state.isRunning && !batchPromise) {
+            try { disableTabKeepAlive(); } catch (_) {}
           }
         }
-        send({ action: "upload_images_response", request_id: msg.request_id, success: !data.failed.length,
-               client_id: clientId, data: { ...data, upload_id: p.upload_id || "" } });
+        send({
+          action: "upload_images_response",
+          request_id: msg.request_id,
+          success: !data.failed.length,
+          client_id: clientId,
+          data: {
+            ...data,
+            upload_id: p.upload_id || "",
+            ...(clearInfo ? { clear_info: clearInfo } : {}),
+            ...(agentInfo ? { agent_info: agentInfo } : {}),
+          },
+        });
         return;
       }
 
@@ -8055,6 +12558,14 @@ ${presetAfter || ""}`.trim();
             state.currentIndex = 0; state.currentLineIndex = 0; state.retryCount = 0;
           }
           count = importTaskList(Array.isArray(p.tasks) ? p.tasks : []);
+          if (p.fail_fast_sec != null && Number.isFinite(Number(p.fail_fast_sec))) {
+            const ffs = Math.max(3, Math.min(120, Number(p.fail_fast_sec)));
+            state.tasks.forEach(t => { if (t) t.failFastSec = ffs; });
+          }
+          if (p.max_wait_sec != null && Number.isFinite(Number(p.max_wait_sec))) {
+            const mws = Math.max(30, Math.min(600, Number(p.max_wait_sec)));
+            state.tasks.forEach(t => { if (t) t.maxWaitSec = mws; });
+          }
           try { renderTable(); } catch (_) {}
           await saveState();
         } catch (e) { reply(false, "导入任务失败：" + String(e && e.message || e)); return; }
@@ -8062,25 +12573,93 @@ ${presetAfter || ""}`.trim();
         reply(true, "", { count });
         try { showToast(`🤖 托管模式：已接收 ${count} 个任务，开始生成`, 4000); } catch (_) {}
 
-        hostedStatusHook = (r, l, status, message) => {
-          if (status !== "success" && status !== "failed") return;
-          const t = state.tasks[r] || {};
-          send({ type: "hosted_task_status", batch_id: batchId, client_id: clientId, row: r, line: l, status, message: message || "",
-                 download_path: t.download_path || "", image_name: t.image?.displayName || "", end_image_name: t.endImage?.displayName || "" });
-        };
-        try { await startBatch(); } catch (e) { log("托管批次异常", e); }
-        hostedStatusHook = null;
+        let clearRunTimedOut = false;
+        let clearRunErr = "";
+        if (p.clear_before_run && !isVidsPage()) {
+          try {
+            const cr = await clearFlowMedia({
+              waitForRenderMs: Math.max(0, Number(p.wait_for_render_ms) || 1800),
+              pageReadyTimeoutMs: Math.max(0, Number(p.page_ready_timeout_sec) || 0) * 1000,
+            });
+            if (cr && cr.timedOut) {
+              clearRunTimedOut = true;
+              clearRunErr = cr.error || "Flow 页面加载超时（超过 30 秒）";
+            }
+          } catch (ce) {
+            log("无图任务启动前清空页面媒体异常:", ce);
+          }
+        }
+
+        const preRunPoints = cachedPoints;
+        if (clearRunTimedOut) {
+          state.tasks.forEach((t, i) => {
+            if (!t) return;
+            const len = Math.max(1, getTaskPromptEntries(t).length);
+            t.status = Array(len).fill("failed");
+            t.message = Array(len).fill(clearRunErr);
+          });
+        } else {
+          state._vidsQuotaExhaustedReason = "";
+          hostedStatusHook = (r, l, status, message) => {
+            if (isVidsPage() && status === "pending" && String(message || "").includes("正在上传图片")) {
+              send({ type: "hosted_task_status", batch_id: batchId, client_id: clientId, row: r, line: l, status: "uploading", platform: "vids", message: message || "",
+                     task_id: (state.tasks[r] || {}).task_id || "", target_video_path: (state.tasks[r] || {}).target_video_path || "",
+                     download_path: (state.tasks[r] || {}).download_path || "", image_name: (state.tasks[r] || {}).image?.displayName || "" });
+              return;
+            }
+            if (status !== "success" && status !== "failed") return;
+            const t = state.tasks[r] || {};
+            const msgStr = String(message || "");
+            const isVidsQuotaEvt = isVidsPage() && status === "failed" && msgStr.includes("[VIDS_QUOTA_EXHAUSTED]");
+            send({
+              type: "hosted_task_status",
+              batch_id: batchId,
+              client_id: clientId,
+              row: r,
+              line: l,
+              status,
+              platform: isVidsPage() ? "vids" : "flow",
+              message: msgStr,
+              ...(isVidsQuotaEvt ? { error_code: "VIDS_QUOTA_EXHAUSTED", quota_exhausted: true } : {}),
+              task_id: t.task_id || "",
+              target_video_path: t.target_video_path || "",
+              download_path: t.download_path || "",
+              image_name: t.image?.displayName || "",
+              end_image_name: t.endImage?.displayName || ""
+            });
+          };
+          try { await startBatch(); } catch (e) { log("托管批次异常", e); }
+          hostedStatusHook = null;
+        }
 
         const results = state.tasks.map((t, i) => {
           const st = Array.isArray(t.status) ? t.status : [];
           const ok = st.length > 0 && st.every(s => s === "success");
           const msgs = (Array.isArray(t.message) ? t.message : []).filter(Boolean);
-          return { row: i, download_path: t.download_path || "", image_name: t.image?.displayName || "",
+          return { row: i, task_id: t.task_id || "", target_video_path: t.target_video_path || "",
+                   download_path: t.download_path || "", image_name: t.image?.displayName || "",
                    end_image_name: t.endImage?.displayName || "",
                    status: ok ? "success" : "failed", message: ok ? "" : (msgs[msgs.length - 1] || "未完成") };
         });
-        send({ type: "hosted_batch_finished", batch_id: batchId, client_id: clientId, results,
-               stopped: typeof isStopRequested !== "undefined" && !!isStopRequested });
+        // 无论全部成功、部分成功部分失败还是全部失败，批次结束后立刻强制刷新一次真实最新积分并随结单回报给桌面端持久化保存
+        const postRunPoints = await probePoints({
+          force: true,
+          expectChangeFrom: preRunPoints,
+          settleWaitMs: 1200,
+        }).catch(() => cachedPoints);
+        log(`🏁 托管批次结束，最新积分已刷新: ${preRunPoints} → ${postRunPoints}`);
+        const vidsQuotaReason = isVidsPage() ? String(state._vidsQuotaExhaustedReason || "").trim() : "";
+        send({
+          type: "hosted_batch_finished",
+          batch_id: batchId,
+          client_id: clientId,
+          platform: isVidsPage() ? "vids" : "flow",
+          email: cachedEmail || readEmailCheap(),
+          ...(postRunPoints !== null && postRunPoints !== undefined ? { remaining_points: postRunPoints } : {}),
+          ...(vidsQuotaReason ? { quota_exhausted: true, error_code: "VIDS_QUOTA_EXHAUSTED", quota_reason: vidsQuotaReason } : {}),
+          results,
+          stopped: typeof isStopRequested !== "undefined" && !!isStopRequested
+        });
         return;
       }
 
@@ -8118,6 +12697,26 @@ ${presetAfter || ""}`.trim();
         return;
       }
 
+      if (action === "execute_gpt_tasks") {
+        if (isVidsPage()) {
+          log("⚠️ Google Vids 页面不支持 Flow 生图指令，已忽略 execute_gpt_tasks");
+          return;
+        }
+        runFlowImageBatch(msg.batch_id || "", Array.isArray(msg.tasks) ? msg.tasks : [], msg.settings || {}).catch((err) => {
+          log("Flow 生图批次未捕获异常:", err);
+        });
+        return;
+      }
+
+      if (action === "stop_gpt_tasks") {
+        flowImageStopRequested = true;
+        if (flowImageBatchRunning && !(typeof batchPromise !== "undefined" && batchPromise)) {
+          isStopRequested = true;
+        }
+        send({ action: "stop_gpt_tasks_response", request_id: msg.request_id, success: true, client_id: clientId });
+        return;
+      }
+
       if (action === "stop_tasks") {
         try { if (typeof batchPromise !== "undefined" && batchPromise) stopBatch(); } catch (_) {}
         send({ action: "stop_tasks_response", request_id: msg.request_id, success: true, client_id: clientId });
@@ -8142,6 +12741,757 @@ ${presetAfter || ""}`.trim();
         // 插件优先自己关闭所有窗口（精确且安全）
         setTimeout(() => { sendToExtension("closeBrowser", {}); }, 200);
         return;
+      }
+    }
+
+    // ===== Google Flow 全自动生图引擎（图片模式 · Nano Banana 3 / 2.1 / 2 Lite · 原图回传 + ACK 握手）=====
+    const pendingFlowImageResultAcks = new Map();
+    let flowImageBatchRunning = false;
+    let flowImageStopRequested = false;
+
+    const FLOW_IMAGE_MODEL_NAMES = {
+      nano_banana_3: "Nano Banana 3",
+      nano_banana_2_1: "Nano Banana 2.1",
+      nano_banana_2_lite: "Nano Banana 2 Lite",
+    };
+
+    const _normFlowImgToken = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}:]+/gu, "")
+        .trim();
+
+    function _extractFlowImageMediaId(img) {
+      if (!img) return "";
+      const direct = String(img.getAttribute?.("data-media-id") || "").trim();
+      if (direct) return direct;
+      const src = String(img.currentSrc || img.src || "").trim();
+      const mAsb = src.match(/\/asb\/([a-zA-Z0-9_-]+)/);
+      if (mAsb) return mAsb[1];
+      return "";
+    }
+
+    function _normalizeFlowImageBaseSrc(src) {
+      const s = String(src || "").trim();
+      if (!s) return "";
+      const noQ = s.split("?")[0];
+      return noQ.replace(/=[a-zA-Z0-9_-]+$/, "");
+    }
+
+    function _collectFlowGeneratedImageTiles() {
+      const imgs = Array.from(
+        document.querySelectorAll(
+          "flow-image-tile img, flow-tile-container img.fluid-image, flow-tile-container img[data-media-id], img.fluid-image[data-media-id]"
+        )
+      );
+      const out = [];
+      const seen = new Set();
+      for (const img of imgs) {
+        if (!img || !img.isConnected || seen.has(img)) continue;
+        seen.add(img);
+        if (img.closest("flow-prompt-box, .base-prompt-box, flow-ingredient-bar, #flow-batch-root, .cdk-overlay-container")) {
+          continue;
+        }
+        const src = String(img.currentSrc || img.src || "").trim();
+        if (!src || src.startsWith("data:image/svg")) continue;
+        const mediaId = _extractFlowImageMediaId(img);
+        const baseSrc = _normalizeFlowImageBaseSrc(src);
+        out.push({ img, src, mediaId, baseSrc });
+      }
+      return out;
+    }
+
+    function _buildFlowHighResCandidateUrls(rawSrc) {
+      const src = String(rawSrc || "").trim();
+      if (!src) return [];
+      const cands = [];
+      const add = (u) => {
+        if (u && !cands.includes(u)) cands.push(u);
+      };
+      // Google Flow /asb/...=s512-rw 或 googleusercontent =w512-h512 等缩略图直链升级为原图尺寸 (=s0 / =s2048)
+      if (/\/asb\/|googleusercontent\.com/i.test(src)) {
+        const stripped = src.replace(/=[a-zA-Z0-9_-]+(?=(?:\?|$))/, "");
+        if (stripped !== src) {
+          add(`${stripped}=s0`);
+          add(`${stripped}=s2048`);
+        } else if (!src.includes("=") && !src.includes("?")) {
+          add(`${src}=s0`);
+          add(`${src}=s2048`);
+        }
+      }
+      add(src);
+      return cands;
+    }
+
+    async function _fetchFlowImageAsDataUrl(rawSrc) {
+      const cands = _buildFlowHighResCandidateUrls(rawSrc);
+      let lastErr = "无可用图片地址";
+      for (const u of cands) {
+        try {
+          const resp = await sendToExtension("fetchImageDataUrl", { url: u });
+          if (resp && resp.ok && typeof resp.dataUrl === "string" && resp.dataUrl.startsWith("data:image/")) {
+            const mime = String(resp.mime || "").toLowerCase();
+            const ext = mime.includes("jpeg") ? "jpg" : (mime.includes("webp") ? "webp" : "png");
+            return { ok: true, dataUrl: resp.dataUrl, ext, size: Number(resp.size || 0), url: u };
+          }
+          if (resp && resp.error) lastErr = resp.error;
+        } catch (e) {
+          lastErr = String(e?.message || e);
+        }
+        // 页面同源兜底 fetch（带 Cookie）
+        if (/^https:\/\/flow\.google\.com\//i.test(u)) {
+          try {
+            const r = await fetch(u, { credentials: "include" });
+            if (r.ok) {
+              const blob = await r.blob();
+              if (blob && blob.size >= 1024 && String(blob.type || "").startsWith("image/")) {
+                const dataUrl = await new Promise((resolve, reject) => {
+                  const fr = new FileReader();
+                  fr.onload = () => resolve(String(fr.result || ""));
+                  fr.onerror = () => reject(new Error("FileReader 失败"));
+                  fr.readAsDataURL(blob);
+                });
+                if (dataUrl.startsWith("data:image/")) {
+                  const ext = blob.type.includes("jpeg") ? "jpg" : (blob.type.includes("webp") ? "webp" : "png");
+                  return { ok: true, dataUrl, ext, size: blob.size, url: u };
+                }
+              }
+            }
+          } catch (fe) {
+            lastErr = String(fe?.message || fe);
+          }
+        }
+      }
+      return { ok: false, error: lastErr };
+    }
+
+    function _detectFlowImagePageFeedback() {
+      const texts = [];
+      const sels = [
+        "simple-snack-bar",
+        "mat-snack-bar-container",
+        ".mdc-snackbar__label",
+        "[role='alert']",
+        ".error-message",
+        "flow-error-banner",
+      ];
+      for (const sel of sels) {
+        for (const el of Array.from(document.querySelectorAll(sel))) {
+          if (!el || !el.isConnected || el.closest("#flow-batch-root")) continue;
+          const t = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+          if (t) texts.push(t);
+        }
+      }
+      const combined = texts.join(" | ");
+      if (!combined) return null;
+      if (/配额|额度|上限|点数不足|积分不足|點數不足|積分不足|余额不足|quota|rate\s*limit|too\s+many\s+requests|daily\s+limit|out\s+of\s+credits|not\s+enough\s+credits|reached\s+(?:your|the)\s+[^.|]{0,25}limit/i.test(combined)) {
+        return { kind: "quota", text: combined.slice(0, 180) };
+      }
+      if (/违反|政策|安全|不适宜|受限|无法生成|無法產生|violat|safety|policy|blocked|unable\s+to\s+generate|prohibited/i.test(combined)) {
+        return { kind: "refusal", text: combined.slice(0, 180) };
+      }
+      return null;
+    }
+
+    async function _syncFlowImageSettings(opts = {}) {
+      const targetModelId = String(opts.modelId || "nano_banana_3").trim() || "nano_banana_3";
+      const targetModelName = FLOW_IMAGE_MODEL_NAMES[targetModelId] || targetModelId;
+      const targetAspect = String(opts.aspectRatio || "").trim();
+      const targetRes = String(opts.resolution || "2K").trim().toUpperCase();
+      const targetThinking = String(opts.thinkingLevel || "中").trim();
+
+      try { await ensureFlowAgentModeOff({ maxWaitMs: 4500, probeWaitMs: 600 }); } catch (_) {}
+
+      let settingsBtn = null;
+      for (let i = 0; i < 10; i++) {
+        settingsBtn = findFlowSettingsTriggerButton();
+        if (settingsBtn) break;
+        await delay(400);
+      }
+      if (!settingsBtn) {
+        throw new Error("未找到 Flow 设置按钮，无法切换至图片模式");
+      }
+
+      const queryOverlay = () => {
+        const list = Array.from(
+          document.querySelectorAll(".cdk-overlay-pane flow-prompt-box-settings, flow-prompt-box-settings, .settings-content-overlay")
+        );
+        return list.find((el) => el && el.isConnected !== false) || null;
+      };
+
+      const ensureOverlayOpen = async () => {
+        let ov = queryOverlay();
+        if (ov) return ov;
+        for (let r = 0; r < 3; r++) {
+          const btn = findFlowSettingsTriggerButton() || settingsBtn;
+          await clickElementWithCdpFallback(btn, r > 0);
+          for (let w = 0; w < 8; w++) {
+            await delay(250);
+            ov = queryOverlay();
+            if (ov) return ov;
+          }
+        }
+        return null;
+      };
+
+      const closeOverlay = async () => {
+        if (!queryOverlay()) return;
+        try {
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, composed: true }));
+        } catch (_) {}
+        await delay(200);
+        if (queryOverlay()) {
+          const btn = findFlowSettingsTriggerButton();
+          if (btn) {
+            try { btn.click(); } catch (_) {}
+            await delay(200);
+          }
+        }
+      };
+
+      let overlay = await ensureOverlayOpen();
+      if (!overlay) {
+        throw new Error("未能展开 Flow 设置面板");
+      }
+
+      try {
+        // 1) 切换「模式」→「图片」
+        const modeGroups = Array.from(
+          overlay.querySelectorAll("flow-toggles[aria-label], mat-button-toggle-group, [role='radiogroup']")
+        );
+        const modeGroup = modeGroups.find((g) => /模式|mode/i.test(g.getAttribute("aria-label") || "")) ||
+          modeGroups.find((g) => /图片|圖片|image/i.test(g.textContent || "") && /视频|影片|video/i.test(g.textContent || ""));
+        if (modeGroup) {
+          const radios = Array.from(modeGroup.querySelectorAll("button[role='radio'], mat-button-toggle button"));
+          const imgRadio = radios.find((b) => {
+            const ic = Array.from(b.querySelectorAll("mat-icon")).some((m) => (m.textContent || "").trim() === "image");
+            const txt = (b.textContent || "").trim();
+            return ic || /(^|\s)(图片|圖片|image)(\s|$)/i.test(txt);
+          });
+          if (imgRadio && imgRadio.getAttribute("aria-checked") !== "true") {
+            log("[FlowImage] 正在切换 Flow 模式 → 图片");
+            await clickElementWithCdpFallback(imgRadio, false);
+            await delay(450);
+            overlay = (await ensureOverlayOpen()) || overlay;
+          }
+        }
+
+        // 2) 选择图片模型（Nano Banana 3 / Nano Banana 2.1 / Nano Banana 2 Lite）
+        const findImgModelTrigger = (root) => {
+          if (!root) return null;
+          const byContent = root.querySelector(".model-select-trigger-content")?.closest("button");
+          if (byContent) return byContent;
+          return root.querySelector("button[aria-label='选择模型系列'], button[aria-label='選取模型系列'], button[aria-label*='模型'], button[aria-label*='model' i]");
+        };
+        let modelBtn = findImgModelTrigger(overlay);
+        if (modelBtn) {
+          const curTxt = (modelBtn.textContent || "").replace(/arrow_drop_down/gi, "").trim();
+          const wantNorm = _normFlowImgToken(targetModelName);
+          if (!_normFlowImgToken(curTxt).includes(wantNorm)) {
+            log(`[FlowImage] 切换图片模型: "${curTxt}" → "${targetModelName}"`);
+            for (const useCdp of [false, true]) {
+              const curOv = (await ensureOverlayOpen()) || overlay;
+              modelBtn = findImgModelTrigger(curOv);
+              if (!modelBtn) break;
+              await clickElementWithCdpFallback(modelBtn, useCdp);
+              let items = [];
+              for (let w = 0; w < 8; w++) {
+                await delay(180);
+                items = Array.from(document.querySelectorAll(".cdk-overlay-pane [role='menuitem'], .mat-mdc-menu-panel [role='menuitem']"))
+                  .filter((el) => el && el.isConnected && fcIsVisible(el));
+                if (items.length) break;
+              }
+              const hit = items.find((it) => _normFlowImgToken(it.textContent || "").includes(wantNorm));
+              if (hit) {
+                await clickElementWithCdpFallback(hit, useCdp);
+                await delay(450);
+                overlay = (await ensureOverlayOpen()) || queryOverlay();
+                const afterBtn = findImgModelTrigger(overlay);
+                const afterTxt = afterBtn ? (afterBtn.textContent || "").replace(/arrow_drop_down/gi, "").trim() : "";
+                if (!afterBtn || _normFlowImgToken(afterTxt).includes(wantNorm)) break;
+              } else {
+                try {
+                  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true }));
+                } catch (_) {}
+                await delay(200);
+              }
+            }
+          }
+        }
+
+        overlay = (await ensureOverlayOpen()) || overlay;
+        if (!overlay) return;
+
+        // 3) 设置宽高比（按任务尺寸 9:16 / 16:9 / 1:1 / 3:4 / 4:3 / 2:3 / 3:2）
+        if (targetAspect && /^\d+:\d+$/.test(targetAspect)) {
+          const ratioBtn =
+            overlay.querySelector("button.aspect-ratio-menu-trigger") ||
+            Array.from(overlay.querySelectorAll("button")).find((b) => /宽高比|寬高比|aspect\s*ratio/i.test(b.getAttribute("aria-label") || ""));
+          if (ratioBtn) {
+            const curRatioTxt = (ratioBtn.textContent || "").trim();
+            if (!curRatioTxt.includes(targetAspect)) {
+              log(`[FlowImage] 切换画幅比例: "${curRatioTxt}" → "${targetAspect}"`);
+              await clickElementWithCdpFallback(ratioBtn, false);
+              let rItems = [];
+              for (let w = 0; w < 8; w++) {
+                await delay(160);
+                rItems = Array.from(
+                  document.querySelectorAll(".cdk-overlay-pane [role='menuitemradio'], .cdk-overlay-pane [role='menuitem']")
+                ).filter((el) => el && el.isConnected && fcIsVisible(el));
+                if (rItems.length) break;
+              }
+              const rHit = rItems.find((it) => {
+                const t = (it.textContent || "").replace(/\s+/g, " ").trim();
+                return new RegExp(`(?:^|\\s)${targetAspect.replace(":", "\\:")}(?:\\s|$)`).test(t);
+              });
+              if (rHit) {
+                await clickElementWithCdpFallback(rHit, false);
+                await delay(300);
+              } else {
+                try {
+                  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true }));
+                } catch (_) {}
+              }
+            }
+          }
+        }
+
+        overlay = (await ensureOverlayOpen()) || overlay;
+        if (!overlay) return;
+
+        // 4) 强制设置输出数量为 x1（严格 1 对 1 防止多出图混淆占位）
+        const groupsNow = Array.from(overlay.querySelectorAll("flow-toggles, mat-button-toggle-group, [role='radiogroup']"));
+        const countGroup =
+          groupsNow.find((g) => /输出数量|輸出數量|outputs/i.test(g.getAttribute("aria-label") || "")) ||
+          groupsNow.find((g) => /\bx1\b/i.test(g.textContent || "") && /\bx2\b/i.test(g.textContent || ""));
+        if (countGroup) {
+          const x1Btn = Array.from(countGroup.querySelectorAll("button[role='radio'], mat-button-toggle button"))
+            .find((b) => /^x\s*1$/i.test((b.textContent || "").trim()));
+          if (x1Btn && x1Btn.getAttribute("aria-checked") !== "true") {
+            await clickElementWithCdpFallback(x1Btn, false);
+            await delay(200);
+          }
+        }
+
+        // 5) 图片分辨率（1K / 2K，仅 Nano Banana 3 等支持该选项的模型显示）
+        if (targetRes === "1K" || targetRes === "2K") {
+          const resGroup =
+            groupsNow.find((g) => /图片分辨率|圖片解析度|resolution/i.test(g.getAttribute("aria-label") || "")) ||
+            groupsNow.find((g) => /\b1K\b/i.test(g.textContent || "") && /\b2K\b/i.test(g.textContent || ""));
+          if (resGroup) {
+            const resBtn = Array.from(resGroup.querySelectorAll("button[role='radio'], mat-button-toggle button"))
+              .find((b) => (b.textContent || "").trim().toUpperCase() === targetRes);
+            if (resBtn && resBtn.getAttribute("aria-checked") !== "true") {
+              await clickElementWithCdpFallback(resBtn, false);
+              await delay(200);
+            }
+          }
+        }
+
+        // 6) 思考等级（低 / 中 / 高，支持该选项的模型显示）
+        const thinkMap = {
+          "低": /^(低|low)$/i,
+          "中": /^(中|medium|med)$/i,
+          "高": /^(高|high)$/i,
+        };
+        const thinkRe = thinkMap[targetThinking];
+        if (thinkRe) {
+          const thinkGroup =
+            groupsNow.find((g) => /思考等级|思考等級|thinking/i.test(g.getAttribute("aria-label") || "")) ||
+            groupsNow.find((g) => /低/.test(g.textContent || "") && /中/.test(g.textContent || "") && /高/.test(g.textContent || ""));
+          if (thinkGroup) {
+            const tBtn = Array.from(thinkGroup.querySelectorAll("button[role='radio'], mat-button-toggle button"))
+              .find((b) => thinkRe.test((b.textContent || "").trim()));
+            if (tBtn && tBtn.getAttribute("aria-checked") !== "true") {
+              await clickElementWithCdpFallback(tBtn, false);
+              await delay(200);
+            }
+          }
+        }
+      } finally {
+        await closeOverlay();
+      }
+    }
+
+    async function _deliverFlowImageResultWithAck(packet, ackTimeoutMs = 30000) {
+      const maxAttempts = 3;
+      let lastErr = "桌面端未返回保存确认";
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const reqId = `flowimg_ack_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        const ackPromise = new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            pendingFlowImageResultAcks.delete(reqId);
+            resolve({ _timeout: true });
+          }, ackTimeoutMs);
+          pendingFlowImageResultAcks.set(reqId, (resp) => {
+            clearTimeout(timer);
+            resolve(resp);
+          });
+        });
+        send({ ...packet, request_id: reqId, ack_attempt: attempt });
+        const ack = await ackPromise;
+        if (ack && !ack._timeout) {
+          const p = (ack.params && typeof ack.params === "object") ? ack.params : ack;
+          if (p.ok) {
+            return { ok: true, savedCount: Number(p.saved_count || (packet.images || []).length) };
+          }
+          lastErr = String(p.error || "桌面端保存图片失败");
+          if (p.retryable === false) {
+            return { ok: false, reason: String(p.reason || "desktop_save_rejected"), error: lastErr };
+          }
+        } else {
+          lastErr = `等待桌面端保存确认超时 (${Math.round(ackTimeoutMs / 1000)}s)`;
+        }
+        await delay(1200);
+      }
+      return { ok: false, reason: "result_delivery_failed", error: lastErr };
+    }
+
+    async function runFlowImageBatch(batchId, tasks, settings = {}) {
+      if (flowImageBatchRunning) {
+        log("⚠️ 当前已有 Flow 生图批次正在运行，忽略重复派单");
+        return;
+      }
+      if (typeof batchPromise !== "undefined" && batchPromise) {
+        send({
+          type: "gpt_batch_finished",
+          platform: "flow",
+          batch_id: String(batchId || ""),
+          client_id: clientId,
+          done_count: 0,
+          fail_count: (tasks || []).length,
+          halted_by_anomaly: true,
+          anomaly: { reason: "flow_busy", message: "当前 Flow 浏览器正在执行视频队列，无法同时生图" },
+        });
+        return;
+      }
+
+      flowImageBatchRunning = true;
+      flowImageStopRequested = false;
+      const prevStop = isStopRequested;
+      isStopRequested = false;
+      const bid = String(batchId || "");
+      const taskList = Array.isArray(tasks) ? tasks : [];
+      const timeoutMs = Math.max(60000, Math.min(900000, Number(settings.timeout_ms) || 300000));
+      const uploadTimeoutMs = Math.max(30000, Math.min(600000, Number(settings.upload_timeout_ms) || 120000));
+      const maxConsec = Math.max(1, Math.min(20, Number(settings.max_consecutive_fails) || 3));
+      const flowModel = String(settings.flow_image_model || "nano_banana_3").trim() || "nano_banana_3";
+      const flowRes = String(settings.flow_image_resolution || "2K").trim() || "2K";
+      const flowThinking = String(settings.flow_image_thinking || "中").trim() || "中";
+
+      const sessionHarvestedMediaIds = new Set();
+      let doneCount = 0;
+      let failCount = 0;
+      let skippedCount = 0;
+      let consecutiveFails = Math.max(0, Number(settings.initial_consecutive_fails) || 0);
+      let haltedByAnomaly = false;
+      let anomalyInfo = null;
+
+      try { await sendToExtension("keepTabAwake", {}); } catch (_) {}
+      try { enableTabKeepAlive(); } catch (_) {}
+
+      const reportFail = (taskId, reason, errMsg, hardStop = false, skipOnly = false, extraMeta = {}) => {
+        failCount += 1;
+        if (skipOnly) skippedCount += 1;
+        else consecutiveFails += 1;
+        const willHalt = !skipOnly && (hardStop || consecutiveFails >= maxConsec);
+        send({
+          type: "gpt_task_status",
+          platform: "flow",
+          batch_id: bid,
+          client_id: clientId,
+          task_id: taskId,
+          status: "failed",
+          reason,
+          error: errMsg,
+          hard_stop: willHalt,
+          skip_only: skipOnly,
+          consecutive_fails: consecutiveFails,
+          max_consecutive_fails: maxConsec,
+          ...extraMeta,
+        });
+        if (willHalt) {
+          haltedByAnomaly = true;
+          const finalReason = hardStop ? reason : "consecutive_failures";
+          anomalyInfo = {
+            reason: finalReason,
+            message: hardStop ? errMsg : `Flow 生图连续失败 ${consecutiveFails}/${maxConsec} 次：${errMsg}`,
+            task_id: taskId,
+            hard_stop: true,
+            consecutive_fails: consecutiveFails,
+            max_consecutive_fails: maxConsec,
+            ...extraMeta,
+          };
+          send({
+            type: "gpt_account_anomaly",
+            platform: "flow",
+            batch_id: bid,
+            client_id: clientId,
+            instance_id: identity?.instance_id || "",
+            email: cachedEmail || readEmailCheap(),
+            ...anomalyInfo,
+          });
+          return true;
+        }
+        return false;
+      };
+
+      try {
+        try { showToast(`🌊 全自动生图(Flow)：接收 ${taskList.length} 条任务，准备切换图片模式`, 3500); } catch (_) {}
+        for (const task of taskList) {
+          if (flowImageStopRequested) break;
+          const tid = String(task.task_id || task.id || "");
+          const tName = String(task.name || tid);
+          const finalPrompt = String(task.final_prompt || task.prompt || "").trim();
+          const uploadPaths = Array.isArray(task.upload_paths) ? task.upload_paths.filter(Boolean) : [];
+          const sizeRatio = String(task.size || "").trim();
+
+          send({
+            type: "gpt_task_status",
+            platform: "flow",
+            batch_id: bid,
+            client_id: clientId,
+            task_id: tid,
+            status: "running",
+            message: `Flow 图片模式准备中 (${FLOW_IMAGE_MODEL_NAMES[flowModel] || flowModel})...`,
+          });
+
+          try {
+            if (!findFlowSettingsTriggerButton() && !document.querySelector("flow-rich-text-editor div.ProseMirror")) {
+              throw Object.assign(new Error("当前页面未检测到 Flow 创作输入框，请确认已打开 Flow 项目页面"), {
+                anomaly: "not_on_project_page",
+                hardStop: true,
+              });
+            }
+
+            // 1) 清空上条残留提示词与参考图芯片
+            await clearFlowPromptBox(`Flow 生图任务 ${tName}`);
+            await delay(250);
+
+            // 2) 同步图片模式 + 模型 + 比例 + x1 + 分辨率/思考等级
+            await _syncFlowImageSettings({
+              modelId: flowModel,
+              aspectRatio: sizeRatio,
+              resolution: flowRes,
+              thinkingLevel: flowThinking,
+            });
+            if (flowImageStopRequested) break;
+
+            // 3) 如有参考图：先上传至 Flow 项目素材库，再逐张挂载到当前提示词框
+            if (uploadPaths.length > 0) {
+              send({
+                type: "gpt_task_status",
+                platform: "flow",
+                batch_id: bid,
+                client_id: clientId,
+                task_id: tid,
+                status: "running",
+                message: `Flow 上传参考图 (${uploadPaths.length} 张)...`,
+              });
+              const upRes = await uploadPathsToFlow(uploadPaths, { timeoutMs: uploadTimeoutMs });
+              if (flowImageStopRequested) break;
+              if (upRes && upRes.failed && upRes.failed.length > 0) {
+                const firstErr = Object.values(upRes.errors || {})[0] || "参考图上传失败";
+                throw new Error(`Flow 参考图上传失败：${firstErr}`);
+              }
+              const pageImgs = getLoadedPageImages();
+              for (const fp of uploadPaths) {
+                if (flowImageStopRequested) break;
+                const fn = getFilenameFromPath(fp);
+                const matched = pageImgs.find((im) => isExactAssetNameMatch(fn, im.displayName) || isStrictImageMatch(fn, im.displayName));
+                if (!matched) {
+                  throw new Error(`Flow 页面素材库未找到刚上传的参考图「${fn}」`);
+                }
+                await attachImageToPage(matched, "VIDEO_REFERENCES", "start");
+                await delay(300);
+              }
+            }
+            if (flowImageStopRequested) break;
+
+            // 4) 拍摄提交前图块快照（严格在参考图上传完毕之后、点击生成之前！）
+            const beforeTiles = _collectFlowGeneratedImageTiles();
+            const beforeMediaIds = new Set(beforeTiles.map((x) => x.mediaId).filter(Boolean));
+            const beforeBaseSrcs = new Set(beforeTiles.map((x) => x.baseSrc).filter(Boolean));
+
+            // 5) 填入提示词（不破坏已挂载的参考图芯片）
+            const editor =
+              document.querySelector("flow-rich-text-editor.prompt-input div.ProseMirror[contenteditable='true']") ||
+              document.querySelector("flow-rich-text-editor div.ProseMirror") ||
+              document.querySelector("div.ProseMirror[contenteditable='true']");
+            if (!editor) {
+              throw new Error("未找到 Flow 提示词输入框 (ProseMirror)");
+            }
+            placeCaretAtEditorEnd(editor);
+            let inserted = false;
+            try {
+              const view = editor.pmViewDesc && editor.pmViewDesc.view;
+              if (view) {
+                view.dispatch(view.state.tr.insertText(finalPrompt.replace(/\r?\n+/g, " ")));
+                inserted = true;
+              }
+            } catch (_) {}
+            if (!inserted) {
+              try { inserted = document.execCommand("insertText", false, finalPrompt.replace(/\r?\n+/g, " ")); } catch (_) {}
+            }
+            editor.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertText", data: finalPrompt }));
+            editor.dispatchEvent(new Event("change", { bubbles: true }));
+            await delay(250);
+            ensurePromptTextPresent(editor, finalPrompt);
+
+            // 6) 等待并点击生成按钮
+            const isBtnEnabled = (b) =>
+              b && !b.disabled && !b.hasAttribute("disabled") && b.getAttribute("aria-disabled") !== "true" &&
+              !b.classList.contains("mat-mdc-button-disabled") && !b.classList.contains("flow-icon-button-disabled");
+            let genBtn = null;
+            for (let w = 0; w < 20; w++) {
+              if (flowImageStopRequested) break;
+              genBtn = findFlowGenerateButton();
+              if (isBtnEnabled(genBtn)) break;
+              await delay(250);
+            }
+            if (flowImageStopRequested) break;
+            if (!genBtn || !isBtnEnabled(genBtn)) {
+              const fb = _detectFlowImagePageFeedback();
+              if (fb && fb.kind === "quota") {
+                throw Object.assign(new Error(`Flow 反馈额度/频率受限：${fb.text}`), {
+                  anomaly: "quota_exceeded",
+                  hardStop: true,
+                  cooldownHours: 24.0,
+                  cooldownUntilTs: Math.round(Date.now() / 1000) + 24 * 3600,
+                });
+              }
+              throw new Error("Flow 生成按钮未就绪（可能提示词为空或页面受限）");
+            }
+
+            send({
+              type: "gpt_task_status",
+              platform: "flow",
+              batch_id: bid,
+              client_id: clientId,
+              task_id: tid,
+              status: "running",
+              message: "Flow 已提交生图，等待成图渲染...",
+            });
+            await clickElementWithCdpFallback(genBtn, false);
+            await delay(1200);
+
+            // 7) 轮询等待新成图渲染完成并监控错误/限额提示
+            const deadline = Date.now() + timeoutMs;
+            let hitTile = null;
+            while (Date.now() < deadline) {
+              if (flowImageStopRequested) break;
+              const fb = _detectFlowImagePageFeedback();
+              if (fb) {
+                if (fb.kind === "quota") {
+                  throw Object.assign(new Error(`Flow 反馈额度/频率受限：${fb.text}`), {
+                    anomaly: "quota_exceeded",
+                    hardStop: true,
+                    cooldownHours: 24.0,
+                    cooldownUntilTs: Math.round(Date.now() / 1000) + 24 * 3600,
+                  });
+                }
+                if (fb.kind === "refusal") {
+                  throw Object.assign(new Error(`Flow 安全拦截：${fb.text}`), {
+                    anomaly: "content_refusal",
+                    skipOnly: true,
+                  });
+                }
+              }
+
+              const curTiles = _collectFlowGeneratedImageTiles();
+              for (const item of curTiles) {
+                if (item.mediaId && (beforeMediaIds.has(item.mediaId) || sessionHarvestedMediaIds.has(item.mediaId))) {
+                  continue;
+                }
+                if (item.baseSrc && beforeBaseSrcs.has(item.baseSrc)) {
+                  continue;
+                }
+                if (item.img.complete && item.img.naturalWidth >= 128 && item.img.naturalHeight >= 128) {
+                  hitTile = item;
+                  break;
+                }
+              }
+              if (hitTile) break;
+              await delay(1000);
+            }
+
+            if (flowImageStopRequested) break;
+            if (!hitTile) {
+              throw new Error(`Flow 生图超时（已等待 ${Math.round(timeoutMs / 1000)} 秒未检测到新成图）`);
+            }
+
+            await delay(600);
+            if (hitTile.mediaId) sessionHarvestedMediaIds.add(hitTile.mediaId);
+
+            // 8) 抓取高清原图字节并回传桌面端（带 ACK 确认）
+            send({
+              type: "gpt_task_status",
+              platform: "flow",
+              batch_id: bid,
+              client_id: clientId,
+              task_id: tid,
+              status: "running",
+              message: "Flow 成图已就绪，正在拉取高清原图回传保存...",
+            });
+            const fetched = await _fetchFlowImageAsDataUrl(hitTile.src);
+            if (!fetched.ok || !fetched.dataUrl) {
+              throw new Error(`拉取 Flow 原图失败：${fetched.error || "未知错误"}`);
+            }
+            const ackRes = await _deliverFlowImageResultWithAck({
+              type: "gpt_task_result",
+              platform: "flow",
+              batch_id: bid,
+              client_id: clientId,
+              task_id: tid,
+              project_name: String(task.project_name || ""),
+              stage: String(task.stage || ""),
+              slot_label: String(task.slot_label || ""),
+              chat_url: cleanCurrentUrl(),
+              images: [{ data_url: fetched.dataUrl, ext: fetched.ext || "png" }],
+            });
+            if (!ackRes.ok) {
+              throw Object.assign(new Error(ackRes.error || "桌面端拒收 Flow 成图"), {
+                anomaly: ackRes.reason || "result_delivery_failed",
+                hardStop: ackRes.reason === "cross_task_duplicate_image",
+              });
+            }
+            doneCount += 1;
+            consecutiveFails = 0;
+            log(`✅ [FlowImage] 任务「${tName}」完成并已保存 (${Math.round((fetched.size || 0) / 1024)} KB)`);
+            await delay(800);
+          } catch (taskErr) {
+            if (flowImageStopRequested) break;
+            const rCode = String(taskErr?.anomaly || "flow_image_failed");
+            const rMsg = String(taskErr?.message || taskErr || "Flow 生图失败");
+            const extraMeta = {};
+            if (taskErr?.resetTime) extraMeta.reset_time = String(taskErr.resetTime);
+            if (taskErr?.cooldownHours != null) extraMeta.cooldown_hours = Number(taskErr.cooldownHours);
+            if (taskErr?.cooldownUntilTs != null) extraMeta.cooldown_until = Number(taskErr.cooldownUntilTs);
+            const halted = reportFail(tid, rCode, rMsg, !!taskErr?.hardStop, !!taskErr?.skipOnly, extraMeta);
+            if (halted) break;
+          }
+        }
+      } finally {
+        flowImageBatchRunning = false;
+        isStopRequested = prevStop;
+        try {
+          if (!(typeof state !== "undefined" && state?.isRunning) && !(typeof batchPromise !== "undefined" && batchPromise)) {
+            disableTabKeepAlive();
+          }
+        } catch (_) {}
+        send({
+          type: "gpt_batch_finished",
+          platform: "flow",
+          batch_id: bid,
+          client_id: clientId,
+          email: cachedEmail || readEmailCheap(),
+          done_count: doneCount,
+          fail_count: failCount,
+          skipped_count: skippedCount,
+          halted_by_anomaly: haltedByAnomaly,
+          anomaly: anomalyInfo,
+          stopped: !!flowImageStopRequested,
+        });
       }
     }
 
@@ -8192,7 +13542,8 @@ ${presetAfter || ""}`.trim();
         }, 5000);
       }
       _post(msg) {
-        try { window.postMessage({ sender: RELAY_SENDER_MAIN, id: this._id, ...msg }, "*"); } catch (_) {}
+        const targetOrigin = (typeof location !== "undefined" && location && location.origin && location.origin !== "null") ? location.origin : "*";
+        try { window.postMessage({ sender: RELAY_SENDER_MAIN, id: this._id, ...msg }, targetOrigin); } catch (_) {}
       }
       _handle(m) {
         if (m.event === "ack") {
@@ -8266,6 +13617,13 @@ ${presetAfter || ""}`.trim();
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      // 严防单标签页并发打开第二条 WebSocket（导致旧连接泄漏占位、新连接被服务端误判为「同一浏览器的第 2 个 Flow 标签页」）
+      if (socket && (socket.readyState === 0 || socket.readyState === 1)) {
+        if (!forcedMode) return;
+        const staleSock = socket;
+        socket = null;
+        try { staleSock.close(); } catch (_) {}
+      }
       if (connectTimer) {
         clearTimeout(connectTimer);
         connectTimer = null;
@@ -8276,11 +13634,16 @@ ${presetAfter || ""}`.trim();
       }
       handshakeVerified = false;
       attemptNo++;
+      lastAttemptAt = Date.now();
       const wsUrl = WS_ENDPOINTS[endpointIdx % WS_ENDPOINTS.length];
       const canRelay = isTopWindow() && relaySupport !== false;
       const primaryMode = !canRelay ? "native" : (sessionWorkingMode === "relay" ? "relay" : "native");
       const mode = (forcedMode === "relay" || forcedMode === "native") ? forcedMode : primaryMode;
       const fallbackMode = (!isFallback && canRelay) ? (mode === "native" ? "relay" : "native") : "";
+      const shouldTryRelayOnDormant =
+        sessionWorkingMode === "relay" ||
+        dormantProbeRound === 0 ||
+        (dormantProbeRound % 4 === 0);
       lastMode = mode;
 
       let currentSocket = null;
@@ -8290,15 +13653,16 @@ ${presetAfter || ""}`.trim();
         socket = currentSocket;
       } catch (e) {
         const errMsg = "创建连接异常：" + String((e && e.message) || e);
-        if (fallbackMode) {
+        if (fallbackMode && (mode === "relay" || shouldTryRelayOnDormant)) {
           noteConnectFailure(mode, wsUrl, errMsg, false, false);
           reconnectTimer = setTimeout(() => connect(fallbackMode, true, !!inheritedHijack), 50);
           return;
         }
         noteConnectFailure(mode, wsUrl, errMsg, false, true);
         refusedStreak++;
+        dormantProbeRound++;
         nextDormantEndpoint();
-        scheduleReconnect(DORMANT_PROBE_MS);
+        scheduleReconnect(nextDormantDelay());
         return;
       }
 
@@ -8325,14 +13689,14 @@ ${presetAfter || ""}`.trim();
         }, 2500);
 
         // 0ms 立即发送 online + ping 完成双向握手（绝不等待后台 getInstanceInfo 超时阻塞握手）
-        send({ type: "online", client_id: clientId, email: readEmailCheap(), url: location.href });
+        send({ type: "online", client_id: clientId, email: readEmailCheap(), url: cleanCurrentUrl(), platform: isVidsPage() ? "vids" : "flow" });
         send({ type: "ping", client_id: clientId });
 
         // 异步读取浏览器唯一 ID，拿到后立即补报一次带 instance_id 的 online
         if (!identity.instance_id) {
           loadIdentity().then(() => {
             if (identity.instance_id && socket === currentSocket && currentSocket.readyState === 1) {
-              send({ type: "online", client_id: clientId, email: readEmailCheap(), url: location.href });
+              send({ type: "online", client_id: clientId, email: readEmailCheap(), url: cleanCurrentUrl(), platform: isVidsPage() ? "vids" : "flow" });
             }
           }).catch(() => {});
         }
@@ -8357,7 +13721,7 @@ ${presetAfter || ""}`.trim();
           setTimeout(() => {
             const em = readEmailCheap();
             if (em && socket === currentSocket && currentSocket.readyState === 1) {
-              send({ type: "online", client_id: clientId, email: em, url: location.href });
+              send({ type: "online", client_id: clientId, email: em, url: cleanCurrentUrl(), platform: isVidsPage() ? "vids" : "flow" });
             }
           }, 4000);
         }
@@ -8395,14 +13759,21 @@ ${presetAfter || ""}`.trim();
         const relayBroken = mode === "relay" && /^relay-|Receiving end|context invalidated|extension-context|url-not-allowed/i.test(reason);
         if (relayBroken) relayBrokenCount++;
 
-        // 第一通道未握手成功 → 立即（80ms）在同一端点尝试备用通道（直连 ↔ 后台中转）
-        if (fallbackMode) {
+        // 第一通道未握手成功 → 仅在需要（已命中中转会话 / 端口被劫持 / 定期 VPN 探活轮次）时才唤醒后台 Service Worker 中转，
+        // 避免闲置多开浏览器每几秒唤醒全部后台扩展进程
+        const allowFallbackNow = !!fallbackMode && (
+          mode === "relay" ||
+          opened ||
+          inheritedHijack ||
+          shouldTryRelayOnDormant
+        );
+        if (allowFallbackNow) {
           noteConnectFailure(mode, wsUrl, opened ? "未收到 FlowCue 握手" : reason, opened, false);
           reconnectTimer = setTimeout(() => connect(fallbackMode, true, !!(opened || inheritedHijack)), 80);
           return;
         }
 
-        // 同一端点的两条通道均已尝试完毕仍未连上
+        // 同一端点探测完毕仍未连上
         const anyOpened = !!(opened || inheritedHijack);
         refusedStreak++;
         noteConnectFailure(mode, wsUrl, anyOpened ? "已连上端口但未收到 FlowCue 握手" : reason, anyOpened, true);
@@ -8412,8 +13783,9 @@ ${presetAfter || ""}`.trim();
           endpointIdx = (endpointIdx + 1) % WS_ENDPOINTS.length;
           scheduleReconnect(400);
         } else {
+          dormantProbeRound++;
           nextDormantEndpoint();
-          scheduleReconnect(DORMANT_PROBE_MS);
+          scheduleReconnect(nextDormantDelay());
         }
       };
 
@@ -8456,7 +13828,49 @@ ${presetAfter || ""}`.trim();
       } catch (_) {}
     }, 1000);
 
-    setTimeout(() => connect(), 1500);
+    // 用户切回前台标签页时立即快速探测一次，确保休眠退避不影响响应速度
+    const wakeUpBridgeOnFocus = () => {
+      if (bridgeActive || handshakeVerified || socket || probing) return;
+      if (isTabHidden()) return;
+      if (Date.now() - lastAttemptAt < 1500) return;
+      refusedStreak = Math.min(refusedStreak, 1);
+      endpointIdx = preferredIdx;
+      scheduleReconnect(250);
+    };
+    document.addEventListener("visibilitychange", wakeUpBridgeOnFocus);
+    window.addEventListener("focus", wakeUpBridgeOnFocus);
+
+    let lastReportedUrl = cleanCurrentUrl();
+    const urlWatchTimer = setInterval(() => {
+      try {
+        if (!bridgeActive || !socket || socket.readyState !== 1) return;
+        const curHref = cleanCurrentUrl();
+        if (curHref && curHref !== lastReportedUrl) {
+          lastReportedUrl = curHref;
+          send({
+            type: "url_updated",
+            client_id: clientId,
+            email: cachedEmail || readEmailCheap(),
+            url: curHref,
+            platform: isVidsPage() ? "vids" : "flow"
+          });
+        }
+      } catch (_) {}
+    }, 2000);
+    if (typeof urlWatchTimer?.unref === "function") urlWatchTimer.unref();
+
+    // 必须使用 scheduleReconnect 登记到 reconnectTimer，确保窗口获焦提前唤醒时能取消初始 1.5s 定时器，绝不并发建第二条连接！
+    window.addEventListener("beforeunload", () => {
+      try {
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        if (socket) {
+          const closing = socket;
+          socket = null;
+          closing.close();
+        }
+      } catch (_) {}
+    });
+    scheduleReconnect(1500);
   })();
 
 })();

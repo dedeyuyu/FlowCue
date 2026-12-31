@@ -14,18 +14,40 @@ class MediaTabMixin:
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
         
-        # 1. Google Drive URL Downloader block
+        # 1. Resource Downloader / Local Path Importer block
         dl_layout = QHBoxLayout()
-        dl_layout.addWidget(QLabel("谷歌云盘链接 (Google Drive URL):"))
+        dl_layout.addWidget(QLabel("素材来源 (云端链接 / 本地路径):"))
         
         self.txt_gdrive_url = QTextEdit()
-        self.txt_gdrive_url.setMaximumHeight(60)
-        self.txt_gdrive_url.setPlaceholderText("可包含多个谷歌云盘链接，每行一个...")
+        self.txt_gdrive_url.setMaximumHeight(76)
+        self.txt_gdrive_url.setPlaceholderText("支持谷歌云盘链接或本地文件夹/图片路径，每行一个（可混合填写）...")
         dl_layout.addWidget(self.txt_gdrive_url)
-        
-        self.btn_download = QPushButton("📥 下载全部资源")
+
+        dl_btn_col = QVBoxLayout()
+        dl_btn_col.setSpacing(4)
+        self.btn_download = QPushButton("📥 下载/导入资源")
+        self.btn_download.setToolTip("自动识别谷歌云盘链接（联网下载）或本地文件夹/图片路径（直接复制并统一重命名）")
         self.btn_download.clicked.connect(self.start_download)
-        dl_layout.addWidget(self.btn_download)
+        dl_btn_col.addWidget(self.btn_download)
+
+        dl_sub_row = QHBoxLayout()
+        dl_sub_row.setSpacing(4)
+        self.btn_pick_local_media_dir = QPushButton("📂 选本地文件夹")
+        self.btn_pick_local_media_dir.setToolTip("选择本地存放人物图片的文件夹并填入左侧输入框")
+        self.btn_pick_local_media_dir.setStyleSheet("background-color: #0D9488; color: white; font-weight: bold;")
+        self.btn_pick_local_media_dir.clicked.connect(self.pick_local_media_folder)
+        dl_sub_row.addWidget(self.btn_pick_local_media_dir)
+
+        self.btn_gdrive_cookie = QPushButton("🍪 网盘Cookie")
+        self.btn_gdrive_cookie.setToolTip(
+            "当 Google Drive 链接需要团队登录权限（报 401）时，导入从已登录浏览器导出的 cookies.txt（支持 #HttpOnly_，全局生效）"
+        )
+        self.btn_gdrive_cookie.setStyleSheet("background-color: #4F46E5; color: white; font-weight: bold;")
+        self.btn_gdrive_cookie.clicked.connect(self.configure_gdrive_cookies)
+        dl_sub_row.addWidget(self.btn_gdrive_cookie)
+        dl_btn_col.addLayout(dl_sub_row)
+        dl_layout.addLayout(dl_btn_col)
+        self.refresh_gdrive_cookie_btn()
         
         layout.addLayout(dl_layout)
         
@@ -49,6 +71,10 @@ class MediaTabMixin:
         self.list_media.customContextMenuRequested.connect(self.show_media_context_menu)
         self.list_media.doubleClicked.connect(self.open_media_file)
         self.list_media.currentItemChanged.connect(self.on_media_selection_changed)
+        from PyQt6.QtGui import QKeySequence, QShortcut
+        self._shortcut_delete_media = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.list_media)
+        self._shortcut_delete_media.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._shortcut_delete_media.activated.connect(self.delete_media_file)
         left_layout.addWidget(self.list_media)
         
         # Rename, Flip & Delete buttons
@@ -80,7 +106,7 @@ class MediaTabMixin:
         media_btn_layout.addWidget(self.btn_global_rename_media)
         
         self.btn_delete_media = QPushButton("🗑️ 删除")
-        self.btn_delete_media.setToolTip("删除选中的图片文件（会同步清除分句中对该文件的引用）")
+        self.btn_delete_media.setToolTip("删除选中的图片文件（支持按住 Ctrl 或 Shift 多选批量删除，会同步清除分句关联引用）")
         self.btn_delete_media.setStyleSheet("padding: 4px 10px; font-size: 12px; color: #D32F2F;")
         self.btn_delete_media.clicked.connect(self.delete_media_file)
         media_btn_layout.addWidget(self.btn_delete_media)
@@ -116,7 +142,7 @@ class MediaTabMixin:
                 font-weight: normal;
             }
         """)
-        self.lbl_preview.setMinimumWidth(300)
+        self.lbl_preview.setMinimumWidth(200)
         right_layout.addWidget(self.lbl_preview, stretch=1)
         
         right_widget.setLayout(right_layout)
@@ -126,34 +152,213 @@ class MediaTabMixin:
         layout.addWidget(splitter, stretch=1)
         
         tab_widget.setLayout(layout)
-        self.tabs.addTab(tab_widget, "📁 资源下载与管理")
+        self.tabs.addTab(tab_widget, "📁 资源管理")
 
     def open_project_folder(self):
         """Opens project folder in system file explorer."""
         if self.project_path and self.project_path.exists():
             QDesktopServices.openUrl(QUrl(self.project_path.as_uri()))
 
+    def refresh_gdrive_cookie_btn(self):
+        """Updates the Google Drive Cookie button label and badge based on current config."""
+        btn = getattr(self, "btn_gdrive_cookie", None)
+        if btn is None:
+            return
+        cm = getattr(self, "config_manager", None)
+        if cm is None:
+            mw = self.window()
+            cm = getattr(mw, "config_manager", None) if mw is not None else None
+        ck_path = str(getattr(cm, "gdrive_cookies_file", "") or "").strip() if cm is not None else ""
+        if not ck_path:
+            btn.setText("🍪 网盘Cookie")
+            btn.setStyleSheet("background-color: #4F46E5; color: white; font-weight: bold;")
+            btn.setToolTip(
+                "当前未配置 Google Drive 网盘 Cookie。\n"
+                "当云盘链接未设为「知道链接的任何人均可查看」（下载报 401）时，点击导入浏览器导出的 drive.google.com cookies.txt 即可全局直接下载。"
+            )
+            return
+
+        from services.downloader import summarize_gdrive_cookies_file
+        info = summarize_gdrive_cookies_file(ck_path)
+        fname = os.path.basename(ck_path)
+        if not info.get("exists"):
+            btn.setText("🍪 Cookie缺失")
+            btn.setStyleSheet("background-color: #D97706; color: white; font-weight: bold;")
+            btn.setToolTip(f"已配置的网盘 Cookie 文件不存在：\n{ck_path}\n请点击重新选择或清除。")
+        elif info.get("has_auth_cookies"):
+            btn.setText("🍪 网盘Cookie✓")
+            btn.setStyleSheet("background-color: #059669; color: white; font-weight: bold;")
+            btn.setToolTip(
+                f"已启用 Google Drive 登录 Cookie：{fname}\n"
+                f"有效 Google Cookie：{info.get('google_count', 0)} 条（已含登录态）\n"
+                f"点击可替换或清除。"
+            )
+        else:
+            btn.setText("🍪 Cookie无效")
+            btn.setStyleSheet("background-color: #D97706; color: white; font-weight: bold;")
+            btn.setToolTip(
+                f"文件 {fname} 中未检测到有效 Google 登录 Cookie（可能选成了其他网站的 cookies.txt 或已过期）。\n"
+                f"请点击重新导入从 drive.google.com 导出的 Netscape 格式 cookies.txt。"
+            )
+
+    def configure_gdrive_cookies(self):
+        """Lets the user import, inspect, or clear a Netscape cookies.txt for authenticated Google Drive downloads."""
+        from PyQt6.QtWidgets import QFileDialog
+        from services.downloader import summarize_gdrive_cookies_file
+
+        cm = getattr(self, "config_manager", None)
+        mw = self.window()
+        if cm is None and mw is not None:
+            cm = getattr(mw, "config_manager", None)
+
+        cur_path = str(getattr(cm, "gdrive_cookies_file", "") or "").strip() if cm is not None else ""
+        if cur_path:
+            info = summarize_gdrive_cookies_file(cur_path)
+            if not info.get("exists"):
+                status_line = f"⚠️ 当前文件不存在：{cur_path}"
+            elif info.get("has_auth_cookies"):
+                status_line = f"✅ 已生效：{cur_path}\n   （检测到 {info.get('google_count', 0)} 条有效 Google Cookie，含登录态）"
+            else:
+                status_line = (
+                    f"⚠️ 当前文件不含有效 Google 登录 Cookie：{cur_path}\n"
+                    f"   （有效 Google Cookie：{info.get('google_count', 0)} 条，过期：{info.get('expired_google_count', 0)} 条）"
+                )
+        else:
+            status_line = "未配置（仅能下载「知道链接的任何人均可查看」的公开链接）"
+
+        box = QMessageBox(self)
+        box.setWindowTitle("🍪 Google Drive 网盘登录 Cookie 配置")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(
+            f"当前状态：\n{status_line}\n\n"
+            "如果同事分享的 Google Drive 文件夹/图片在浏览器里能打开、但在软件里下载报 401，"
+            "说明该链接需要登录团队 Google 账号才能访问。\n\n"
+            "10 秒配置方法：\n"
+            "1. 在已登录该 Google 账号的浏览器（Brave/Chrome）打开任意一个可访问的 drive.google.com 页面；\n"
+            "2. 使用「Get cookies.txt LOCALLY」等扩展导出 Netscape 格式 cookies.txt（与 IG.txt 导出方式相同）；\n"
+            "3. 点下方「📁 选择 cookies.txt」导入，全软件所有项目与合拍模块立刻生效。"
+        )
+        btn_pick = box.addButton("📁 选择 cookies.txt", QMessageBox.ButtonRole.AcceptRole)
+        btn_clear = None
+        if cur_path:
+            btn_clear = box.addButton("🗑️ 清除 Cookie", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("关闭", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+
+        clicked = box.clickedButton()
+        new_path = None
+        if clicked is btn_pick:
+            start_dir = os.path.dirname(cur_path) if (cur_path and os.path.isdir(os.path.dirname(cur_path))) else ""
+            chosen, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择 Google Drive Netscape 格式 cookies.txt",
+                start_dir,
+                "Cookies 文本文件 (*.txt);;所有文件 (*)",
+            )
+            if not chosen:
+                return
+            new_path = os.path.normpath(chosen)
+        elif btn_clear is not None and clicked is btn_clear:
+            new_path = ""
+        else:
+            return
+
+        if cm is not None:
+            cm.gdrive_cookies_file = new_path
+            cm.save()
+
+        # Sync button badge across all open workspace detail widgets
+        if mw is not None and hasattr(mw, "workspace_pages"):
+            for ws_page in (getattr(mw, "workspace_pages", None) or []):
+                dw = getattr(ws_page, "detail_widget", None)
+                if dw is not None and hasattr(dw, "refresh_gdrive_cookie_btn"):
+                    try:
+                        dw.refresh_gdrive_cookie_btn()
+                    except Exception:
+                        pass
+        else:
+            self.refresh_gdrive_cookie_btn()
+
+        if new_path:
+            check = summarize_gdrive_cookies_file(new_path)
+            if check.get("has_auth_cookies"):
+                QMessageBox.information(
+                    self,
+                    "网盘 Cookie 已生效",
+                    f"✅ 已保存 Google Drive Cookie（检测到 {check.get('google_count', 0)} 条有效 Google Cookie，支持 #HttpOnly_）。\n"
+                    "现在可以直接点击「📥 下载/导入资源」或批量下载全部项目！",
+                )
+            else:
+                QMessageBox.warning(
+                    self,
+                    "未检测到 Google 登录态",
+                    f"⚠️ 已保存文件路径，但该文件中未检测到有效的 Google 登录 Cookie（有效 {check.get('google_count', 0)} 条，过期 {check.get('expired_google_count', 0)} 条）。\n"
+                    "请确认您是在已登录的 drive.google.com 标签页下导出的 Netscape 格式 cookies.txt（而非 IG/FB 的 cookies.txt）。",
+                )
+
+    def pick_local_media_folder(self):
+        """Lets the user pick a local folder containing character images and appends/fills txt_gdrive_url."""
+        from PyQt6.QtWidgets import QFileDialog
+        from services.downloader import parse_resource_entries, normalize_local_path
+
+        cur_text = self.txt_gdrive_url.toPlainText().strip()
+        start_dir = ""
+        if cur_text:
+            for ent in reversed(parse_resource_entries(cur_text)):
+                lp = normalize_local_path(ent)
+                if lp and lp.exists():
+                    start_dir = str(lp if lp.is_dir() else lp.parent)
+                    break
+        chosen = QFileDialog.getExistingDirectory(self, "选择本地人物图片文件夹", start_dir)
+        if not chosen:
+            return
+        chosen = os.path.normpath(chosen)
+        lines = [ln.strip() for ln in cur_text.splitlines() if ln.strip()]
+        if chosen not in lines:
+            lines.append(chosen)
+        new_text = "\n".join(lines)
+        self.txt_gdrive_url.setPlainText(new_text)
+        if self.project_model:
+            self.project_model.google_drive_url = new_text
+            self.project_model.save()
+
     def start_download(self):
-        """Starts background download of Google Drive link by delegating to MainWindow."""
+        """Starts background cloud download or local folder/image import by delegating to MainWindow."""
         url = self.txt_gdrive_url.toPlainText().strip()
         if not url:
-            QMessageBox.warning(self, "错误", "谷歌云盘链接为空，无法下载。")
+            QMessageBox.warning(self, "错误", "素材来源为空，请填写谷歌云盘链接或本地文件夹/图片路径。")
             return
+
+        if self.project_model and self.project_model.google_drive_url != url:
+            self.project_model.google_drive_url = url
+            self.project_model.save()
             
         main_win = self.window()
-        if hasattr(main_win, "active_downloads") and self.project_model.project_id in main_win.active_downloads:
-            QMessageBox.warning(self, "提示", "该项目的下载任务已在后台运行中，请等待完成。")
+        is_dl = False
+        if hasattr(main_win, "is_project_downloading"):
+            is_dl = main_win.is_project_downloading(self.project_path)
+        elif hasattr(main_win, "active_downloads") and self.project_model.project_id in main_win.active_downloads:
+            is_dl = True
+        if is_dl:
+            QMessageBox.warning(self, "提示", "该项目的素材获取任务已在后台运行中，请等待完成。")
             return
             
         if hasattr(main_win, "start_background_download"):
             self.btn_download.setEnabled(False)
             self.lbl_download_status.setText("下载状态: 初始化中...")
-            main_win.start_background_download(self.project_model.project_id, url, self.project_path)
+            try:
+                main_win.start_background_download(
+                    self.project_model.project_id, url, self.project_path, workspace_page=getattr(self, "workspace_page", None)
+                )
+            except TypeError:
+                main_win.start_background_download(self.project_model.project_id, url, self.project_path)
         else:
             # Fallback if window is not initialized
             downloads_dir = self.project_path / "downloads"
             self.btn_download.setEnabled(False)
             self.lbl_download_status.setText("下载状态: 初始化中...")
+            if not hasattr(self, "_fallback_dl_threads"):
+                self._fallback_dl_threads = set()
             if hasattr(self, "download_thread") and self.download_thread:
                 try:
                     if self.download_thread.isRunning():
@@ -161,11 +366,33 @@ class MediaTabMixin:
                 except Exception:
                     pass
                 self.download_thread = None
-            self.download_thread = DownloadThread(url, downloads_dir)
-            self.download_thread.status_signal.connect(self.on_download_status_updated)
-            self.download_thread.finished_signal.connect(self.on_download_finished)
-            self.download_thread.finished_signal.connect(self.download_thread.deleteLater)
-            self.download_thread.start()
+            cm = getattr(self, "config_manager", None)
+            ck_file = str(getattr(cm, "gdrive_cookies_file", "") or "").strip() if cm is not None else None
+            th = DownloadThread(url, downloads_dir, parent=self, cookies_file=ck_file)
+            self.download_thread = th
+            self._fallback_dl_threads.add(th)
+            th.status_signal.connect(self.on_download_status_updated)
+
+            def _on_local_fallback_done(ok, msg):
+                if self.project_model:
+                    try:
+                        self.project_model.rename_images()
+                    except Exception:
+                        pass
+                self.on_download_finished(ok, msg)
+
+            def _on_local_fallback_exit(thread_ref=th):
+                self._fallback_dl_threads.discard(thread_ref)
+                if getattr(self, "download_thread", None) is thread_ref:
+                    self.download_thread = None
+                try:
+                    thread_ref.deleteLater()
+                except RuntimeError:
+                    pass
+
+            th.finished_signal.connect(_on_local_fallback_done)
+            th.finished.connect(_on_local_fallback_exit)
+            th.start()
 
     def on_download_status_updated(self, msg):
         self.lbl_download_status.setText(f"下载状态: {msg}")
@@ -177,7 +404,18 @@ class MediaTabMixin:
             QMessageBox.information(self, "下载完成", msg)
         else:
             self.lbl_download_status.setText(f"下载状态: 下载失败 - {msg}")
-            QMessageBox.critical(self, "下载失败", msg)
+            if ("网盘Cookie" in msg or "HTTP 401" in msg) and hasattr(self, "configure_gdrive_cookies"):
+                box = QMessageBox(self)
+                box.setWindowTitle("下载失败（需要 Google Drive 登录权限）")
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setText(msg)
+                btn_cfg = box.addButton("🍪 立即配置网盘Cookie", QMessageBox.ButtonRole.AcceptRole)
+                box.addButton("关闭", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                if box.clickedButton() is btn_cfg:
+                    self.configure_gdrive_cookies()
+            else:
+                QMessageBox.critical(self, "下载失败", msg)
             
         # Refresh local files list
         self.refresh_media_list()
@@ -237,46 +475,12 @@ class MediaTabMixin:
         file_path = self.project_path / "downloads" / filename
         
         if file_path.exists():
-            pixmap = QPixmap()
-            # 1. Use Pillow to load image (handles JPEG/PNG/WEBP/GIF with 100% reliability, bypassing Qt C++ plugins)
-            try:
-                from PIL import Image
-                from PyQt6.QtGui import QImage
-                
-                with Image.open(file_path) as pil_img:
-                    # Convert to RGBA format for safe rendering in Qt
-                    pil_img_rgba = pil_img.convert("RGBA")
-                    width, height = pil_img_rgba.size
-                    
-                    # Convert PIL image bytes directly to QImage
-                    raw_data = pil_img_rgba.tobytes("raw", "RGBA")
-                    # QImage requires a reference to the bytes data to stay alive, or we copy it using .copy()
-                    qimg = QImage(raw_data, width, height, QImage.Format.Format_RGBA8888).copy()
-                    
-                    pixmap = QPixmap.fromImage(qimg)
-            except Exception as e:
-                print(f"Pillow load failed: {e}. Trying fallback direct loading...")
-                # 2. Fallback to direct loading
-                try:
-                    with open(file_path, "rb") as f:
-                        img_data = f.read()
-                    pixmap = QPixmap()
-                    pixmap.loadFromData(img_data)
-                except Exception as fallback_err:
-                    print(f"Fallback direct loading failed: {fallback_err}")
-                    pixmap = QPixmap()
-                
-            if not pixmap.isNull():
-                # Prevent negative or zero scaling size
-                w = max(100, self.lbl_preview.width() - 12)
-                h = max(100, self.lbl_preview.height() - 12)
-                
-                # Scale the image to fit the label, keeping aspect ratio
-                scaled_pixmap = pixmap.scaled(
-                    w, h,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation
-                )
+            from services.thumb_cache import load_scaled_pixmap_cached
+
+            w = max(100, self.lbl_preview.width() - 12)
+            h = max(100, self.lbl_preview.height() - 12)
+            scaled_pixmap = load_scaled_pixmap_cached(file_path, max_w=w, max_h=h)
+            if not scaled_pixmap.isNull():
                 self.lbl_preview.setPixmap(scaled_pixmap)
             else:
                 self.lbl_preview.clear()
@@ -290,14 +494,21 @@ class MediaTabMixin:
         item = self.list_media.itemAt(pos)
         if not item:
             return
+        if not item.isSelected():
+            self.list_media.clearSelection()
+            item.setSelected(True)
+            self.list_media.setCurrentItem(item)
+        sel_cnt = len(self.list_media.selectedItems())
         menu = QMenu(self)
-        act_flip = menu.addAction("↔️ 左右翻转选中图片（替换并删除原图）")
-        act_rename = menu.addAction("✏️ 单个命名")
-        act_delete = menu.addAction("🗑️ 删除")
+        flip_lbl = f"↔️ 左右翻转选中的 {sel_cnt} 张图片（替换并删除原图）" if sel_cnt > 1 else "↔️ 左右翻转选中图片（替换并删除原图）"
+        del_lbl = f"🗑️ 批量删除选中的 {sel_cnt} 张图片" if sel_cnt > 1 else "🗑️ 删除"
+        act_flip = menu.addAction(flip_lbl)
+        act_rename = menu.addAction("✏️ 单个命名") if sel_cnt <= 1 else None
+        act_delete = menu.addAction(del_lbl)
         chosen = menu.exec(self.list_media.viewport().mapToGlobal(pos))
         if chosen == act_flip:
             self.flip_selected_media_files()
-        elif chosen == act_rename:
+        elif act_rename is not None and chosen == act_rename:
             self.rename_media_file()
         elif chosen == act_delete:
             self.delete_media_file()
@@ -482,84 +693,150 @@ class MediaTabMixin:
                 QMessageBox.critical(self, "错误", f"重命名失败: {e}")
 
     def global_rename_all_images(self):
-        """Triggers the global batch rename for all projects."""
+        """Triggers the global batch rename for all projects in the owning workspace."""
         main_win = self.window()
         if hasattr(main_win, "batch_rename_all_images"):
-            main_win.batch_rename_all_images()
+            try:
+                main_win.batch_rename_all_images(workspace_page=getattr(self, "workspace_page", None))
+            except TypeError:
+                main_win.batch_rename_all_images()
         else:
             QMessageBox.warning(self, "提示", "主窗口未提供该功能。")
 
     def delete_media_file(self):
-        """Deletes the selected media file and clears all segment references to it."""
-        current_item = self.list_media.currentItem()
-        if not current_item:
-            QMessageBox.warning(self, "提示", "请先在左侧列表中选择要删除的文件。")
+        """Deletes one or multiple selected media files and clears all segment references to them."""
+        if not self.project_path:
             return
-        
-        filename = current_item.data(Qt.ItemDataRole.UserRole)
-        if not filename:
+
+        selected_items = self.list_media.selectedItems()
+        if not selected_items:
+            cur = self.list_media.currentItem()
+            if cur:
+                selected_items = [cur]
+
+        if not selected_items:
+            QMessageBox.warning(self, "提示", "请先在左侧列表中选择要删除的文件（可按住 Ctrl 或 Shift 多选）。")
             return
-        
-        file_path = self.project_path / "downloads" / filename
-        if not file_path.exists():
-            QMessageBox.warning(self, "提示", f"文件不存在: {filename}")
+
+        selected_names: list[str] = []
+        for it in selected_items:
+            fn = it.data(Qt.ItemDataRole.UserRole)
+            if fn and fn not in selected_names:
+                selected_names.append(fn)
+
+        if not selected_names:
+            return
+
+        downloads_dir = self.project_path / "downloads"
+        existing_targets: list[tuple[str, Path]] = []
+        missing_names: list[str] = []
+        total_bytes = 0
+        for fn in selected_names:
+            fp = downloads_dir / fn
+            if fp.exists():
+                existing_targets.append((fn, fp))
+                try:
+                    total_bytes += fp.stat().st_size
+                except OSError:
+                    pass
+            else:
+                missing_names.append(fn)
+
+        if not existing_targets:
+            QMessageBox.warning(self, "提示", f"所选文件已不存在: {', '.join(missing_names[:5])}")
             self.refresh_media_list()
             return
-        
-        # Check how many segments reference this file
+
+        target_name_set = {fn for fn, _ in existing_targets}
+
+        # Check how many segment slots reference any of the selected files
         ref_count = 0
         if self.project_model and self.project_model.spanish_segments:
             for seg in self.project_model.spanish_segments:
-                if seg.get("image_name") == filename:
+                if seg.get("image_name") in target_name_set:
                     ref_count += 1
-                if seg.get("end_image_name") == filename:
+                if seg.get("end_image_name") in target_name_set:
                     ref_count += 1
-        
-        # Confirmation dialog
+
         ref_warning = ""
         if ref_count > 0:
-            ref_warning = f"\n\n⚠️ 注意: 有 {ref_count} 处分句正在引用此文件作为素材，删除后将自动清除这些关联。"
-        
-        size_kb = file_path.stat().st_size / 1024
+            ref_warning = f"\n\n⚠️ 注意: 有 {ref_count} 处分句正在引用所选文件作为素材，删除后将自动清除这些关联。"
+
+        size_kb = total_bytes / 1024
+        size_txt = f"{size_kb / 1024:.2f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
+
+        if len(existing_targets) == 1:
+            only_name = existing_targets[0][0]
+            confirm_text = (
+                f"确定要删除以下文件吗？\n\n"
+                f"文件名: {only_name}\n"
+                f"文件大小: {size_txt}"
+                f"{ref_warning}"
+            )
+        else:
+            preview_lines = "\n".join(f"• {fn}" for fn, _ in existing_targets[:8])
+            if len(existing_targets) > 8:
+                preview_lines += f"\n• ... 等共 {len(existing_targets)} 个文件"
+            confirm_text = (
+                f"确定要批量删除选中的 {len(existing_targets)} 个文件吗？\n\n"
+                f"{preview_lines}\n\n"
+                f"总计大小: {size_txt}"
+                f"{ref_warning}"
+            )
+
         res = QMessageBox.question(
             self, "确认删除",
-            f"确定要删除以下文件吗？\n\n"
-            f"文件名: {filename}\n"
-            f"文件大小: {size_kb:.1f} KB"
-            f"{ref_warning}",
+            confirm_text,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No
         )
-        
         if res != QMessageBox.StandardButton.Yes:
             return
-        
-        try:
-            file_path.unlink()
-        except Exception as e:
-            QMessageBox.critical(self, "删除失败", f"无法删除文件:\n{e}")
-            return
-        
-        # Clear all segment references to this file
-        cleared_count = 0
-        if self.project_model and self.project_model.spanish_segments:
-            for seg in self.project_model.spanish_segments:
-                if seg.get("image_name") == filename:
-                    seg["image_name"] = ""
-                    cleared_count += 1
-                if seg.get("end_image_name") == filename:
-                    seg["end_image_name"] = ""
-                    cleared_count += 1
-            # Save updated metadata
-            self.project_model.save()
-        
-        # Refresh UI
+
+        # 先释放预览可能占用的图片引用，避免 Windows 文件锁
         self.lbl_preview.clear()
         self.lbl_preview.setText("选择左侧素材以预览...")
+
+        deleted_names: set[str] = set()
+        failed_errors: list[str] = []
+        for fn, fp in existing_targets:
+            try:
+                fp.unlink()
+                deleted_names.add(fn)
+            except Exception as e:
+                failed_errors.append(f"{fn}: {e}")
+
+        if not deleted_names:
+            QMessageBox.critical(self, "删除失败", "无法删除所选文件:\n" + "\n".join(failed_errors[:10]))
+            return
+
+        # Clear all segment references to any deleted file
+        cleared_count = 0
+        if self.project_model:
+            if self.project_model.spanish_segments:
+                for seg in self.project_model.spanish_segments:
+                    if seg.get("image_name") in deleted_names:
+                        seg["image_name"] = ""
+                        cleared_count += 1
+                    if seg.get("end_image_name") in deleted_names:
+                        seg["end_image_name"] = ""
+                        cleared_count += 1
+            self.project_model.update_media_files()
+            self.project_model.save()
+
+        # Refresh UI
         self.refresh_media_list()
         self.populate_segments_table()
-        
-        msg = f"文件已删除: {filename}"
+
+        if len(deleted_names) == 1 and not failed_errors:
+            only_deleted = next(iter(deleted_names))
+            msg = f"文件已删除: {only_deleted}"
+        else:
+            msg = f"已批量删除 {len(deleted_names)} 个文件！"
         if cleared_count > 0:
             msg += f"\n已清除 {cleared_count} 处分句素材关联引用。"
-        QMessageBox.information(self, "删除成功", msg)
+        if failed_errors:
+            msg += f"\n\n⚠️ 有 {len(failed_errors)} 个文件删除失败：\n" + "\n".join(failed_errors[:8])
+            QMessageBox.warning(self, "部分删除完成", msg)
+        else:
+            QMessageBox.information(self, "删除成功", msg)

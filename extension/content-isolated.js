@@ -1,19 +1,40 @@
 (() => {
 if (window.top !== window) return;
 // content-isolated.js - 消息桥梁脚本，运行在 ISOLATED 独立世界
+const TARGET_ORIGIN = (typeof location !== "undefined" && location && location.origin && location.origin !== "null")
+  ? location.origin
+  : "*";
 
 // 向后台 Service Worker 发送消息，带有自动重试机制以解决 Service Worker 唤醒延迟/启动失败问题
+let extensionContextInvalidated = false;
+function notifyContextInvalidated(reason) {
+  if (!extensionContextInvalidated) {
+    extensionContextInvalidated = true;
+    console.warn(`[FlowIsolated] ⚠️ 检测到扩展上下文已重载/失效 (${reason || "Extension context invalidated"})，已通知页面自动自愈刷新。`);
+    try {
+      window.postMessage({
+        sender: "flow-isolated-invalidated",
+        reason: String(reason || "extension-context-invalidated")
+      }, TARGET_ORIGIN);
+    } catch (_) {}
+  }
+}
+
 function sendMessageToBackground(payload, maxRetries = 5, initialDelay = 500) {
   return new Promise((resolve) => {
+    if (extensionContextInvalidated) {
+      resolve({ error: "插件上下文失效，请刷新页面重新连接: Extension context invalidated." });
+      return;
+    }
     let attempt = 0;
 
     function execute() {
       attempt++;
       
       // 检查当前 context 是否已被销毁（例如扩展重装/重启后旧标签页的脚本）
-      if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.sendMessage) {
-        console.error(`[FlowIsolated] 插件上下文已失效（Orphaned Content Script）。请手动刷新页面。`);
-        resolve({ error: "插件上下文已失效，请刷新页面重新连接。" });
+      if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.sendMessage || !chrome.runtime.id) {
+        notifyContextInvalidated("Orphaned Content Script");
+        resolve({ error: "插件上下文已失效，请刷新页面重新连接: Extension context invalidated." });
         return;
       }
 
@@ -24,17 +45,20 @@ function sendMessageToBackground(payload, maxRetries = 5, initialDelay = 500) {
           
           if (lastError) {
             const errorMsg = lastError.message || "";
-            console.warn(`[FlowIsolated] 发送消息失败 (尝试 ${attempt}/${maxRetries}): ${errorMsg}`);
-
-            // 如果是上下文失效相关的错误，重试无意义，直接返回提示刷新
             if (errorMsg.includes("context invalidated") || errorMsg.includes("Extension context invalidated")) {
+              notifyContextInvalidated(errorMsg);
               resolve({ error: "插件上下文失效，请刷新页面重新连接: " + errorMsg });
               return;
             }
+            console.warn(`[FlowIsolated] 发送消息失败 (尝试 ${attempt}/${maxRetries}): ${errorMsg}`);
 
             // 对于原生拖放、自动下载等非幂等操作，若后台已收到消息但连接通道关闭（message port closed），绝不重试，避免重复上传或重复下载
             if ((payload?.action === "nativeFileDrag" || payload?.action === "download") && errorMsg.includes("message port closed")) {
               resolve({ ok: true, success: true, warning: errorMsg });
+              return;
+            }
+            if (payload?.action === "nativeFileInputUpload" && errorMsg.includes("message port closed")) {
+              resolve({ ok: false, portClosed: true, error: errorMsg });
               return;
             }
 
@@ -53,13 +77,14 @@ function sendMessageToBackground(payload, maxRetries = 5, initialDelay = 500) {
           }
         });
       } catch (e) {
-        console.error(`[FlowIsolated] sendMessage 捕获到异常 (尝试 ${attempt}/${maxRetries}):`, e);
         const errorMsg = e.message || "";
         
         if (errorMsg.includes("context invalidated") || errorMsg.includes("Extension context invalidated")) {
+          notifyContextInvalidated(errorMsg);
           resolve({ error: "插件上下文失效，请刷新页面重新连接: " + errorMsg });
           return;
         }
+        console.error(`[FlowIsolated] sendMessage 捕获到异常 (尝试 ${attempt}/${maxRetries}):`, e);
 
         if (attempt < maxRetries) {
           const nextDelay = initialDelay * Math.pow(2, attempt - 1);
@@ -76,18 +101,57 @@ function sendMessageToBackground(payload, maxRetries = 5, initialDelay = 500) {
 
 // 已处理的 callbackId 集合，防止主世界重发握手机制导致同一请求（如 nativeFileDrag）被执行两次
 const handledCallbackIds = new Set();
+const ALLOWED_BRIDGE_ACTIONS = new Set([
+  "getBgVersion",
+  "getInstanceInfo",
+  "resetInstanceId",
+  "setInstanceName",
+  "focusMyTab",
+  "ensureTabActiveSilent",
+  "keepTabAwake",
+  "setTabZoom",
+  "setDockLayout",
+  "navigateTab",
+  "setActiveTask",
+  "clearActiveTask",
+  "download",
+  "getDownloadStatus",
+  "getStorage",
+  "setStorage",
+  "nativeFileDrag",
+  "nativeFileInputUpload",
+  "readLocalImage",
+  "fetchDesktopLocalImage",
+  "saveRemoteVideoToDesktopHttp",
+  "uploadVideoChunkHttp",
+  "fetchImageDataUrl",
+  "fetchFlowVideoBase64",
+  "fetchGeminiAudioBase64",
+  "nativeClick",
+  "nativeKeyPress",
+  "nativeHover",
+  "closeBrowser",
+]);
+function isSameOriginWindowEvent(event) {
+  if (!event || event.source !== window) return false;
+  if (TARGET_ORIGIN !== "*" && event.origin !== TARGET_ORIGIN) return false;
+  return true;
+}
 
 // 1. 监听来自 MAIN 网页环境的 window.postMessage 消息
 window.addEventListener("message", (event) => {
-  // 安全校验：只处理当前 window 发送、且指定 sender 为 "flow-main" 的消息
-  if (event.source !== window || !event.data || event.data.sender !== "flow-main") {
+  // 安全校验：只处理当前 window、同源且指定 sender 为 "flow-main" 的消息
+  if (!isSameOriginWindowEvent(event) || !event.data || event.data.sender !== "flow-main") {
     return;
   }
 
   const { callbackId, payload } = event.data;
+  if (!payload || typeof payload.action !== "string" || !ALLOWED_BRIDGE_ACTIONS.has(payload.action)) {
+    return;
+  }
   if (callbackId) {
     // 立即通知主世界：桥接脚本已收到，取消 800ms / 2500ms 重发定时器
-    window.postMessage({ sender: "flow-isolated-ack", callbackId }, "*");
+    window.postMessage({ sender: "flow-isolated-ack", callbackId }, TARGET_ORIGIN);
     if (handledCallbackIds.has(callbackId)) {
       console.warn(`[FlowIsolated] 忽略重复重发的请求: action=${payload?.action}, callbackId=${callbackId}`);
       return;
@@ -95,17 +159,24 @@ window.addEventListener("message", (event) => {
     handledCallbackIds.add(callbackId);
     setTimeout(() => handledCallbackIds.delete(callbackId), 120000);
   }
-  console.log(`[FlowIsolated] 收到主页面 postMessage: action=${payload?.action}`);
+  const isHighFreqAction = payload?.action === "getStorage" || payload?.action === "setStorage" || payload?.action === "getInstanceInfo" || payload?.action === "getBgVersion" || payload?.action === "readLocalImage" || payload?.action === "fetchDesktopLocalImage" || payload?.action === "saveRemoteVideoToDesktopHttp" || payload?.action === "uploadVideoChunkHttp" || payload?.action === "fetchImageDataUrl" || payload?.action === "fetchFlowVideoBase64" || payload?.action === "fetchGeminiAudioBase64";
+  if (!isHighFreqAction) {
+    console.log(`[FlowIsolated] 收到主页面 postMessage: action=${payload?.action}`);
+  }
 
   // 2. 将消息使用重试机制透传给插件后台 Service Worker
   sendMessageToBackground(payload).then((safeResponse) => {
-    console.log(`[FlowIsolated] 收到后台响应并转发回主页面: action=${payload?.action}, response=`, safeResponse);
+    if (!isHighFreqAction) {
+      console.log(`[FlowIsolated] 收到后台响应并转发回主页面: action=${payload?.action}, response=`, safeResponse);
+    } else if (safeResponse && safeResponse.error && !extensionContextInvalidated) {
+      console.warn(`[FlowIsolated] 后台操作警告 (${payload?.action}): ${safeResponse.error}`);
+    }
     // 3. 将后台返回的结果通过 postMessage 转发回 MAIN 网页环境
     window.postMessage({
       sender: "flow-isolated",
       callbackId: callbackId,
       response: safeResponse
-    }, "*");
+    }, TARGET_ORIGIN);
   });
 });
 
@@ -117,7 +188,7 @@ chrome.runtime.onMessage.addListener((message) => {
       sender: "flow-isolated-event",
       event: message.action,
       data: message
-    }, "*");
+    }, TARGET_ORIGIN);
   }
 });
 
@@ -129,10 +200,10 @@ console.log("%c[FlowIsolated] 消息桥梁脚本已成功注入当前页面！UR
 const WS_RELAY_URL_RE = /^ws:\/\/(127\.0\.0\.1|localhost|\[::1\]):(18188|8000|8765)\/?$/;
 const wsRelayPorts = new Map();
 function postWsEvent(id, msg) {
-  window.postMessage({ sender: "flow-isolated-ws", id, ...msg }, "*");
+  window.postMessage({ sender: "flow-isolated-ws", id, ...msg }, TARGET_ORIGIN);
 }
 window.addEventListener("message", (event) => {
-  if (event.source !== window || !event.data || event.data.sender !== "flow-main-ws") return;
+  if (!isSameOriginWindowEvent(event) || !event.data || event.data.sender !== "flow-main-ws") return;
   const { id, op } = event.data;
   if (!id || typeof id !== "string") return;
 
@@ -145,8 +216,12 @@ window.addEventListener("message", (event) => {
     }
     let port;
     try {
+      if (extensionContextInvalidated || typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.connect) {
+        throw new Error("Extension context invalidated.");
+      }
       port = chrome.runtime.connect({ name: "flowcue-ws" });
     } catch (e) {
+      notifyContextInvalidated(String(e?.message || e));
       postWsEvent(id, { event: "ack", error: String(e?.message || e) });
       postWsEvent(id, { event: "close", code: 1006, reason: "extension-context-invalidated: " + String(e?.message || e) });
       return;
@@ -156,6 +231,12 @@ window.addEventListener("message", (event) => {
     postWsEvent(id, { event: "ack" });
     port.onMessage.addListener((m) => {
       if (!m || !m.event) return;
+      if (m.event === "open" && !entry.keepAlive && !entry.closed) {
+        // 仅在真实建连成功后再启动 20 秒保活，避免探测失败时创建无用定时器与唤醒 Service Worker
+        entry.keepAlive = setInterval(() => {
+          try { port.postMessage({ op: "keepalive" }); } catch (_) {}
+        }, 20000);
+      }
       postWsEvent(id, m);
       if (m.event === "close") cleanup(id, false);
     });
@@ -165,10 +246,6 @@ window.addEventListener("message", (event) => {
       if (!entry.closed) postWsEvent(id, { event: "close", code: 1006, reason: "relay-disconnected" + (lastErr ? ": " + lastErr : "") });
       cleanup(id, false);
     });
-    // 每 20 秒发送一次保活，防止后台 Service Worker 因空闲被浏览器回收导致连接中断
-    entry.keepAlive = setInterval(() => {
-      try { port.postMessage({ op: "keepalive" }); } catch (_) {}
-    }, 20000);
     try { port.postMessage({ op: "open", url }); } catch (e) {
       postWsEvent(id, { event: "close", code: 1006, reason: String(e?.message || e) });
       cleanup(id, false);
@@ -199,8 +276,107 @@ window.addEventListener("pagehide", () => {
   }
 });
 
+// ===== 后台抗遮挡时钟桥接（MAIN 页面 ⇄ ISOLATED ⇄ 后台 Service Worker）=====
+// 仅在任务运行/上传激活 (op === "enable") 时建立 Port，停用时立即断开，闲置零占用。
+let keepAwakeEnabled = false;
+let keepAwakePort = null;
+let keepAwakeReconnectTimer = null;
+
+function disconnectKeepAwakePort() {
+  if (keepAwakeReconnectTimer) {
+    clearTimeout(keepAwakeReconnectTimer);
+    keepAwakeReconnectTimer = null;
+  }
+  if (keepAwakePort) {
+    const p = keepAwakePort;
+    keepAwakePort = null;
+    try { p.disconnect(); } catch (_) {}
+  }
+}
+
+function ensureKeepAwakePort() {
+  if (!keepAwakeEnabled) return null;
+  if (keepAwakePort) return keepAwakePort;
+  if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.connect) return null;
+  try {
+    const port = chrome.runtime.connect({ name: "flowcue-keepawake" });
+    keepAwakePort = port;
+    port.onMessage.addListener((m) => {
+      if (!m || !m.op) return;
+      if (m.op === "fire") {
+        window.postMessage({ sender: "flow-isolated-timer", op: "fire", id: m.id }, TARGET_ORIGIN);
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
+      if (keepAwakePort === port) keepAwakePort = null;
+      if (keepAwakeEnabled && !keepAwakeReconnectTimer) {
+        keepAwakeReconnectTimer = setTimeout(() => {
+          keepAwakeReconnectTimer = null;
+          ensureKeepAwakePort();
+        }, 1000);
+      }
+    });
+    return port;
+  } catch (_) {
+    keepAwakePort = null;
+    return null;
+  }
+}
+
+window.addEventListener("message", (event) => {
+  if (!isSameOriginWindowEvent(event) || !event.data || event.data.sender !== "flow-main-timer") return;
+  const { op, id, ms } = event.data;
+  if (op === "enable") {
+    keepAwakeEnabled = true;
+    ensureKeepAwakePort();
+    return;
+  }
+  if (op === "disable") {
+    keepAwakeEnabled = false;
+    disconnectKeepAwakePort();
+    return;
+  }
+  if (!keepAwakeEnabled) return;
+  const port = ensureKeepAwakePort();
+  if (!port) return;
+  if (op === "set") {
+    try { port.postMessage({ op: "set", id, ms }); } catch (_) {}
+  } else if (op === "clear") {
+    try { port.postMessage({ op: "clear", id }); } catch (_) {}
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  keepAwakeEnabled = false;
+  disconnectKeepAwakePort();
+});
+
+function _isCustomUiHost(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  return (
+    h === "runninghub.ai" ||
+    h.endsWith(".runninghub.ai") ||
+    h === "chatgpt.com" ||
+    h.endsWith(".chatgpt.com") ||
+    h === "colab.research.google.com" ||
+    h.endsWith(".colab.research.google.com") ||
+    h === "gemini.google.com" ||
+    h.endsWith(".gemini.google.com") ||
+    h === "pixverse.ai" ||
+    h.endsWith(".pixverse.ai") ||
+    h === "dola.com" ||
+    h.endsWith(".dola.com") ||
+    h === "muse.ai" ||
+    h.endsWith(".muse.ai")
+  );
+}
+
 // 4. 守护保底：若主世界 UI 脚本未能成功挂载悬浮按钮，由独立世界兜底注入
 function ensureFabMounted() {
+  if (typeof document === "undefined") return;
+  const h = String((typeof location !== "undefined" && location.hostname) || "").toLowerCase();
+  if (_isCustomUiHost(h)) return;
   if (document.getElementById("flow-batch-fab")) return;
   
   const targetParent = document.body || document.documentElement;
@@ -235,16 +411,22 @@ function ensureFabMounted() {
     if (panel) {
       panel.style.cssText = "width: 92vw !important; height: 88vh !important; max-width: 1400px !important; background: #121216 !important; border: 1px solid rgba(255, 255, 255, 0.15) !important; border-radius: 20px !important; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.8) !important; display: flex !important; flex-direction: column !important; color: #f3f4f6 !important; overflow: hidden !important; z-index: 2147483641 !important; pointer-events: auto !important;";
     }
-    window.postMessage({ sender: "flow-isolated-open-panel" }, "*");
+    window.postMessage({ sender: "flow-isolated-open-panel" }, TARGET_ORIGIN);
   });
 
   targetParent.appendChild(fab);
   console.log("[FlowIsolated] 已通过独立世界成功兜底挂载 FAB 悬浮按钮！", fab);
 }
 
-setTimeout(ensureFabMounted, 500);
-setTimeout(ensureFabMounted, 1500);
-setInterval(ensureFabMounted, 2500);
+const _rhHost = String((typeof location !== "undefined" && location.hostname) || "").toLowerCase();
+if (!_isCustomUiHost(_rhHost)) {
+  setTimeout(ensureFabMounted, 500);
+  setTimeout(ensureFabMounted, 1500);
+  setTimeout(ensureFabMounted, 4000);
+  setInterval(() => {
+    if (typeof document !== "undefined" && !document.hidden) ensureFabMounted();
+  }, 8000);
+}
 
 
 })();

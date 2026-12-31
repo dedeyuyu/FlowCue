@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "FlowCue 插件",
-  "version": "1.3.0",
-  "description": "针对 Google Labs Flow 与 Google Vids 平台的批量视频生成、自动化状态监测与原生拖拽上传工具 (FlowCue 配套扩展)。",
+  "version": "2.1.68",
+  "description": "针对 Muse (muse.ai)、Google Labs Flow (Omni 1.2)、PixVerse V6、Dola (Seedance 2.0)、Google Vids、Gemini 纯音乐、RunningHub、Colab H3 算力节点与 ChatGPT 生图平台的批量视频/图片/音乐生成与自动化桥接工具 (FlowCue 配套扩展)。",
   "permissions": [
     "storage",
     "downloads",
@@ -13,11 +13,41 @@
     "https://flow.google.com/*",
     "https://labs.google/*",
     "https://docs.google.com/*",
+    "https://www.runninghub.ai/*",
+    "https://runninghub.ai/*",
+    "https://*.runninghub.ai/*",
+    "https://*.myqcloud.com/*",
+    "https://*.xiaoyaoyou.com/*",
     "https://*.usercontent.google.com/*",
     "https://*.googleusercontent.com/*",
     "https://*.googleapis.com/*",
     "https://*.googlevideo.com/*",
     "https://flow-content.google/*",
+    "https://chatgpt.com/*",
+    "https://*.chatgpt.com/*",
+    "https://*.oaiusercontent.com/*",
+    "https://*.oaistatic.com/*",
+    "https://*.openai.com/*",
+    "https://*.blob.core.windows.net/*",
+    "https://colab.research.google.com/*",
+    "https://gemini.google.com/*",
+    "https://*.gemini.google.com/*",
+    "https://app.pixverse.ai/*",
+    "https://pixverse.ai/*",
+    "https://*.pixverse.ai/*",
+    "https://*.pixverse.video/*",
+    "https://www.dola.com/*",
+    "https://dola.com/*",
+    "https://*.dola.com/*",
+    "https://*.ibyteimg.com/*",
+    "https://*.byteimg.com/*",
+    "https://*.tiktokcdn.com/*",
+    "https://*.ciciai.com/*",
+    "https://muse.ai/*",
+    "https://*.muse.ai/*",
+    "https://*.meta.ai/*",
+    "https://*.metaaivm.com/*",
+    "https://*.fbcdn.net/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
@@ -28,25 +58,27 @@
   "content_scripts": [
     {
       "matches": [
-        "*://flow.google.com/*",
-        "*://*.flow.google.com/*",
-        "*://labs.google/*",
-        "*://*.labs.google/*",
-        "*://docs.google.com/videos/*"
+        "https://flow.google.com/*",
+        "https://*.flow.google.com/*",
+        "https://labs.google/*",
+        "https://*.labs.google/*",
+        "https://docs.google.com/videos/*",
+        "https://www.runninghub.ai/*",
+        "https://runninghub.ai/*"
       ],
       "css": [
         "injects/ui.css"
       ],
       "run_at": "document_start",
-      "all_frames": true
+      "all_frames": false
     },
     {
       "matches": [
-        "*://flow.google.com/*",
-        "*://*.flow.google.com/*",
-        "*://labs.google/*",
-        "*://*.labs.google/*",
-        "*://docs.google.com/videos/*"
+        "https://flow.google.com/*",
+        "https://*.flow.google.com/*",
+        "https://labs.google/*",
+        "https://*.labs.google/*",
+        "https://docs.google.com/videos/*"
       ],
       "js": [
         "injects/flow-proxy.js",
@@ -54,25 +86,130 @@
       ],
       "run_at": "document_start",
       "world": "MAIN",
-      "all_frames": true
+      "all_frames": false
     },
     {
       "matches": [
-        "*://flow.google.com/*",
-        "*://*.flow.google.com/*",
-        "*://labs.google/*",
-        "*://*.labs.google/*",
-        "*://docs.google.com/videos/*"
+        "https://www.runninghub.ai/*",
+        "https://runninghub.ai/*"
+      ],
+      "js": [
+        "injects/flow-proxy.js",
+        "injects/runninghub-ui.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://*.chatgpt.com/*"
+      ],
+      "js": [
+        "injects/flow-proxy.js",
+        "injects/chatgpt-ui.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://colab.research.google.com/*"
+      ],
+      "js": [
+        "injects/flow-proxy.js",
+        "injects/colab-ui.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "injects/flow-proxy.js",
+        "injects/gemini-music-ui.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://app.pixverse.ai/*",
+        "https://pixverse.ai/*",
+        "https://*.pixverse.ai/*"
+      ],
+      "js": [
+        "injects/flow-proxy.js",
+        "injects/pixverse-ui.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://www.dola.com/*",
+        "https://dola.com/*",
+        "https://*.dola.com/*"
+      ],
+      "js": [
+        "injects/flow-proxy.js",
+        "injects/dola-ui.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://muse.ai/*",
+        "https://*.muse.ai/*"
+      ],
+      "js": [
+        "injects/flow-proxy.js",
+        "injects/muse-ui.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://flow.google.com/*",
+        "https://*.flow.google.com/*",
+        "https://labs.google/*",
+        "https://*.labs.google/*",
+        "https://docs.google.com/videos/*",
+        "https://www.runninghub.ai/*",
+        "https://runninghub.ai/*",
+        "https://chatgpt.com/*",
+        "https://*.chatgpt.com/*",
+        "https://colab.research.google.com/*",
+        "https://gemini.google.com/*",
+        "https://app.pixverse.ai/*",
+        "https://pixverse.ai/*",
+        "https://*.pixverse.ai/*",
+        "https://www.dola.com/*",
+        "https://dola.com/*",
+        "https://*.dola.com/*",
+        "https://muse.ai/*",
+        "https://*.muse.ai/*"
       ],
       "js": [
         "content-isolated.js"
       ],
       "run_at": "document_start",
       "world": "ISOLATED",
-      "all_frames": true
+      "all_frames": false
     }
   ],
   "action": {
-    "default_title": "FlowCue 插件 (Flow & Vids)"
+    "default_title": "FlowCue 插件 (Muse / Flow / PixVerse / Dola / Gemini / Colab / RunningHub / ChatGPT)"
   }
 }

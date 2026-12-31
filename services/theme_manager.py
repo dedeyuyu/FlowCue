@@ -11,6 +11,15 @@ from PyQt6.QtCore import QObject, QEvent, Qt
 from PyQt6.QtGui import QPalette, QColor
 from PyQt6.QtWidgets import QApplication, QWidget, QComboBox, QTableWidget, QListWidget
 
+from services.theme_tokens import (
+    RADII,
+    SPACING,
+    TYPOGRAPHY,
+    build_component_qss,
+    get_tokens,
+    normalize_theme_mode,
+)
+
 
 class _ThemeEventFilter(QObject):
     """监听任意新建、显示或动态修改样式的 QWidget / QDialog / QMenu，自动适配其局部 QSS。
@@ -27,7 +36,16 @@ class _ThemeEventFilter(QObject):
             if etype == QEvent.Type.Show:
                 if isinstance(obj, QWidget):
                     is_win = obj.isWindow()
+                    if (
+                        is_win
+                        and obj.property("_theme_win_epoch") == ThemeManager._theme_epoch
+                        and obj.property("_theme_win_mode") == ThemeManager._current_mode
+                    ):
+                        return False
                     ThemeManager.refresh_widget_style(obj, recursive=is_win, adapt_items=is_win)
+                    if is_win:
+                        obj.setProperty("_theme_win_epoch", ThemeManager._theme_epoch)
+                        obj.setProperty("_theme_win_mode", ThemeManager._current_mode)
             elif etype == QEvent.Type.StyleChange:
                 if isinstance(obj, QWidget):
                     ThemeManager.refresh_widget_style(obj, recursive=False)
@@ -41,160 +59,176 @@ class ThemeManager:
     DARK = "dark"
 
     _current_mode: str = "light"
+    _theme_epoch: int = 0
     _event_filter: _ThemeEventFilter = None
     _filter_installed: bool = False
     _bulk: bool = False
     _refreshing_ids: set = set()
     _adapt_cache: dict = {}
 
-    # ── 暗色模式下的颜色映射表 ──
+    # ── 暗色模式下的颜色映射表 (Obsidian Slate) ──
     _BG_MAP_DARK = {
-        "white": "#242429",
-        "#ffffff": "#242429",
-        "#fff": "#242429",
-        "#fffdf9": "#242429",
-        "#fff8f0": "#202025",
-        "#fafafa": "#202025",
-        "#f9fafb": "#202025",
-        "#f8fafc": "#202025",
-        "#f5f5f5": "#202025",
-        "#f1f5f9": "#27272a",
-        "#f5ebe6": "#18181b",
-        "#faf6f0": "#18181b",
-        "#ede0d4": "#27272a",
-        "#e6ccb2": "#323238",
-        "#efebe9": "#27272a",
-        "#f3f4f6": "#27272a",
-        "#d7ccc8": "#3f3f46",
-        "#e0d7d3": "#3f3f46",
-        "#b0bec5": "#3f3f46",
-        "#cbd5e1": "#3f3f46",
-        "#e2e8f0": "#3f3f46",
-        "#e5e7eb": "#3f3f46",
-        "#bcaaa4": "#52525b",
-        "#90a4ae": "#52525b",
-        "#ffe0b2": "#3f3222",
-        "#fff8e1": "#3f3222",
-        "#fff3e0": "#3f3222",
-        "#fef3c7": "#3f3222",
-        "#fef9c3": "#3b2f14",
-        "#ffecb3": "#3b2f14",
-        "#fed7aa": "#3b2f14",
-        "#ffedd5": "#3b2f14",
-        "#ecfdf5": "#143326",
-        "#f0fdf4": "#143326",
-        "#dcfce7": "#143326",
-        "#d1fae5": "#143326",
-        "#d4edda": "#143326",
-        "#c8e6c9": "#143326",
-        "#fee2e2": "#3b1818",
-        "#fef2f2": "#3b1818",
-        "#ffcdd2": "#3b1818",
-        "#e0e7ff": "#1e2540",
-        "#dbeafe": "#172554",
-        "#eff6ff": "#172554",
-        "#e0f2fe": "#172554",
-        "#e3f2fd": "#172554",
+        "white": "#151926",
+        "#ffffff": "#151926",
+        "#fff": "#151926",
+        "#fffdf9": "#151926",
+        "#fff8f0": "#10131E",
+        "#fafafa": "#10131E",
+        "#f9fafb": "#10131E",
+        "#f8fafc": "#10131E",
+        "#f8f9fa": "#10131E",
+        "#f6f7f9": "#0A0C12",
+        "#f5f5f5": "#10131E",
+        "#f1f5f9": "#1B2032",
+        "#f1f3f6": "#0D1018",
+        "#f5ebe6": "#0A0C12",
+        "#faf6f0": "#0A0C12",
+        "#ede0d4": "#1B2032",
+        "#e6ccb2": "#252B3F",
+        "#efebe9": "#1B2032",
+        "#f3f4f6": "#1B2032",
+        "#d7ccc8": "#262D42",
+        "#e0d7d3": "#262D42",
+        "#b0bec5": "#262D42",
+        "#cbd5e1": "#262D42",
+        "#e2e8f0": "#262D42",
+        "#e5e7eb": "#262D42",
+        "#bcaaa4": "#333D57",
+        "#90a4ae": "#333D57",
+        "#ffe0b2": "#2E2412",
+        "#fff8e1": "#2E2412",
+        "#fff3e0": "#2E2412",
+        "#fef3c7": "#2E2412",
+        "#fef9c3": "#362B14",
+        "#ffecb3": "#362B14",
+        "#fed7aa": "#362B14",
+        "#ffedd5": "#362B14",
+        "#ecfdf5": "#102A22",
+        "#f0fdf4": "#102A22",
+        "#dcfce7": "#102A22",
+        "#d1fae5": "#102A22",
+        "#d4edda": "#102A22",
+        "#c8e6c9": "#102A22",
+        "#fee2e2": "#31161C",
+        "#fecaca": "#3E1B22",
+        "#fef2f2": "#31161C",
+        "#ffcdd2": "#31161C",
+        "#e0e7ff": "#1A2142",
+        "#eef2ff": "#1A2142",
+        "#dbeafe": "#152342",
+        "#eff6ff": "#152342",
+        "#e0f2fe": "#12293D",
+        "#e3f2fd": "#152342",
     }
 
     _BORDER_MAP_DARK = {
-        "#d7ccc8": "#3f3f46",
-        "#e6ccb2": "#3f3f46",
-        "#d4a373": "#52525b",
-        "#e0d7d3": "#3f3f46",
-        "#efebe9": "#323238",
-        "#cfd8dc": "#3f3f46",
-        "#cbd5e1": "#3f3f46",
-        "#e2e8f0": "#3f3f46",
-        "#e5e7eb": "#3f3f46",
-        "#d1d5db": "#3f3f46",
-        "#f3f4f6": "#323238",
-        "#f5f5f5": "#323238",
-        "#bcaaa4": "#52525b",
-        "#93c5fd": "#2563eb",
-        "#bfdbfe": "#1d4ed8",
-        "#a7f3d0": "#059669",
-        "#fcd34d": "#d97706",
+        "#d7ccc8": "#262D42",
+        "#e6ccb2": "#262D42",
+        "#d4a373": "#333D57",
+        "#e0d7d3": "#262D42",
+        "#efebe9": "#1E2436",
+        "#cfd8dc": "#262D42",
+        "#cbd5e1": "#262D42",
+        "#dde1e8": "#262D42",
+        "#eaecef": "#1E2436",
+        "#e2e8f0": "#262D42",
+        "#e5e7eb": "#262D42",
+        "#d1d5db": "#262D42",
+        "#f3f4f6": "#1E2436",
+        "#f5f5f5": "#1E2436",
+        "#bcaaa4": "#333D57",
+        "#93c5fd": "#3B82F6",
+        "#bfdbfe": "#2563EB",
+        "#c7d2fe": "#4F46E5",
+        "#a7f3d0": "#10B981",
+        "#fcd34d": "#F59E0B",
     }
 
     _FG_MAP_DARK = {
-        "#5d4037": "#f4f4f5",
-        "#5c3d2e": "#f4f4f5",
-        "#3e2723": "#f4f4f5",
-        "#1f2937": "#f4f4f5",
-        "#1e293b": "#f4f4f5",
-        "#334155": "#f4f4f5",
-        "#374151": "#f4f4f5",
-        "#37474f": "#f4f4f5",
-        "#111827": "#f4f4f5",
-        "#333333": "#f4f4f5",
-        "#333": "#f4f4f5",
-        "#000000": "#f4f4f5",
-        "black": "#f4f4f5",
-        "#795548": "#a1a1aa",
-        "#8d6e63": "#a1a1aa",
-        "#7f4f24": "#fde68a",
-        "#78350f": "#fde68a",
-        "#475569": "#d4d4d8",
-        "#4b5563": "#a1a1aa",
-        "#6b7280": "#a1a1aa",
-        "#64748b": "#a1a1aa",
-        "#a1887f": "#a1a1aa",
-        "#9ca3af": "#a1a1aa",
-        "#155724": "#6ee7b7",
-        "#15803d": "#4ade80",
-        "#1b5e20": "#4ade80",
-        "#047857": "#34d399",
-        "#065f46": "#6ee7b7",
-        "#0f766e": "#2dd4bf",
-        "#059669": "#34d399",
-        "#2e7d32": "#4ade80",
-        "#0284c7": "#38bdf8",
-        "#0369a1": "#38bdf8",
-        "#0e7490": "#22d3ee",
-        "#1e3a8a": "#93c5fd",
-        "#1e40af": "#93c5fd",
-        "#2563eb": "#60a5fa",
-        "#d97706": "#fbbf24",
-        "#b45309": "#fbbf24",
-        "#f57f17": "#fbbf24",
-        "#e65100": "#fb923c",
-        "#9a3412": "#fb923c",
-        "#dc2626": "#f87171",
-        "#c62828": "#f87171",
-        "#991b1b": "#f87171",
-        "#b71c1c": "#f87171",
-        "#4338ca": "#818cf8",
+        "#5d4037": "#F3F5FA",
+        "#5c3d2e": "#F3F5FA",
+        "#3e2723": "#F3F5FA",
+        "#1f2937": "#F3F5FA",
+        "#1e293b": "#F3F5FA",
+        "#334155": "#F3F5FA",
+        "#374151": "#F3F5FA",
+        "#37474f": "#F3F5FA",
+        "#111827": "#F3F5FA",
+        "#333333": "#F3F5FA",
+        "#333": "#F3F5FA",
+        "#000000": "#F3F5FA",
+        "black": "#F3F5FA",
+        "#795548": "#9BA4B8",
+        "#8d6e63": "#9BA4B8",
+        "#7f4f24": "#FDE68A",
+        "#78350f": "#FDE68A",
+        "#475569": "#CBD5E1",
+        "#4b5563": "#9BA4B8",
+        "#6b7280": "#9BA4B8",
+        "#64748b": "#9BA4B8",
+        "#a1887f": "#9BA4B8",
+        "#9ca3af": "#9BA4B8",
+        "#8c95a6": "#667085",
+        "#155724": "#6EE7B7",
+        "#15803d": "#4ADE80",
+        "#1b5e20": "#4ADE80",
+        "#047857": "#34D399",
+        "#065f46": "#6EE7B7",
+        "#0f766e": "#2DD4BF",
+        "#059669": "#34D399",
+        "#2e7d32": "#4ADE80",
+        "#0284c7": "#38BDF8",
+        "#0369a1": "#38BDF8",
+        "#0e7490": "#22D3EE",
+        "#1e3a8a": "#93C5FD",
+        "#1e40af": "#93C5FD",
+        "#2563eb": "#60A5FA",
+        "#312e81": "#C7D2FE",
+        "#d97706": "#FBBF24",
+        "#b45309": "#FBBF24",
+        "#f57f17": "#FBBF24",
+        "#e65100": "#FB923C",
+        "#9a3412": "#FB923C",
+        "#dc2626": "#F87171",
+        "#c62828": "#F87171",
+        "#b91c1c": "#F87171",
+        "#991b1b": "#F87171",
+        "#b71c1c": "#F87171",
+        "#4338ca": "#818CF8",
+        "#4f46e5": "#818CF8",
     }
 
     # ── 列表/表格单元格背景色在暗色模式下的高对比映射 (dark_bg, dark_fg) ──
     _ITEM_BG_DARK_PAIR = {
-        "#dcfce7": ("#143326", "#6EE7B7"),
-        "#d1fae5": ("#143326", "#6EE7B7"),
-        "#d4edda": ("#143326", "#6EE7B7"),
-        "#ecfdf5": ("#143326", "#6EE7B7"),
-        "#f0fdf4": ("#143326", "#6EE7B7"),
-        "#c8e6c9": ("#143326", "#6EE7B7"),
-        "#fee2e2": ("#3B1818", "#FCA5A5"),
-        "#fef2f2": ("#3B1818", "#FCA5A5"),
-        "#ffcdd2": ("#3B1818", "#FCA5A5"),
-        "#fef3c7": ("#3B2F14", "#FDE68A"),
-        "#fef9c3": ("#3B2F14", "#FDE68A"),
-        "#fff8e1": ("#3B2F14", "#FDE68A"),
-        "#ffe0b2": ("#3B2F14", "#FDE68A"),
-        "#fff3e0": ("#3B2F14", "#FDE68A"),
-        "#ffecb3": ("#3B2F14", "#FDE68A"),
-        "#dbeafe": ("#172554", "#93C5FD"),
-        "#eff6ff": ("#172554", "#93C5FD"),
-        "#e0f2fe": ("#172554", "#93C5FD"),
-        "#e3f2fd": ("#172554", "#93C5FD"),
-        "#e0e7ff": ("#1E2540", "#A5B4FC"),
-        "#f3f4f6": ("#27272A", "#D4D4D8"),
-        "#f5f5f5": ("#27272A", "#D4D4D8"),
-        "#f8fafc": ("#27272A", "#F4F4F5"),
-        "#f1f5f9": ("#27272A", "#F4F4F5"),
-        "#ffffff": ("#242429", "#F4F4F5"),
-        "white": ("#242429", "#F4F4F5"),
+        "#a7f3d0": ("#14533C", "#A7F3D0"),
+        "#bbf7d0": ("#14533C", "#A7F3D0"),
+        "#dcfce7": ("#14533C", "#A7F3D0"),
+        "#d1fae5": ("#102A22", "#6EE7B7"),
+        "#d4edda": ("#102A22", "#6EE7B7"),
+        "#ecfdf5": ("#102A22", "#6EE7B7"),
+        "#f0fdf4": ("#102A22", "#6EE7B7"),
+        "#c8e6c9": ("#102A22", "#6EE7B7"),
+        "#fee2e2": ("#31161C", "#FCA5A5"),
+        "#fef2f2": ("#31161C", "#FCA5A5"),
+        "#ffcdd2": ("#31161C", "#FCA5A5"),
+        "#fef3c7": ("#2E2412", "#FDE68A"),
+        "#fef9c3": ("#2E2412", "#FDE68A"),
+        "#fff8e1": ("#2E2412", "#FDE68A"),
+        "#ffe0b2": ("#2E2412", "#FDE68A"),
+        "#fff3e0": ("#2E2412", "#FDE68A"),
+        "#ffecb3": ("#2E2412", "#FDE68A"),
+        "#dbeafe": ("#152342", "#93C5FD"),
+        "#eff6ff": ("#152342", "#93C5FD"),
+        "#e0f2fe": ("#12293D", "#67E8F9"),
+        "#e3f2fd": ("#152342", "#93C5FD"),
+        "#e0e7ff": ("#1A2142", "#C7D2FE"),
+        "#eef2ff": ("#1A2142", "#C7D2FE"),
+        "#f3f4f6": ("#1B2032", "#CBD5E1"),
+        "#f5f5f5": ("#1B2032", "#CBD5E1"),
+        "#f8fafc": ("#151926", "#F3F5FA"),
+        "#f1f5f9": ("#1B2032", "#F3F5FA"),
+        "#ffffff": ("#151926", "#F3F5FA"),
+        "white": ("#151926", "#F3F5FA"),
     }
 
     @classmethod
@@ -207,42 +241,44 @@ class ThemeManager:
 
     @classmethod
     def build_palette(cls, mode: str) -> QPalette:
-        """构建完整 QPalette，彻底阻止 Windows 11 深色系统主题篡改文字颜色。"""
+        """构建完整 QPalette，由 Design Tokens 驱动，彻底阻止系统主题篡改文字颜色。"""
+        norm = normalize_theme_mode(mode)
+        t = get_tokens(norm)
         palette = QPalette()
-        if mode == cls.DARK:
-            c_window = QColor("#18181B")
-            c_window_text = QColor("#F4F4F5")
-            c_base = QColor("#242429")
-            c_alt_base = QColor("#1E1E24")
-            c_text = QColor("#F4F4F5")
-            c_button = QColor("#2E2E36")
-            c_button_text = QColor("#F4F4F5")
+        if norm == cls.DARK:
+            c_window = QColor(t["bg_canvas"])
+            c_window_text = QColor(t["text_primary"])
+            c_base = QColor(t["bg_card"])
+            c_alt_base = QColor(t["bg_surface"])
+            c_text = QColor(t["text_primary"])
+            c_button = QColor(t["bg_card_elevated"])
+            c_button_text = QColor(t["text_primary"])
             c_bright_text = QColor("#FFFFFF")
-            c_highlight = QColor("#3F3222")
-            c_highlight_text = QColor("#FDE68A")
-            c_tooltip_base = QColor("#27272A")
-            c_tooltip_text = QColor("#F4F4F5")
-            c_placeholder = QColor("#71717A")
-            c_disabled_text = QColor("#71717A")
-            c_disabled_btn = QColor("#27272A")
-            c_link = QColor("#38BDF8")
+            c_highlight = QColor(t["accent_primary"])
+            c_highlight_text = QColor("#FFFFFF")
+            c_tooltip_base = QColor(t["bg_card_elevated"])
+            c_tooltip_text = QColor(t["text_primary"])
+            c_placeholder = QColor(t["text_muted"])
+            c_disabled_text = QColor(t["text_muted"])
+            c_disabled_btn = QColor(t["bg_surface"])
+            c_link = QColor(t["status_info"])
         else:
-            c_window = QColor("#F5EBE6")
-            c_window_text = QColor("#3E2723")
-            c_base = QColor("#FFFFFF")
-            c_alt_base = QColor("#FAF6F0")
-            c_text = QColor("#3E2723")
-            c_button = QColor("#EFEBE9")
-            c_button_text = QColor("#3E2723")
+            c_window = QColor(t["bg_canvas"])
+            c_window_text = QColor(t["text_primary"])
+            c_base = QColor(t["bg_card"])
+            c_alt_base = QColor(t["bg_surface"])
+            c_text = QColor(t["text_primary"])
+            c_button = QColor(t["bg_card"])
+            c_button_text = QColor(t["text_primary"])
             c_bright_text = QColor("#FFFFFF")
-            c_highlight = QColor("#FFE0B2")
-            c_highlight_text = QColor("#3E2723")
-            c_tooltip_base = QColor("#FFF8E1")
-            c_tooltip_text = QColor("#3E2723")
-            c_placeholder = QColor("#9E9E9E")
-            c_disabled_text = QColor("#A1887F")
-            c_disabled_btn = QColor("#D7CCC8")
-            c_link = QColor("#0284C7")
+            c_highlight = QColor(t["accent_ai_soft"])
+            c_highlight_text = QColor(t["accent_ai_fg"])
+            c_tooltip_base = QColor("#181C25")
+            c_tooltip_text = QColor("#FFFFFF")
+            c_placeholder = QColor(t["text_muted"])
+            c_disabled_text = QColor(t["text_muted"])
+            c_disabled_btn = QColor(t["bg_sidebar"])
+            c_link = QColor(t["accent_primary"])
 
         for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
             palette.setColor(group, QPalette.ColorRole.Window, c_window)
@@ -275,378 +311,283 @@ class ThemeManager:
 
     @classmethod
     def get_global_stylesheet(cls, mode: str) -> str:
-        """返回全局兜底 QSS，显式声明所有控件的背景色与文字色。"""
-        if mode == cls.DARK:
-            return """
-                QMainWindow, QDialog {
-                    background-color: #18181B;
-                    color: #F4F4F5;
-                    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-                }
-                QWidget {
-                    color: #F4F4F5;
-                    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-                }
-                QScrollArea, QScrollArea > QWidget > QWidget {
-                    background-color: #18181B;
-                    color: #F4F4F5;
-                }
-                QGroupBox {
-                    background-color: #202025;
-                    color: #F4F4F5;
-                    border: 1px solid #3F3F46;
-                    border-radius: 6px;
-                    margin-top: 10px;
-                    padding-top: 14px;
-                    font-weight: bold;
-                }
-                QGroupBox::title {
-                    subcontrol-origin: margin;
-                    subcontrol-position: top left;
-                    padding: 0 6px;
-                    color: #F4F4F5;
-                }
-                QLabel {
-                    color: #F4F4F5;
-                    background-color: transparent;
-                }
-                QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {
-                    background-color: #242429;
-                    color: #F4F4F5;
-                    border: 1px solid #3F3F46;
-                    border-radius: 4px;
-                    padding: 4px 8px;
-                    selection-background-color: #3F3222;
-                    selection-color: #FDE68A;
-                }
-                QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-                    border: 1px solid #E0A96D;
-                }
-                QComboBox {
-                    combobox-popup: 0;
-                    background-color: #242429;
-                    color: #F4F4F5;
-                    border: 1px solid #3F3F46;
-                    border-radius: 4px;
-                    padding: 4px 8px;
-                }
-                QComboBox:hover {
-                    border: 1px solid #E0A96D;
-                }
-                QComboBox:disabled {
-                    background-color: #1E1E24;
-                    color: #71717A;
-                }
-                QComboBox QAbstractItemView {
-                    background-color: #242429;
-                    color: #F4F4F5;
-                    border: 1px solid #3F3F46;
-                    selection-background-color: #3F3222;
-                    selection-color: #FDE68A;
-                    outline: none;
-                }
-                QComboBox QAbstractItemView::item {
-                    color: #F4F4F5;
-                    background-color: #242429;
-                    padding: 4px 8px;
-                }
-                QComboBox QAbstractItemView::item:selected,
-                QComboBox QAbstractItemView::item:hover {
-                    background-color: #3F3222;
-                    color: #FDE68A;
-                }
-                QTableWidget, QTableView {
-                    background-color: #242429;
-                    alternate-background-color: #1E1E24;
-                    color: #F4F4F5;
-                    border: 1px solid #3F3F46;
-                    gridline-color: #323238;
-                    selection-background-color: #3F3222;
-                    selection-color: #FDE68A;
-                    border-radius: 4px;
-                }
-                QTableWidget::item, QTableView::item {
-                    color: #F4F4F5;
-                }
-                QTableWidget::item:selected, QTableView::item:selected {
-                    background-color: #3F3222;
-                    color: #FDE68A;
-                }
-                QTableWidget QLineEdit, QTableView QLineEdit {
-                    background-color: #18181B;
-                    color: #F4F4F5;
-                    border: 1px solid #E0A96D;
-                }
-                QHeaderView::section {
-                    background-color: #27272A;
-                    color: #F4F4F5;
-                    padding: 5px;
-                    font-weight: bold;
-                    border: 1px solid #3F3F46;
-                }
-                QTableCornerButton::section {
-                    background-color: #27272A;
-                    border: 1px solid #3F3F46;
-                }
-                QListWidget, QListView {
-                    background-color: #242429;
-                    color: #F4F4F5;
-                    border: 1px solid #3F3F46;
-                    border-radius: 4px;
-                }
-                QListWidget::item {
-                    color: #F4F4F5;
-                }
-                QListWidget::item:hover {
-                    background-color: #2E2E36;
-                    color: #F4F4F5;
-                }
-                QListWidget::item:selected {
-                    background-color: #3F3222;
-                    color: #FDE68A;
-                    font-weight: bold;
-                }
-                QTabWidget::pane {
-                    border: 1px solid #3F3F46;
-                    background-color: #18181B;
-                    border-radius: 4px;
-                }
-                QTabBar::tab {
-                    background-color: #27272A;
-                    color: #A1A1AA;
-                    padding: 8px 16px;
-                    font-weight: bold;
-                    border: 1px solid #3F3F46;
-                    border-bottom: none;
-                    border-top-left-radius: 6px;
-                    border-top-right-radius: 6px;
-                    margin-right: 2px;
-                }
-                QTabBar::tab:selected {
-                    background-color: #18181B;
-                    color: #F4F4F5;
-                    border-bottom: 2px solid #E0A96D;
-                }
-                QTabBar::tab:hover {
-                    background-color: #3F3222;
-                    color: #FDE68A;
-                }
-                QCheckBox {
-                    color: #F4F4F5;
-                    spacing: 6px;
-                }
-                QMenu {
-                    background-color: #242429;
-                    color: #F4F4F5;
-                    border: 1px solid #3F3F46;
-                    border-radius: 4px;
-                    padding: 4px;
-                }
-                QMenu::item {
-                    padding: 6px 20px 6px 10px;
-                    color: #F4F4F5;
-                }
-                QMenu::item:selected {
-                    background-color: #3F3222;
-                    color: #FDE68A;
-                    border-radius: 3px;
-                }
-                QToolTip {
-                    background-color: #27272A;
-                    color: #F4F4F5;
-                    border: 1px solid #E0A96D;
-                    padding: 4px 6px;
-                }
-                QMessageBox, QInputDialog {
-                    background-color: #18181B;
-                    color: #F4F4F5;
-                }
-                QMessageBox QLabel, QInputDialog QLabel {
-                    color: #F4F4F5;
-                }
-                QPushButton {
-                    background-color: #E0A96D;
-                    color: white;
-                    border: none;
-                    border-radius: 4px;
-                    padding: 6px 14px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    background-color: #D2904C;
-                }
-                QPushButton:pressed {
-                    background-color: #B87635;
-                }
-                QPushButton:disabled {
-                    background-color: #2E2E36;
-                    color: #71717A;
-                }
-            """
-        else:
-            return """
-                QMainWindow, QDialog {
-                    background-color: #F5EBE6;
-                    color: #3E2723;
-                    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-                }
-                QWidget {
-                    color: #3E2723;
-                    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-                }
-                QScrollArea, QScrollArea > QWidget > QWidget {
-                    background-color: #FAF6F0;
-                    color: #3E2723;
-                }
-                QGroupBox {
-                    background-color: #FFFFFF;
-                    color: #5D4037;
-                    border: 1px solid #D7CCC8;
-                    border-radius: 6px;
-                    margin-top: 10px;
-                    padding-top: 14px;
-                    font-weight: bold;
-                }
-                QGroupBox::title {
-                    subcontrol-origin: margin;
-                    subcontrol-position: top left;
-                    padding: 0 6px;
-                    color: #5D4037;
-                }
-                QLabel {
-                    color: #5D4037;
-                    background-color: transparent;
-                }
-                QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {
-                    background-color: #FFFFFF;
-                    color: #3E2723;
-                    border: 1px solid #D7CCC8;
-                    border-radius: 4px;
-                    padding: 4px 8px;
-                    selection-background-color: #FFE0B2;
-                    selection-color: #3E2723;
-                }
-                QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-                    border: 1px solid #E0A96D;
-                }
-                QComboBox {
-                    combobox-popup: 0;
-                    background-color: #FFFFFF;
-                    color: #3E2723;
-                    border: 1px solid #D7CCC8;
-                    border-radius: 4px;
-                    padding: 4px 8px;
-                }
-                QComboBox:hover {
-                    border: 1px solid #E0A96D;
-                }
-                QComboBox:disabled {
-                    background-color: #F5F5F5;
-                    color: #A1887F;
-                }
-                QComboBox QAbstractItemView {
-                    background-color: #FFFFFF;
-                    color: #3E2723;
-                    border: 1px solid #D7CCC8;
-                    selection-background-color: #FFE0B2;
-                    selection-color: #3E2723;
-                    outline: none;
-                }
-                QComboBox QAbstractItemView::item {
-                    color: #3E2723;
-                    background-color: #FFFFFF;
-                    padding: 4px 8px;
-                }
-                QComboBox QAbstractItemView::item:selected,
-                QComboBox QAbstractItemView::item:hover {
-                    background-color: #FFE0B2;
-                    color: #3E2723;
-                }
-                QTableWidget, QTableView {
-                    background-color: #FFFFFF;
-                    alternate-background-color: #FAF6F0;
-                    color: #3E2723;
-                    border: 1px solid #D7CCC8;
-                    gridline-color: #EFEBE9;
-                    selection-background-color: #FFE0B2;
-                    selection-color: #3E2723;
-                    border-radius: 4px;
-                }
-                QTableWidget::item, QTableView::item {
-                    color: #3E2723;
-                }
-                QTableWidget::item:selected, QTableView::item:selected {
-                    background-color: #FFE0B2;
-                    color: #3E2723;
-                }
-                QTableWidget QLineEdit, QTableView QLineEdit {
-                    background-color: #FFFFFF;
-                    color: #3E2723;
-                    border: 1px solid #E0A96D;
-                }
-                QHeaderView::section {
-                    background-color: #D7CCC8;
-                    color: #5D4037;
-                    padding: 5px;
-                    font-weight: bold;
-                    border: 1px solid #EFEBE9;
-                }
-                QTableCornerButton::section {
-                    background-color: #D7CCC8;
-                    border: 1px solid #EFEBE9;
-                }
-                QListWidget, QListView {
-                    background-color: #FFFFFF;
-                    color: #3E2723;
-                    border: 1px solid #D7CCC8;
-                    border-radius: 4px;
-                }
-                QListWidget::item {
-                    color: #3E2723;
-                }
-                QListWidget::item:hover {
-                    background-color: #F5F5F5;
-                    color: #3E2723;
-                }
-                QListWidget::item:selected {
-                    background-color: #FFE0B2;
-                    color: #3E2723;
-                    font-weight: bold;
-                }
-                QCheckBox {
-                    color: #5D4037;
-                    spacing: 6px;
-                }
-                QMenu {
-                    background-color: #FFFFFF;
-                    color: #3E2723;
-                    border: 1px solid #D7CCC8;
-                    border-radius: 4px;
-                    padding: 4px;
-                }
-                QMenu::item {
-                    padding: 6px 20px 6px 10px;
-                    color: #3E2723;
-                }
-                QMenu::item:selected {
-                    background-color: #FFE0B2;
-                    color: #3E2723;
-                    border-radius: 3px;
-                }
-                QToolTip {
-                    background-color: #FFF8E1;
-                    color: #3E2723;
-                    border: 1px solid #E0A96D;
-                    padding: 4px 6px;
-                }
-                QMessageBox, QInputDialog {
-                    background-color: #FAF6F0;
-                    color: #3E2723;
-                }
-                QMessageBox QLabel, QInputDialog QLabel {
-                    color: #3E2723;
-                }
-            """
+        """返回基于 Design Tokens 的全局 QSS，含 Dark/Light 语义组件样式。"""
+        norm = normalize_theme_mode(mode)
+        t = get_tokens(norm)
+        sel_bg = t["accent_primary_soft"]
+        sel_fg = t["text_primary"]
+        sb_handle = "rgba(255, 255, 255, 0.16)" if norm == cls.DARK else "rgba(15, 23, 42, 0.18)"
+        sb_handle_hover = "rgba(255, 255, 255, 0.28)" if norm == cls.DARK else "rgba(15, 23, 42, 0.32)"
+        tt_bg = t["bg_card_elevated"] if norm == cls.DARK else "#181C25"
+        tt_fg = t["text_primary"] if norm == cls.DARK else "#FFFFFF"
+        tt_border = t["border_strong"] if norm == cls.DARK else "#181C25"
+
+        base_qss = f"""
+            QMainWindow, QDialog {{
+                background-color: {t["bg_canvas"]};
+                color: {t["text_primary"]};
+                font-family: {TYPOGRAPHY["font_sans"]};
+            }}
+            QWidget {{
+                color: {t["text_primary"]};
+                font-family: {TYPOGRAPHY["font_sans"]};
+            }}
+            QScrollArea, QScrollArea > QWidget > QWidget {{
+                background-color: transparent;
+                color: {t["text_primary"]};
+            }}
+            QGroupBox {{
+                background-color: {t["bg_card"]};
+                color: {t["text_primary"]};
+                border: 1px solid {t["border_default"]};
+                border-radius: {RADII["lg"]}px;
+                margin-top: 12px;
+                padding: 16px 12px 12px 12px;
+                font-weight: 600;
+            }}
+            QGroupBox::title {{
+                subcontrol-origin: margin;
+                subcontrol-position: top left;
+                left: 12px;
+                padding: 0 6px;
+                color: {t["text_secondary"]};
+                font-size: {TYPOGRAPHY["sm"]}px;
+                font-weight: 600;
+            }}
+            QLabel {{
+                color: {t["text_primary"]};
+                background-color: transparent;
+            }}
+            QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {{
+                background-color: {t["bg_input"]};
+                color: {t["text_primary"]};
+                border: 1px solid {t["border_default"]};
+                border-radius: {RADII["sm"]}px;
+                padding: 5px 8px;
+                selection-background-color: {sel_bg};
+                selection-color: {sel_fg};
+            }}
+            QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+                border: 1px solid {t["border_focus"]};
+            }}
+            QComboBox {{
+                combobox-popup: 0;
+                background-color: {t["bg_input"]};
+                color: {t["text_primary"]};
+                border: 1px solid {t["border_default"]};
+                border-radius: {RADII["sm"]}px;
+                padding: 5px 8px;
+            }}
+            QComboBox:hover {{
+                border: 1px solid {t["border_strong"]};
+            }}
+            QComboBox:focus {{
+                border: 1px solid {t["border_focus"]};
+            }}
+            QComboBox:disabled {{
+                background-color: {t["bg_surface"]};
+                color: {t["text_muted"]};
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {t["bg_card_elevated"]};
+                color: {t["text_primary"]};
+                border: 1px solid {t["border_default"]};
+                selection-background-color: {sel_bg};
+                selection-color: {sel_fg};
+                outline: none;
+            }}
+            QComboBox QAbstractItemView::item {{
+                color: {t["text_primary"]};
+                background-color: {t["bg_card_elevated"]};
+                padding: 5px 8px;
+            }}
+            QComboBox QAbstractItemView::item:selected,
+            QComboBox QAbstractItemView::item:hover {{
+                background-color: {sel_bg};
+                color: {sel_fg};
+            }}
+            QTableWidget, QTableView {{
+                background-color: {t["bg_card"]};
+                alternate-background-color: {t["bg_surface"]};
+                color: {t["text_primary"]};
+                border: 1px solid {t["border_default"]};
+                gridline-color: {t["border_subtle"]};
+                selection-background-color: {sel_bg};
+                selection-color: {sel_fg};
+                border-radius: {RADII["md"]}px;
+            }}
+            QTableWidget::item, QTableView::item {{
+                color: {t["text_primary"]};
+            }}
+            QTableWidget::item:selected, QTableView::item:selected {{
+                background-color: {sel_bg};
+                color: {sel_fg};
+            }}
+            QTableWidget QLineEdit, QTableView QLineEdit {{
+                background-color: {t["bg_input"]};
+                color: {t["text_primary"]};
+                border: 1px solid {t["border_focus"]};
+            }}
+            QHeaderView::section {{
+                background-color: {t["bg_surface"]};
+                color: {t["text_secondary"]};
+                padding: 6px 8px;
+                font-size: {TYPOGRAPHY["sm"]}px;
+                font-weight: 600;
+                border: none;
+                border-bottom: 1px solid {t["border_default"]};
+                border-right: 1px solid {t["border_subtle"]};
+            }}
+            QTableCornerButton::section {{
+                background-color: {t["bg_surface"]};
+                border: none;
+                border-bottom: 1px solid {t["border_default"]};
+            }}
+            QListWidget, QListView {{
+                background-color: {t["bg_card"]};
+                color: {t["text_primary"]};
+                border: 1px solid {t["border_default"]};
+                border-radius: {RADII["md"]}px;
+            }}
+            QListWidget::item {{
+                color: {t["text_primary"]};
+            }}
+            QListWidget::item:hover {{
+                background-color: {t["bg_hover"]};
+                color: {t["text_primary"]};
+            }}
+            QListWidget::item:selected {{
+                background-color: {sel_bg};
+                color: {sel_fg};
+                font-weight: 600;
+            }}
+            QTabWidget::pane {{
+                border: 1px solid {t["border_default"]};
+                background-color: {t["bg_surface"]};
+                border-radius: {RADII["md"]}px;
+            }}
+            QTabBar::tab {{
+                background-color: {t["bg_sidebar"]};
+                color: {t["text_secondary"]};
+                padding: 6px 14px;
+                font-size: {TYPOGRAPHY["sm"]}px;
+                font-weight: 600;
+                border: 1px solid {t["border_subtle"]};
+                border-bottom: none;
+                border-top-left-radius: {RADII["sm"]}px;
+                border-top-right-radius: {RADII["sm"]}px;
+                margin-right: 3px;
+            }}
+            QTabBar::tab:selected {{
+                background-color: {t["bg_card"]};
+                color: {t["text_primary"]};
+                border-color: {t["border_default"]};
+                border-bottom: 2px solid {t["accent_primary"]};
+            }}
+            QTabBar::tab:hover {{
+                background-color: {t["bg_hover"]};
+                color: {t["text_primary"]};
+            }}
+            QCheckBox, QRadioButton {{
+                color: {t["text_primary"]};
+                spacing: 6px;
+            }}
+            QMenu {{
+                background-color: {t["bg_card_elevated"]};
+                color: {t["text_primary"]};
+                border: 1px solid {t["border_default"]};
+                border-radius: {RADII["md"]}px;
+                padding: 4px;
+            }}
+            QMenu::item {{
+                padding: 6px 20px 6px 12px;
+                color: {t["text_primary"]};
+                border-radius: {RADII["xs"]}px;
+            }}
+            QMenu::item:selected {{
+                background-color: {sel_bg};
+                color: {sel_fg};
+            }}
+            QMenu::separator {{
+                height: 1px;
+                background: {t["border_subtle"]};
+                margin: 4px 8px;
+            }}
+            QToolTip {{
+                background-color: {tt_bg};
+                color: {tt_fg};
+                border: 1px solid {tt_border};
+                border-radius: {RADII["sm"]}px;
+                padding: 4px 8px;
+            }}
+            QMessageBox, QInputDialog {{
+                background-color: {t["bg_card"]};
+                color: {t["text_primary"]};
+            }}
+            QMessageBox QLabel, QInputDialog QLabel {{
+                color: {t["text_primary"]};
+            }}
+            QSplitter::handle {{
+                background-color: {t["border_subtle"]};
+            }}
+            QSplitter::handle:hover {{
+                background-color: {t["accent_primary"]};
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 2px 1px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {sb_handle};
+                min-height: 24px;
+                border-radius: 4px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background: {sb_handle_hover};
+            }}
+            QScrollBar:horizontal {{
+                background: transparent;
+                height: 8px;
+                margin: 1px 2px;
+            }}
+            QScrollBar::handle:horizontal {{
+                background: {sb_handle};
+                min-width: 24px;
+                border-radius: 4px;
+            }}
+            QScrollBar::handle:horizontal:hover {{
+                background: {sb_handle_hover};
+            }}
+            QScrollBar::add-line, QScrollBar::sub-line {{
+                width: 0px;
+                height: 0px;
+            }}
+            QScrollBar::add-page, QScrollBar::sub-page {{
+                background: transparent;
+            }}
+            QPushButton {{
+                background-color: {t["bg_card"]};
+                color: {t["text_primary"]};
+                border: 1px solid {t["border_default"]};
+                border-radius: {RADII["md"]}px;
+                padding: 6px 14px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                background-color: {t["bg_hover"]};
+                border-color: {t["border_strong"]};
+            }}
+            QPushButton:pressed {{
+                background-color: {t["bg_active"]};
+            }}
+            QPushButton:disabled {{
+                background-color: {t["bg_surface"]};
+                color: {t["text_muted"]};
+                border-color: {t["border_subtle"]};
+            }}
+        """
+        return base_qss + "\n" + build_component_qss(norm)
 
     @classmethod
     def adapt_qss(cls, orig_qss: str, mode: str) -> str:
@@ -670,25 +611,28 @@ class ThemeManager:
 
     @classmethod
     def _adapt_qss_uncached(cls, orig_qss: str, mode: str) -> str:
+        if "/* FlowCue Tokenized */" in orig_qss:
+            return orig_qss
+
         if mode == cls.LIGHT:
             prefix_light = []
             suffix_light = []
             if "QTableWidget" in orig_qss:
-                prefix_light.append("QTableWidget, QTableWidget::item { color: #3E2723; }\n")
+                prefix_light.append("QTableWidget, QTableWidget::item { color: #111827; }\n")
                 suffix_light.append(
-                    "\nQTableWidget QLineEdit { background-color: #FFFFFF; color: #3E2723; }"
+                    "\nQTableWidget QLineEdit { background-color: #FFFFFF; color: #111827; }"
                 )
             if "QComboBox" in orig_qss:
-                prefix_light.append("QComboBox { combobox-popup: 0; color: #3E2723; }\n")
+                prefix_light.append("QComboBox { combobox-popup: 0; color: #111827; }\n")
                 suffix_light.append(
                     "\nQComboBox { combobox-popup: 0; }"
-                    "\nQComboBox QAbstractItemView, QComboBox QAbstractItemView::item { color: #3E2723; background-color: #FFFFFF; }"
-                    "\nQComboBox QAbstractItemView::item:selected { background-color: #FFE0B2; color: #3E2723; }"
+                    "\nQComboBox QAbstractItemView, QComboBox QAbstractItemView::item { color: #111827; background-color: #FFFFFF; }"
+                    "\nQComboBox QAbstractItemView::item:selected { background-color: #EEF2FF; color: #3730A3; }"
                 )
             if "QSpinBox" in orig_qss:
-                prefix_light.append("QSpinBox { color: #3E2723; }\n")
+                prefix_light.append("QSpinBox { color: #111827; }\n")
             if "QScrollArea" in orig_qss:
-                suffix_light.append("\nQScrollArea > QWidget > QWidget { background-color: #FAF6F0; color: #3E2723; }")
+                suffix_light.append("\nQScrollArea > QWidget > QWidget { background-color: #F6F7F9; color: #111827; }")
             return "".join(prefix_light) + orig_qss + "".join(suffix_light)
 
         # ── Dark Mode 转换 ──
@@ -712,7 +656,7 @@ class ThemeManager:
         # 2. 替换 selection-background-color
         def _replace_sel_bg(match):
             val = match.group(1).strip().lower()
-            return "selection-background-color: #3F3222" if val in cls._BG_MAP_DARK else match.group(0)
+            return "selection-background-color: #1E2A4A" if val in cls._BG_MAP_DARK else match.group(0)
 
         qss = re.sub(
             r"selection-background-color\s*:\s*(#[0-9a-fA-F]{3,6}|white)\b",
@@ -724,7 +668,7 @@ class ThemeManager:
         # 3. 替换 selection-color
         qss = re.sub(
             r"selection-color\s*:\s*(#[0-9a-fA-F]{3,6}|black)\b",
-            "selection-color: #FDE68A",
+            "selection-color: #F3F5FA",
             qss,
             flags=re.IGNORECASE,
         )
@@ -762,22 +706,22 @@ class ThemeManager:
         prefix_dark = []
         suffix_dark = []
         if "QTableWidget" in orig_qss:
-            prefix_dark.append("QTableWidget, QTableWidget::item { color: #F4F4F5; }\n")
+            prefix_dark.append("QTableWidget, QTableWidget::item { color: #F3F5FA; }\n")
             suffix_dark.append(
-                "\nQTableWidget::item:selected { background-color: #3F3222; color: #FDE68A; }"
-                "\nQTableWidget QLineEdit { background-color: #18181B; color: #F4F4F5; border: 1px solid #E0A96D; }"
+                "\nQTableWidget::item:selected { background-color: #1E2A4A; color: #F3F5FA; }"
+                "\nQTableWidget QLineEdit { background-color: #0E111B; color: #F3F5FA; border: 1px solid #38BDF8; }"
             )
         if "QComboBox" in orig_qss:
-            prefix_dark.append("QComboBox { combobox-popup: 0; color: #F4F4F5; background-color: #242429; }\n")
+            prefix_dark.append("QComboBox { combobox-popup: 0; color: #F3F5FA; background-color: #0E111B; }\n")
             suffix_dark.append(
                 "\nQComboBox { combobox-popup: 0; }"
-                "\nQComboBox QAbstractItemView, QComboBox QAbstractItemView::item { color: #F4F4F5; background-color: #242429; }"
-                "\nQComboBox QAbstractItemView::item:selected { background-color: #3F3222; color: #FDE68A; }"
+                "\nQComboBox QAbstractItemView, QComboBox QAbstractItemView::item { color: #F3F5FA; background-color: #1B2032; }"
+                "\nQComboBox QAbstractItemView::item:selected { background-color: #1E2A4A; color: #F3F5FA; }"
             )
         if "QSpinBox" in orig_qss:
-            prefix_dark.append("QSpinBox { color: #F4F4F5; background-color: #242429; }\n")
+            prefix_dark.append("QSpinBox { color: #F3F5FA; background-color: #0E111B; }\n")
         if "QScrollArea" in orig_qss:
-            suffix_dark.append("\nQScrollArea > QWidget > QWidget { background-color: #18181B; color: #F4F4F5; }")
+            suffix_dark.append("\nQScrollArea > QWidget > QWidget { background-color: #0A0C12; color: #F3F5FA; }")
 
         return "".join(prefix_dark) + qss + "".join(suffix_dark)
 
@@ -792,6 +736,11 @@ class ThemeManager:
         wid = id(widget)
         if wid in cls._refreshing_ids:
             return
+        try:
+            if bool(widget.property("flowcue_lazy_placeholder")):
+                return
+        except Exception:
+            pass
         cls._refreshing_ids.add(wid)
         try:
             if isinstance(widget, QComboBox):
@@ -805,7 +754,7 @@ class ThemeManager:
                 cls.adapt_table_or_list_items(widget)
 
             cur_qss = widget.styleSheet()
-            if cur_qss:
+            if cur_qss and "/* FlowCue Tokenized */" not in cur_qss:
                 last_applied = widget.property("_last_applied_theme_qss")
                 # 快速路径：主题未变且 QSS 未被业务代码修改，直接跳过（避免祖先 setStyleSheet 引发的大量重复转换）
                 if (last_applied is not None and cur_qss == last_applied
@@ -830,8 +779,25 @@ class ThemeManager:
 
         if recursive:
             try:
-                for child in widget.findChildren(QWidget):
-                    cls.refresh_widget_style(child, recursive=False, adapt_items=adapt_items)
+                from PyQt6.QtWidgets import QTabWidget
+                if isinstance(widget, QTabWidget):
+                    tb = widget.tabBar()
+                    if tb is not None:
+                        cls.refresh_widget_style(tb, recursive=True, adapt_items=adapt_items)
+                    cur_page = widget.currentWidget()
+                    for idx in range(widget.count()):
+                        page = widget.widget(idx)
+                        if page is None:
+                            continue
+                        if page is cur_page:
+                            page.setProperty("_pending_theme_mode", None)
+                            cls.refresh_widget_style(page, recursive=True, adapt_items=adapt_items)
+                        else:
+                            page.setProperty("_pending_theme_mode", cls._current_mode)
+                else:
+                    for child in widget.children():
+                        if isinstance(child, QWidget):
+                            cls.refresh_widget_style(child, recursive=True, adapt_items=adapt_items)
             except Exception:
                 pass
 
@@ -847,6 +813,7 @@ class ThemeManager:
         if app is None:
             return
 
+        cls._theme_epoch += 1
         top_widgets = list(app.topLevelWidgets())
         frozen = []
         cls._bulk = True
@@ -911,14 +878,14 @@ class ThemeManager:
     @classmethod
     def get_default_item_fg(cls) -> QColor:
         """获取列表/表格默认文字颜色"""
-        return QColor("#F4F4F5") if cls.is_dark() else QColor("#5D4037")
+        return QColor("#F3F5FA") if cls.is_dark() else QColor("#111827")
 
     @classmethod
     def get_copied_row_colors(cls) -> tuple[QColor, QColor]:
-        """获取已完成/已复制行的 (背景色, 文字色)"""
+        """获取已完成/已复制行的 (背景色, 文字色)（高辨识度翠绿底色，清晰区分未完成白行）"""
         if cls.is_dark():
-            return QColor("#143A29"), QColor("#6EE7B7")
-        return QColor("#D4EDDA"), QColor("#155724")
+            return QColor("#14533C"), QColor("#A7F3D0")
+        return QColor("#A7F3D0"), QColor("#064E3B")
 
     @classmethod
     def adapt_item_bg_fg(cls, bg_color, fg_color=None) -> tuple[QColor, QColor]:
@@ -937,7 +904,7 @@ class ThemeManager:
 
         if not cls.is_dark():
             out_bg = QColor(bg_hex) if bg_hex else QColor("#FFFFFF")
-            out_fg = QColor(fg_hex) if fg_hex else QColor("#3E2723")
+            out_fg = QColor(fg_hex) if fg_hex else QColor("#111827")
             return out_bg, out_fg
 
         # 暗色模式：防止出现浅色底框 + 白色文字看不见的问题
@@ -947,19 +914,19 @@ class ThemeManager:
                 d_fg = cls._FG_MAP_DARK[fg_hex]
             return QColor(d_bg), QColor(d_fg)
 
-        c_bg = QColor(bg_hex) if bg_hex else QColor("#242429")
+        c_bg = QColor(bg_hex) if bg_hex else QColor("#151926")
         if c_bg.isValid() and c_bg.lightness() > 125:
             # 任意未登记的浅色背景自动压暗至深色底框
             h, s, _l, a = c_bg.getHsl()
-            c_bg.setHsl(h, min(s, 140), 38, a)
+            c_bg.setHsl(h, min(s, 140), 34, a)
 
         if fg_hex:
             mapped_fg = cls._FG_MAP_DARK.get(fg_hex, fg_hex)
             c_fg = QColor(mapped_fg)
             if c_fg.isValid() and c_fg.lightness() < 130:
-                c_fg = QColor("#F4F4F5")
+                c_fg = QColor("#F3F5FA")
         else:
-            c_fg = QColor("#F4F4F5")
+            c_fg = QColor("#F3F5FA")
 
         return c_bg, c_fg
 
@@ -1012,7 +979,7 @@ class ThemeManager:
                         mapped = cls._FG_MAP_DARK.get(orig_fg, orig_fg)
                         c_fg = QColor(mapped)
                         if c_fg.isValid() and c_fg.lightness() < 120:
-                            c_fg = QColor("#F4F4F5")
+                            c_fg = QColor("#F3F5FA")
                         it.setForeground(c_fg)
                     else:
                         it.setForeground(QColor(orig_fg))

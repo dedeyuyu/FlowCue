@@ -566,14 +566,9 @@ class TableSegmentImportDialog(QDialog):
                 self.config_manager.get_duration_for_length(length, is_edge=is_edge),
                 self.config_manager.get_duration_label(length, is_edge=is_edge),
             )
-        if length <= 40:
-            return 4, "4s"
-        if length <= 90:
-            return 6, "6s"
-        if length <= 130:
-            return 8, "8s"
-        if length <= 170:
-            return 10, "10s"
+        for lim, sec in ((30, 3), (45, 4), (65, 5), (90, 6), (110, 7), (130, 8), (150, 9), (170, 10)):
+            if length <= lim:
+                return sec, f"{sec}s"
         return 10, "超时 (>10s)"
 
     def _rebuild_preview(self):

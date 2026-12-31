@@ -6,7 +6,8 @@ from pathlib import Path
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
                              QPushButton, QTextEdit, QTableWidget, QTableWidgetItem, 
                              QHeaderView, QComboBox, QSpinBox, QFileDialog, QMessageBox,
-                             QSplitter, QListWidget, QFrame, QInputDialog, QDialog, QMenu, QToolTip)
+                             QSplitter, QListWidget, QFrame, QInputDialog, QDialog, QMenu, QToolTip,
+                             QLineEdit, QGroupBox, QAbstractItemView)
 from PyQt6.QtCore import Qt, pyqtSlot, QUrl
 from PyQt6.QtGui import QGuiApplication, QPixmap, QDesktopServices, QShortcut, QKeySequence, QCursor
 
@@ -55,6 +56,8 @@ class BatchGenerateTabWidget(QWidget):
         self.current_project = None
         self.init_ui()
         self.refresh_project_list()
+        if self.model.projects and self.list_projects.currentRow() < 0:
+            self.list_projects.setCurrentRow(0)
 
     def init_ui(self):
         self.setStyleSheet("""
@@ -70,6 +73,8 @@ class BatchGenerateTabWidget(QWidget):
         self.setObjectName("batch_root")
         
         main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(6, 6, 6, 6)
+        main_layout.setSpacing(6)
         
         splitter = QSplitter(Qt.Orientation.Horizontal)
         main_layout.addWidget(splitter, stretch=1)
@@ -77,9 +82,11 @@ class BatchGenerateTabWidget(QWidget):
         # ================= LEFT PANEL =================
         left_panel = QWidget()
         left_layout = QVBoxLayout(left_panel)
-        left_layout.setContentsMargins(0, 0, 10, 0)
+        left_layout.setContentsMargins(0, 0, 6, 0)
+        left_layout.setSpacing(5)
         
         h_import = QHBoxLayout()
+        h_import.setSpacing(4)
         self.btn_import_folder = QPushButton("📁 导入文件夹")
         self.btn_import_folder.clicked.connect(self.import_folder)
         self.btn_import_images = QPushButton("🖼️ 导入图片")
@@ -100,38 +107,90 @@ class BatchGenerateTabWidget(QWidget):
         # ================= RIGHT PANEL =================
         self.right_panel = QWidget()
         right_layout = QVBoxLayout(self.right_panel)
-        right_layout.setContentsMargins(10, 0, 0, 0)
+        right_layout.setContentsMargins(6, 0, 0, 0)
+        right_layout.setSpacing(6)
         
         config_frame = QFrame()
         config_frame.setStyleSheet("QFrame { background-color: white; border: 1px solid #D7CCC8; border-radius: 6px; }")
         config_vbox = QVBoxLayout(config_frame)
-        config_vbox.setContentsMargins(10, 8, 10, 8)
-        config_vbox.setSpacing(6)
+        config_vbox.setContentsMargins(8, 6, 8, 6)
+        config_vbox.setSpacing(5)
 
         config_layout = QHBoxLayout()
+        config_layout.setSpacing(5)
         
         config_layout.addWidget(QLabel("整体预设:"))
         self.cb_template = NoWheelComboBox()
-        self.cb_template.setMinimumWidth(160)
+        self.cb_template.setSizeAdjustPolicy(self.cb_template.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_template.setMinimumContentsLength(4)
+        self.cb_template.setMinimumWidth(72)
+        self.cb_template.view().setMinimumWidth(200)
         self.cb_template.setToolTip("设置当前任务的整体默认描述词预设（未单独指定预设的单条任务将自动跟随此预设）")
         self.cb_template.currentIndexChanged.connect(self.on_template_changed)
         config_layout.addWidget(self.cb_template)
 
-        self.btn_reset_row_presets = QPushButton("🔄 全部跟随整体")
-        self.btn_reset_row_presets.setToolTip("清除列表中所有单条任务的独立预设，统一恢复为跟随上方的「整体预设」")
-        self.btn_reset_row_presets.setStyleSheet("background-color: #8D6E63; color: white; padding: 5px 10px; font-size: 12px;")
+        self.btn_reset_row_presets = QPushButton("🔄 跟随整体")
+        self.btn_reset_row_presets.setToolTip("清除列表中所有单条任务的独立预设，统一恢复为跟随左侧的「整体预设」")
+        self.btn_reset_row_presets.setStyleSheet("background-color: #8D6E63; color: white; padding: 4px 8px; font-size: 12px;")
         self.btn_reset_row_presets.clicked.connect(self.reset_all_row_templates_to_global)
         config_layout.addWidget(self.btn_reset_row_presets)
         
-        config_layout.addWidget(QLabel("单个任务块时长:"))
+        config_layout.addWidget(QLabel("模型:"))
+        self.cb_model = NoWheelComboBox()
+        self.cb_model.setSizeAdjustPolicy(self.cb_model.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_model.setMinimumContentsLength(6)
+        self.cb_model.setMinimumWidth(115)
+        self.cb_model.setMaximumWidth(215)
+        self.cb_model.view().setMinimumWidth(390)
+        self.cb_model.setToolTip(
+            "为当前批量任务选择 Google Flow 视频生成模型：\n"
+            "• Omni 1.2 Flash：支持 3~15 秒阶梯计费（默认）\n"
+            "• Veo 3.1 - Lite (普通号)：固定 8 秒，消耗 10 积分（50分可配5任务）\n"
+            "• Veo 3.1 - Lite (Ultra号)：4/6/8 秒，消耗 5 积分（50分可配10任务）\n"
+            "• Veo 3.1 - Lite [Lower Priority]：Ultra 免费无水印模型（4/6/8秒 · 0 积分）"
+        )
+        try:
+            from models.config_manager import ConfigManager
+            _models = list(getattr(ConfigManager, "SUPPORTED_VIDEO_MODELS", []))
+        except Exception:
+            _models = []
+        if not _models:
+            _models = [
+                ("omni_1_2_flash", "Omni 1.2 Flash"),
+                ("veo_3_1_lite", "Veo 3.1 - Lite (普通号 · 固定8秒 · 10分)"),
+                ("veo_3_1_lite_ultra", "Veo 3.1 - Lite (Ultra号 · 4/6/8秒 · 5分)"),
+                ("veo_3_1_lite_low_priority", "Veo 3.1 - Lite [Lower Priority] (Ultra免费 · 0积分)"),
+            ]
+        _short_model_labels = {
+            "omni_1_2_flash": "Omni 1.2 Flash",
+            "veo_3_1_lite": "Veo 3.1 - Lite (普通·10分)",
+            "veo_3_1_lite_ultra": "Veo 3.1 - Lite (Ultra·5分)",
+            "veo_3_1_lite_low_priority": "Veo 3.1 - Lite [Lower Priority] (Ultra免费)",
+        }
+        for m_code, m_label in _models:
+            self.cb_model.addItem(_short_model_labels.get(m_code, m_label), m_code)
+        self.cb_model.currentIndexChanged.connect(self.on_model_changed)
+        config_layout.addWidget(self.cb_model)
+
+        config_layout.addWidget(QLabel("时长:"))
         self.cb_duration = NoWheelComboBox()
-        self.cb_duration.addItems(["4秒", "6秒", "8秒", "10秒"])
-        self.cb_duration.setCurrentText("8秒")
+        self.cb_duration.setSizeAdjustPolicy(self.cb_duration.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_duration.setMinimumContentsLength(3)
+        self.cb_duration.setMaximumWidth(115)
+        self.cb_duration.view().setMinimumWidth(145)
+        for _sec in range(3, 16):
+            _lbl = f"{_sec}秒" if _sec <= 10 else f"{_sec}秒 ({30 + (_sec - 10) * 6}分)"
+            self.cb_duration.addItem(_lbl, _sec)
+        self.cb_duration.setCurrentIndex(self.cb_duration.findData(8))
+        self.cb_duration.setToolTip("Omni 1.2 支持 3~15 秒（3~10s 3分/秒；11~15s +6分/秒；免费号 50 积分最高 13s/48分）")
         self.cb_duration.currentIndexChanged.connect(self.on_duration_changed)
         config_layout.addWidget(self.cb_duration)
 
-        config_layout.addWidget(QLabel("画面尺寸:"))
+        config_layout.addWidget(QLabel("比例:"))
         self.cb_aspect = NoWheelComboBox()
+        self.cb_aspect.setSizeAdjustPolicy(self.cb_aspect.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_aspect.setMinimumContentsLength(5)
+        self.cb_aspect.view().setMinimumWidth(120)
         self.cb_aspect.setToolTip("每个批量任务单独设置画面尺寸比例（不再跟随规则设置），导出 JSON / 一键多开分配时使用此尺寸")
         try:
             from models.config_manager import ConfigManager
@@ -144,23 +203,85 @@ class BatchGenerateTabWidget(QWidget):
             self.cb_aspect.addItem(a_label, a_code)
         self.cb_aspect.currentIndexChanged.connect(self.on_aspect_changed)
         config_layout.addWidget(self.cb_aspect)
-        
-        config_layout.addWidget(QLabel("单批次生成积分上限:"))
+        config_layout.addStretch()
+        config_vbox.addLayout(config_layout)
+
+        # Row 1.5: Per-task Google Flow Ingredients Voice selector
+        voice_bar = QHBoxLayout()
+        voice_bar.setSpacing(5)
+        voice_bar.addWidget(QLabel("🎤 角色语音:"))
+        self.cb_voice = NoWheelComboBox()
+        self.cb_voice.setSizeAdjustPolicy(self.cb_voice.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_voice.setMinimumContentsLength(6)
+        self.cb_voice.setMaximumWidth(240)
+        self.cb_voice.view().setMinimumWidth(240)
+        self.cb_voice.setToolTip("为当前批量任务指定 Google Flow「素材模式」语音名称（每个任务独立选择，不选则不添加语音）")
+        self.cb_voice.currentIndexChanged.connect(self.on_voice_changed)
+        voice_bar.addWidget(self.cb_voice)
+
+        self.btn_batch_voice_mgr = QPushButton("➕ 自定义语音")
+        self.btn_batch_voice_mgr.setStyleSheet(
+            "QPushButton { background-color: #0EA5E9; color: white; padding: 3px 9px; font-size: 12px; font-weight: bold; border-radius: 4px; }"
+            "QPushButton:hover { background-color: #0284C7; }"
+        )
+        self.btn_batch_voice_mgr.setToolTip("添加或管理自定义 Google Flow 语音名称")
+        self.btn_batch_voice_mgr.clicked.connect(self.open_voice_manager_dialog)
+        voice_bar.addWidget(self.btn_batch_voice_mgr)
+
+        voice_bar.addSpacing(8)
+        voice_bar.addWidget(QLabel("📺 分辨率:"))
+        self.cb_resolution = NoWheelComboBox()
+        self.cb_resolution.setSizeAdjustPolicy(self.cb_resolution.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_resolution.setMinimumContentsLength(6)
+        self.cb_resolution.setMaximumWidth(210)
+        self.cb_resolution.view().setMinimumWidth(210)
+        self.cb_resolution.addItem("跟随全局 (720p)", "")
+        self.cb_resolution.addItem("全部 720p (高清)", "720p")
+        self.cb_resolution.addItem("全部 360p (极速)", "360p")
+        self.cb_resolution.addItem("前 N 条 720p，其余 360p", "head_720p")
+        self.cb_resolution.setToolTip("为当前批量任务设置视频分辨率（默认跟随全局 720p，也可设为全 360p 或前 N 条 720p、其余 360p）")
+        self.cb_resolution.currentIndexChanged.connect(self.on_resolution_changed)
+        voice_bar.addWidget(self.cb_resolution)
+
+        self.sb_head_720p = NoWheelSpinBox()
+        self.sb_head_720p.setRange(0, 100)
+        self.sb_head_720p.setValue(3)
+        self.sb_head_720p.setPrefix("前 ")
+        self.sb_head_720p.setSuffix(" 条")
+        self.sb_head_720p.setFixedWidth(80)
+        self.sb_head_720p.setVisible(False)
+        self.sb_head_720p.valueChanged.connect(self.on_head_720p_changed)
+        voice_bar.addWidget(self.sb_head_720p)
+
+        self.lbl_batch_points_summary = QLabel("")
+        self.lbl_batch_points_summary.setStyleSheet(
+            "QLabel { background-color: #FEF3C7; color: #92400E; border: 1px solid #F59E0B; "
+            "border-radius: 4px; padding: 2px 8px; font-size: 11px; font-weight: bold; }"
+        )
+        self.lbl_batch_points_summary.setVisible(False)
+        voice_bar.addWidget(self.lbl_batch_points_summary)
+
+        voice_bar.addStretch()
+        config_vbox.addLayout(voice_bar)
+
+        # Row 2: Batch points limit + Category selection & sequential/cycle distribution ("随机发放") + Paste prompts
+        cat_distribute_layout = QHBoxLayout()
+        cat_distribute_layout.setSpacing(5)
+        cat_distribute_layout.addWidget(QLabel("批次上限:"))
         self.sb_points = NoWheelSpinBox()
         self.sb_points.setRange(1, 1000)
         self.sb_points.setValue(50)
         self.sb_points.setToolTip("每个导出的JSON任务块最高消耗积分（修改此数值不会触发重算卡顿，仅在点击一键多开分配生成时按此上限计算）")
         self.sb_points.valueChanged.connect(self.on_points_limit_changed)
         self.sb_points.editingFinished.connect(self.on_points_editing_finished)
-        config_layout.addWidget(self.sb_points)
-        config_layout.addStretch()
-        config_vbox.addLayout(config_layout)
+        cat_distribute_layout.addWidget(self.sb_points)
 
-        # Row 2: Category selection & sequential/cycle distribution ("随机发放")
-        cat_distribute_layout = QHBoxLayout()
-        cat_distribute_layout.addWidget(QLabel("📂 预设分类:"))
+        cat_distribute_layout.addWidget(QLabel("分类:"))
         self.cb_category = NoWheelComboBox()
-        self.cb_category.setMinimumWidth(220)
+        self.cb_category.setSizeAdjustPolicy(self.cb_category.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_category.setMinimumContentsLength(5)
+        self.cb_category.setMinimumWidth(90)
+        self.cb_category.view().setMinimumWidth(180)
         self.cb_category.setToolTip("选择在「模板配置 -> 批量模板」中设置好的预设分类")
         cat_distribute_layout.addWidget(self.cb_category)
 
@@ -170,15 +291,15 @@ class BatchGenerateTabWidget(QWidget):
             "尽量不重复；当任务数多于该分类的预设数时自动从头循环铺满全部任务。"
         )
         self.btn_distribute_category.setStyleSheet(
-            "QPushButton { background-color: #7E57C2; color: white; padding: 5px 14px; font-size: 13px; font-weight: bold; border-radius: 4px; }"
+            "QPushButton { background-color: #7E57C2; color: white; padding: 4px 10px; font-size: 12px; font-weight: bold; border-radius: 4px; }"
             "QPushButton:hover { background-color: #673AB7; }"
             "QPushButton:pressed { background-color: #512DA8; }"
         )
         self.btn_distribute_category.clicked.connect(self.distribute_category_presets_to_rows)
         cat_distribute_layout.addWidget(self.btn_distribute_category)
 
-        cat_distribute_layout.addSpacing(12)
-        cat_distribute_layout.addWidget(QLabel("📍 粘贴起始行:"))
+        cat_distribute_layout.addSpacing(8)
+        cat_distribute_layout.addWidget(QLabel("起始行:"))
         self.sb_paste_start_row = NoWheelSpinBox()
         self.sb_paste_start_row.setRange(1, 9999)
         self.sb_paste_start_row.setValue(1)
@@ -195,7 +316,7 @@ class BatchGenerateTabWidget(QWidget):
             "点击此按钮即可从指定的「起始行」开始依次往下批量填充到「提示词」列（也支持在表格中选中起始行后直接按 Ctrl+V 或右键粘贴）！"
         )
         self.btn_paste_prompts_table.setStyleSheet(
-            "QPushButton { background-color: #0288D1; color: white; padding: 5px 14px; font-size: 13px; font-weight: bold; border-radius: 4px; }"
+            "QPushButton { background-color: #0288D1; color: white; padding: 4px 10px; font-size: 12px; font-weight: bold; border-radius: 4px; }"
             "QPushButton:hover { background-color: #0277BD; }"
             "QPushButton:pressed { background-color: #01579B; }"
         )
@@ -203,30 +324,44 @@ class BatchGenerateTabWidget(QWidget):
             lambda: self.paste_prompts_from_clipboard(start_row=self.sb_paste_start_row.value() - 1)
         )
         cat_distribute_layout.addWidget(self.btn_paste_prompts_table)
-
-        lbl_cat_hint = QLabel("💡 可直接从表格复制多行提示词，选好起始行后点击「📋 表格粘贴提示词」（或在列表某行按 Ctrl+V / 右键粘贴）")
-        lbl_cat_hint.setStyleSheet("color: #8D6E63; font-size: 12px; font-weight: normal;")
-        cat_distribute_layout.addWidget(lbl_cat_hint)
         cat_distribute_layout.addStretch()
         config_vbox.addLayout(cat_distribute_layout)
         
         right_layout.addWidget(config_frame)
         
         h_action = QHBoxLayout()
+        h_action.setSpacing(6)
         self.btn_save_settings = QPushButton("💾 保存设置")
         self.btn_save_settings.setToolTip("保存当前任务的整体预设、每个单任务的独立预设、时长及手动修改的提示词")
-        self.btn_save_settings.setStyleSheet("background-color: #1976D2; color: white; font-size: 14px; padding: 6px 16px;")
+        self.btn_save_settings.setStyleSheet("background-color: #1976D2; color: white; font-size: 13px; padding: 5px 12px;")
         self.btn_save_settings.clicked.connect(self.save_all_settings_manual)
         h_action.addWidget(self.btn_save_settings)
 
         self.btn_allocate = QPushButton("🚀 一键多开分配生成 (分批JSON)")
-        self.btn_allocate.setStyleSheet("background-color: #4CAF50; font-size: 14px;")
+        self.btn_allocate.setToolTip("针对当前选中的批量任务进行分批拆单导出（弹窗内同样支持一键复制本任务全部 JSON）")
+        self.btn_allocate.setStyleSheet("background-color: #4CAF50; font-size: 13px; padding: 5px 12px;")
         self.btn_allocate.clicked.connect(self.export_batch_json)
         h_action.addWidget(self.btn_allocate, stretch=1)
         
         self.btn_export_all = QPushButton("📤 导出全部JSON")
+        self.btn_export_all.setToolTip(
+            "将左侧列表中【所有批量任务】的待生成条目一次性合并导出为一个 JSON 数组并复制到剪贴板\n"
+            "（自动跳过已在目标目录或 Flow 下载目录中生成的视频）"
+        )
         self.btn_export_all.clicked.connect(self.export_all_json)
         h_action.addWidget(self.btn_export_all)
+
+        self.btn_batch_relocate = QPushButton("🔍 归位")
+        self.btn_batch_relocate.setObjectName("btn_batch_relocate")
+        self.btn_batch_relocate.setStyleSheet(
+            "QPushButton#btn_batch_relocate { background-color: #EC4899; color: white; font-size: 13px; padding: 5px 12px; border-radius: 4px; font-weight: bold; }"
+            "QPushButton#btn_batch_relocate:hover { background-color: #DB2777; }"
+        )
+        self.btn_batch_relocate.setToolTip(
+            "扫描「浏览器下载目录/Flow/<任务名称>/」中已生成的视频，一键移动归位到「批量生成目录/<任务名称>/」"
+        )
+        self.btn_batch_relocate.clicked.connect(self.open_batch_relocate_dialog)
+        h_action.addWidget(self.btn_batch_relocate)
         right_layout.addLayout(h_action)
         
         self.table = QTableWidget(0, 7)
@@ -335,7 +470,43 @@ class BatchGenerateTabWidget(QWidget):
             self.list_projects.addItem(self._project_list_label(p))
 
     def _project_list_label(self, p):
-        return f"{p['name']} ({len(p['images'])}图 · {self._get_project_aspect(p)})"
+        from models.config_manager import ConfigManager
+        m = self._get_project_model(p)
+        if ConfigManager.is_free_video_model(m):
+            m_tag = "Ultra免费"
+        elif m == "omni_1_2_flash":
+            m_tag = "Omni 1.2"
+        elif m == "veo_3_1_lite_ultra":
+            m_tag = "Veo Lite Ultra"
+        elif m == "veo_3_1_lite":
+            m_tag = "Veo Lite 10分"
+        else:
+            m_tag = m
+        return f"{p['name']} ({len(p.get('images', []))}图 · {self._get_project_aspect(p)} · {m_tag})"
+
+    def reload_from_disk(self, select_project_id: str = ""):
+        """Reload batch projects from disk (triggered by MCP edits or Unified Settings changes)."""
+        prev_id = select_project_id or (self.current_project.get("id", "") if self.current_project else "")
+        cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
+        if cm:
+            try:
+                cm.load()
+            except Exception:
+                pass
+        self.model.load_all()
+        self.list_projects.blockSignals(True)
+        self.refresh_project_list()
+        target_row = -1
+        if prev_id:
+            for i, p in enumerate(self.model.projects):
+                if p.get("id") == prev_id or p.get("name") == prev_id:
+                    target_row = i
+                    break
+        if target_row < 0 and self.model.projects:
+            target_row = 0
+        self.list_projects.setCurrentRow(target_row)
+        self.list_projects.blockSignals(False)
+        self.on_project_selected(target_row)
             
     def refresh_template_list(self):
         prev_tpl_id = self.cb_template.currentData()
@@ -375,33 +546,7 @@ class BatchGenerateTabWidget(QWidget):
             self.render_table()
 
     def _get_next_task_name(self):
-        def to_chinese_num(n):
-            units = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
-            if n < 10: return units[n]
-            if n == 10: return "十"
-            if n < 20: return "十" + units[n % 10]
-            if n < 100:
-                tens = units[n // 10] + "十"
-                return tens if n % 10 == 0 else tens + units[n % 10]
-            return str(n)
-            
-        import re
-        max_idx = 0
-        for p in self.model.projects:
-            name = p.get("name", "")
-            if name.startswith("批量生成"):
-                # fallback for basic numbers just in case
-                num_str = name.replace("批量生成", "")
-                if num_str.isdigit():
-                    max_idx = max(max_idx, int(num_str))
-                else:
-                    # simplistic check for chinese numbering up to 99
-                    for i in range(1, 100):
-                        if num_str == to_chinese_num(i):
-                            max_idx = max(max_idx, i)
-                            break
-                            
-        return f"批量生成{to_chinese_num(max_idx + 1)}"
+        return self.model.next_default_task_name()
 
     def import_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "选择图片文件夹")
@@ -471,13 +616,19 @@ class BatchGenerateTabWidget(QWidget):
         self.cb_duration.blockSignals(True)
         self.sb_points.blockSignals(True)
         self.cb_template.blockSignals(True)
-        
-        self.cb_duration.setCurrentText(f"{self.current_project.get('duration', 8)}秒")
+        if hasattr(self, "cb_model"):
+            self.cb_model.blockSignals(True)
+            m_idx = self.cb_model.findData(self._get_project_model())
+            self.cb_model.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+            self.cb_model.blockSignals(False)
+        self._refresh_duration_choices_for_model(self._get_project_model(), preferred_dur=int(self.current_project.get("duration", 8) or 8))
         self.sb_points.setValue(self.current_project.get('points_cost', 50))
         self.cb_aspect.blockSignals(True)
         a_idx = self.cb_aspect.findData(self._get_project_aspect())
         self.cb_aspect.setCurrentIndex(a_idx if a_idx >= 0 else 0)
         self.cb_aspect.blockSignals(False)
+        self.refresh_voice_list()
+        self.refresh_resolution_control()
         
         tpl_id = self.current_project.get("template_id", "")
         idx = self.cb_template.findData(tpl_id)
@@ -786,6 +937,10 @@ class BatchGenerateTabWidget(QWidget):
         if clicked_row > 0:
             act_paste_from_top = menu.addAction("📋 从第 1 行开始粘贴表格提示词")
         menu.addSeparator()
+        act_edit_row_dur = menu.addAction(f"⏱️ 修改第 {clicked_row + 1} 行时长...")
+        act_edit_row_model = menu.addAction(f"🤖 修改第 {clicked_row + 1} 行模型...")
+        act_edit_row_dl = menu.addAction(f"💾 修改第 {clicked_row + 1} 行下载路径...")
+        menu.addSeparator()
         act_clear_cur_prompt = menu.addAction(f"🧹 清空第 {clicked_row + 1} 行提示词")
         act_reset_all = menu.addAction("🔄 将全部行恢复为「跟随整体预设」")
 
@@ -796,6 +951,52 @@ class BatchGenerateTabWidget(QWidget):
             self.paste_prompts_from_clipboard(start_row=clicked_row)
         elif act_paste_from_top and chosen == act_paste_from_top:
             self.paste_prompts_from_clipboard(start_row=0)
+        elif chosen == act_edit_row_dur:
+            images = self.current_project.get("images", [])
+            if 0 <= clicked_row < len(images):
+                cur_d = int(images[clicked_row].get("duration", self.current_project.get("duration", 8)) or 8)
+                val, ok = QInputDialog.getInt(self, "修改单行时长", f"第 {clicked_row + 1} 行时长（秒，3~15）：", cur_d, 3, 15, 1)
+                if ok:
+                    images[clicked_row]["duration"] = val
+                    self.model.save_project(self.current_project)
+                    self.render_table()
+        elif chosen == act_edit_row_model:
+            images = self.current_project.get("images", [])
+            if 0 <= clicked_row < len(images):
+                from models.config_manager import ConfigManager
+                opts = ["（跟随当前任务整体模型）"] + [f"{c} | {lbl}" for c, lbl in ConfigManager.SUPPORTED_VIDEO_MODELS]
+                cur_m = str(images[clicked_row].get("model") or "").strip()
+                cur_idx = 0
+                for idx_o, (c, _lbl) in enumerate(ConfigManager.SUPPORTED_VIDEO_MODELS, start=1):
+                    if c == cur_m:
+                        cur_idx = idx_o
+                        break
+                picked, ok = QInputDialog.getItem(self, "修改单行模型", f"第 {clicked_row + 1} 行视频模型：", opts, cur_idx, False)
+                if ok:
+                    if picked.startswith("（跟随"):
+                        images[clicked_row].pop("model", None)
+                    else:
+                        images[clicked_row]["model"] = picked.split(" | ", 1)[0].strip()
+                    self.model.save_project(self.current_project)
+                    self.render_table()
+        elif chosen == act_edit_row_dl:
+            images = self.current_project.get("images", [])
+            if 0 <= clicked_row < len(images):
+                cur_dl = str(images[clicked_row].get("download_path") or "").strip()
+                txt, ok = QInputDialog.getText(
+                    self,
+                    "修改单行下载路径",
+                    f"第 {clicked_row + 1} 行自定义下载路径（支持完整 .mp4 文件路径或目录路径；留空则跟随统一设置「批量生成目录」）：",
+                    text=cur_dl,
+                )
+                if ok:
+                    clean_dl = txt.strip()
+                    if clean_dl:
+                        images[clicked_row]["download_path"] = clean_dl
+                    else:
+                        images[clicked_row].pop("download_path", None)
+                    self.model.save_project(self.current_project)
+                    self.render_table()
         elif chosen == act_clear_cur_prompt:
             images = self.current_project.get("images", [])
             if 0 <= clicked_row < len(images):
@@ -905,14 +1106,24 @@ class BatchGenerateTabWidget(QWidget):
             images[row]["prompt"] = item.text()
             self.model.save_project(self.current_project)
 
+    def _selected_duration_seconds(self) -> int:
+        d_val = self.cb_duration.currentData()
+        if d_val is not None:
+            try:
+                return int(d_val)
+            except (TypeError, ValueError):
+                pass
+        raw_txt = self.cb_duration.currentText().split("(", 1)[0].replace("秒", "").strip()
+        try:
+            return int(raw_txt)
+        except ValueError:
+            return 8
+
     def on_duration_changed(self):
         """Update duration in-place without rebuilding the entire table or recalculating batches."""
         if not self.current_project:
             return
-        try:
-            new_dur = int(self.cb_duration.currentText().replace("秒", ""))
-        except ValueError:
-            new_dur = 8
+        new_dur = self._selected_duration_seconds()
         self.current_project["duration"] = new_dur
         dur_str = f"{new_dur}秒"
         images = self.current_project.get("images", [])
@@ -927,6 +1138,195 @@ class BatchGenerateTabWidget(QWidget):
         finally:
             self._is_rendering_table = False
         self.model.save_project(self.current_project)
+
+    def _get_project_model(self, project=None) -> str:
+        from models.config_manager import ConfigManager
+        p = project if project is not None else self.current_project
+        raw = (p or {}).get("model") if p else None
+        if raw:
+            return ConfigManager.normalize_video_model(raw)
+        cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
+        fallback = getattr(cm, "default_video_model", ConfigManager.DEFAULT_VIDEO_MODEL) if cm else ConfigManager.DEFAULT_VIDEO_MODEL
+        return ConfigManager.normalize_video_model(fallback)
+
+    def _get_batch_output_roots(self) -> tuple[str, str]:
+        cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
+        batch_dir = str(getattr(cm, "batch_generate_dir", "") or "").strip() if cm else ""
+        base_path = ""
+        if self.main_window and hasattr(self.main_window, "storage_manager") and self.main_window.storage_manager:
+            bp = self.main_window.storage_manager.get_base_path()
+            base_path = str(bp) if bp else ""
+        return batch_dir, base_path
+
+    def _get_batch_browser_download_dir(self) -> str:
+        cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
+        return str(getattr(cm, "batch_browser_download_dir", "") or "").strip() if cm else ""
+
+    def _resolve_item_download_path(self, img: dict, index: int = 0, project=None) -> Path:
+        p = project if project is not None else self.current_project
+        batch_dir, base_path = self._get_batch_output_roots()
+        return self.model.resolve_item_download_path(
+            p or {},
+            img or {},
+            batch_generate_dir=batch_dir,
+            fallback_base_path=base_path,
+            index=index,
+        )
+
+    def _build_project_video_lookup(self, project=None) -> dict[str, Path]:
+        """Pre-scans candidate video output folders ONCE per render pass (O(1) lookup per row)."""
+        p = project if project is not None else self.current_project
+        if not p:
+            return {}
+        batch_dir, base_path = self._get_batch_output_roots()
+        browser_dl_dir = self._get_batch_browser_download_dir()
+        project_name = str((p or {}).get("name") or "批量任务").strip() or "批量任务"
+        san_name = self.model.sanitize_flow_folder_name(project_name)
+        flow_src = self.model.resolve_flow_source_root(browser_dl_dir)
+
+        candidate_dirs: list[Path] = []
+        seen_dirs: set[str] = set()
+
+        def _add_dir(d: Path) -> None:
+            try:
+                key = os.path.normcase(str(d))
+            except Exception:
+                return
+            if key in seen_dirs:
+                return
+            seen_dirs.add(key)
+            if d.is_dir():
+                candidate_dirs.append(d)
+
+        # Primary output directory first (sample from row 0 if available)
+        imgs = (p or {}).get("images") or []
+        if imgs:
+            try:
+                primary_dl = self._resolve_item_download_path(imgs[0], index=0, project=p)
+                _add_dir(primary_dl.parent)
+            except Exception:
+                pass
+        for folder_name in (project_name, san_name):
+            _add_dir(flow_src / folder_name)
+            if base_path:
+                _add_dir(Path(base_path) / "Flow" / folder_name)
+            _add_dir(Path.home() / "Downloads" / "Flow" / folder_name)
+
+        lookup: dict[str, Path] = {}
+        for d in candidate_dirs:
+            try:
+                with os.scandir(d) as it:
+                    for entry in it:
+                        nm = entry.name
+                        if not nm.lower().endswith(".mp4"):
+                            continue
+                        nm_low = nm.lower()
+                        if nm_low in lookup:
+                            continue
+                        try:
+                            if entry.is_file() and entry.stat().st_size > 0:
+                                lookup[nm_low] = Path(entry.path)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return lookup
+
+    def _is_item_video_done(
+        self,
+        img: dict,
+        index: int = 0,
+        project=None,
+        *,
+        prelisted_videos: dict[str, Path] | None = None,
+    ) -> tuple[bool, Path]:
+        p = project if project is not None else self.current_project
+        dl_path = self._resolve_item_download_path(img, index=index, project=p)
+        if prelisted_videos is not None:
+            stem = Path(str((img or {}).get("path") or "")).stem or f"task_{index + 1}"
+            hit = prelisted_videos.get(dl_path.name.lower()) or prelisted_videos.get(f"{stem}.mp4".lower())
+            if hit is not None:
+                return True, hit
+            return False, dl_path
+        if dl_path.exists() and dl_path.stat().st_size > 0:
+            return True, dl_path
+        # Compatibility check: configured browser download Flow/<project_name>/ & legacy Downloads/Flow
+        _batch_dir, base_path = self._get_batch_output_roots()
+        browser_dl_dir = self._get_batch_browser_download_dir()
+        project_name = str((p or {}).get("name") or "批量任务").strip() or "批量任务"
+        san_name = self.model.sanitize_flow_folder_name(project_name)
+        stem = Path(str((img or {}).get("path") or "")).stem or f"task_{index + 1}"
+        legacy_roots = []
+        flow_src = self.model.resolve_flow_source_root(browser_dl_dir)
+        for folder_name in (project_name, san_name):
+            legacy_roots.append(flow_src / folder_name / f"{stem}.mp4")
+            if base_path:
+                legacy_roots.append(Path(base_path) / "Flow" / folder_name / f"{stem}.mp4")
+            legacy_roots.append(Path.home() / "Downloads" / "Flow" / folder_name / f"{stem}.mp4")
+        for cand in legacy_roots:
+            try:
+                if cand != dl_path and cand.exists() and cand.stat().st_size > 0:
+                    return True, cand
+            except OSError:
+                pass
+        return False, dl_path
+
+    def _refresh_duration_choices_for_model(self, model_id: str, preferred_dur: int | None = None):
+        """Syncs cb_duration options with the selected model (Veo 3.1 Lite: 4/6/8s; Omni 1.2: 3~15s)."""
+        from models.config_manager import ConfigManager
+        if preferred_dur is None:
+            preferred_dur = self._selected_duration_seconds()
+        is_free = ConfigManager.is_free_video_model(model_id)
+        is_lite_fixed = ConfigManager.is_veo_3_1_lite_fixed_model(model_id)
+        is_lite_ultra = ConfigManager.is_veo_3_1_lite_ultra_model(model_id)
+        durs = ConfigManager.supported_durations_for_model(model_id)
+        snapped = ConfigManager.snap_duration_for_model(preferred_dur, model_id)
+        self.cb_duration.blockSignals(True)
+        self.cb_duration.clear()
+        for sec in durs:
+            if is_free:
+                lbl = f"{sec}秒 (0分)"
+            elif is_lite_fixed:
+                lbl = f"{sec}秒 (固定·10分)"
+            elif is_lite_ultra:
+                lbl = f"{sec}秒 (5分)"
+            else:
+                lbl = f"{sec}秒" if sec <= 10 else f"{sec}秒 ({30 + (sec - 10) * 6}分)"
+            self.cb_duration.addItem(lbl, sec)
+        idx = self.cb_duration.findData(snapped)
+        self.cb_duration.setCurrentIndex(idx if idx >= 0 else 0)
+        if is_free:
+            self.cb_duration.setToolTip("Veo 3.1 - Lite [Lower Priority] 仅支持 4 / 6 / 8 秒（Ultra 免费 · 0 积分）")
+        elif is_lite_fixed:
+            self.cb_duration.setToolTip("普通号 Veo 3.1 - Lite 不可选时长（固定 8 秒），固定消耗 10 积分（单号 50 积分可分配 5 任务）")
+        elif is_lite_ultra:
+            self.cb_duration.setToolTip("Ultra号 Veo 3.1 - Lite 支持 4 / 6 / 8 秒，统一固定消耗 5 积分（单号 50 积分可分配 10 任务）")
+        else:
+            self.cb_duration.setToolTip(
+                "Omni 1.2 支持 3~15 秒（720p: 3~10s 3分/秒，11~15s +6分/秒，免费号50分最高13s/48分；"
+                "360p: 3~10s 1分/秒，11~15s 12/14/16/18/20分）"
+            )
+        self.cb_duration.blockSignals(False)
+        return snapped
+
+    def on_model_changed(self):
+        if not self.current_project:
+            return
+        from models.config_manager import ConfigManager
+        new_model = ConfigManager.normalize_video_model(self.cb_model.currentData() or ConfigManager.DEFAULT_VIDEO_MODEL)
+        self.current_project["model"] = new_model
+        cur_dur = int(self.current_project.get("duration", 8) or 8)
+        snapped_dur = self._refresh_duration_choices_for_model(new_model, preferred_dur=cur_dur)
+        if snapped_dur != cur_dur or ConfigManager.is_veo_3_1_lite_model(new_model):
+            self.current_project["duration"] = snapped_dur
+            for img in self.current_project.get("images", []):
+                img["duration"] = ConfigManager.snap_duration_for_model(img.get("duration", snapped_dur), new_model)
+        self.model.save_project(self.current_project)
+        row = self.list_projects.currentRow()
+        it = self.list_projects.item(row) if row >= 0 else None
+        if it is not None:
+            it.setText(self._project_list_label(self.current_project))
+        self.render_table()
 
     def _get_project_aspect(self, project=None):
         """Per-task aspect ratio; legacy tasks without one fall back to the old global batch setting, then 9:16."""
@@ -947,6 +1347,121 @@ class BatchGenerateTabWidget(QWidget):
         if it is not None:
             it.setText(self._project_list_label(self.current_project))
 
+    def refresh_voice_list(self):
+        if not hasattr(self, "cb_voice"):
+            return
+        cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
+        if cm and hasattr(cm, "get_flow_voices"):
+            voices = cm.get_flow_voices()
+        else:
+            from models.config_manager import ConfigManager
+            voices = [{"name": n, "desc": d, "style": "", "custom": False} for n, d in ConfigManager.DEFAULT_FLOW_VOICES]
+        cur_voice = str((self.current_project or {}).get("voice_name") or "").strip()
+        self.cb_voice.blockSignals(True)
+        self.cb_voice.clear()
+        self.cb_voice.addItem("不指定", "")
+        seen = set()
+        for v in voices:
+            vn = v["name"]
+            seen.add(vn.lower())
+            lbl = f"⭐ {vn}" if v.get("custom") else f"{vn} ({v['desc']})" if v.get("desc") else vn
+            self.cb_voice.addItem(lbl, vn)
+        if cur_voice and cur_voice.lower() not in seen:
+            self.cb_voice.addItem(f"⭐ {cur_voice}", cur_voice)
+        idx = self.cb_voice.findData(cur_voice) if cur_voice else 0
+        if idx < 0 and cur_voice:
+            for i in range(self.cb_voice.count()):
+                if str(self.cb_voice.itemData(i) or "").lower() == cur_voice.lower():
+                    idx = i
+                    break
+        self.cb_voice.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cb_voice.blockSignals(False)
+
+    def on_voice_changed(self):
+        if not self.current_project or not hasattr(self, "cb_voice"):
+            return
+        voice_name = str(self.cb_voice.currentData() or "").strip()
+        self.current_project["voice_name"] = voice_name
+        if voice_name:
+            cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
+            if cm and hasattr(cm, "get_flow_voices"):
+                for v in cm.get_flow_voices():
+                    if v["name"].lower() == voice_name.lower() and v.get("style"):
+                        self.current_project["voice_style"] = v["style"]
+                        break
+        else:
+            self.current_project["voice_style"] = ""
+        self.model.save_project(self.current_project)
+
+    def open_voice_manager_dialog(self):
+        from views.flow_voice_manager_dialog import FlowVoiceManagerDialog
+        cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
+        cur_voice = str((self.current_project or {}).get("voice_name") or "").strip()
+        dlg = FlowVoiceManagerDialog(cm, current_voice=cur_voice, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and self.current_project and dlg.selected_voice_name:
+            self.current_project["voice_name"] = dlg.selected_voice_name
+            if dlg.selected_voice_style:
+                self.current_project["voice_style"] = dlg.selected_voice_style
+            self.model.save_project(self.current_project)
+        self.refresh_voice_list()
+
+    def refresh_resolution_control(self):
+        if not hasattr(self, "cb_resolution"):
+            return
+        from models.config_manager import ConfigManager
+        cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
+        g_pol = getattr(cm, "default_video_resolution", ConfigManager.DEFAULT_VIDEO_RESOLUTION) if cm else ConfigManager.DEFAULT_VIDEO_RESOLUTION
+        g_n = getattr(cm, "default_head_720p_count", ConfigManager.DEFAULT_HEAD_720P_COUNT) if cm else ConfigManager.DEFAULT_HEAD_720P_COUNT
+        g_desc = ConfigManager.describe_resolution_policy(g_pol, g_n)
+
+        cur_res = ConfigManager.normalize_video_resolution(
+            (self.current_project or {}).get("resolution", ""),
+            allow_empty=True,
+            allow_head_rule=True,
+            default="",
+        )
+        cur_n = ConfigManager._clamp_int(
+            (self.current_project or {}).get("head_720p_count", g_n),
+            0,
+            100,
+            ConfigManager.DEFAULT_HEAD_720P_COUNT,
+        )
+        self.cb_resolution.blockSignals(True)
+        self.cb_resolution.setItemText(0, f"跟随全局 ({g_desc})")
+        idx = self.cb_resolution.findData(cur_res)
+        self.cb_resolution.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cb_resolution.blockSignals(False)
+        if hasattr(self, "sb_head_720p"):
+            self.sb_head_720p.blockSignals(True)
+            self.sb_head_720p.setValue(cur_n)
+            self.sb_head_720p.setVisible(cur_res == "head_720p")
+            self.sb_head_720p.blockSignals(False)
+
+    def on_resolution_changed(self):
+        if not self.current_project or not hasattr(self, "cb_resolution"):
+            return
+        from models.config_manager import ConfigManager
+        pol = ConfigManager.normalize_video_resolution(
+            self.cb_resolution.currentData(),
+            allow_empty=True,
+            allow_head_rule=True,
+            default="",
+        )
+        self.current_project["resolution"] = pol
+        if hasattr(self, "sb_head_720p"):
+            self.sb_head_720p.setVisible(pol == "head_720p")
+            if pol == "head_720p":
+                self.current_project["head_720p_count"] = int(self.sb_head_720p.value())
+        self.model.save_project(self.current_project)
+        self.render_table()
+
+    def on_head_720p_changed(self, value: int):
+        if not self.current_project:
+            return
+        self.current_project["head_720p_count"] = max(0, min(100, int(value)))
+        self.model.save_project(self.current_project)
+        self.render_table()
+
     def on_points_limit_changed(self, value: int):
         """Lightweight in-memory update when points spinbox value changes; zero table rebuild or disk I/O."""
         if not self.current_project:
@@ -964,15 +1479,32 @@ class BatchGenerateTabWidget(QWidget):
         """Sync all top-bar settings and table row presets/prompts into self.current_project."""
         if not self.current_project:
             return
-        new_dur = int(self.cb_duration.currentText().replace("秒", ""))
+        from models.config_manager import ConfigManager
+        new_dur = self._selected_duration_seconds()
         self.current_project["duration"] = new_dur
         self.current_project["points_cost"] = self.sb_points.value()
         self.current_project["template_id"] = self.cb_template.currentData() or ""
         self.current_project["aspect_ratio"] = self.cb_aspect.currentData() or "9:16"
+        if hasattr(self, "cb_model"):
+            self.current_project["model"] = ConfigManager.normalize_video_model(
+                self.cb_model.currentData() or ConfigManager.DEFAULT_VIDEO_MODEL
+            )
+        if hasattr(self, "cb_voice"):
+            self.current_project["voice_name"] = str(self.cb_voice.currentData() or "").strip()
+        if hasattr(self, "cb_resolution"):
+            self.current_project["resolution"] = ConfigManager.normalize_video_resolution(
+                self.cb_resolution.currentData(),
+                allow_empty=True,
+                allow_head_rule=True,
+                default="",
+            )
+        if hasattr(self, "sb_head_720p"):
+            self.current_project["head_720p_count"] = int(self.sb_head_720p.value())
 
         images = self.current_project.get("images", [])
         for i, img in enumerate(images):
-            img["duration"] = new_dur
+            if not img.get("duration"):
+                img["duration"] = new_dur
             if i < self.table.rowCount():
                 preset_item = self.table.item(i, 4)
                 if preset_item is not None:
@@ -1022,44 +1554,47 @@ class BatchGenerateTabWidget(QWidget):
         cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
         if cm:
             cm.load()
+        from models.config_manager import ConfigManager
         default_mode = getattr(cm, "default_generation_mode", "VIDEO_FRAMES") if cm else "VIDEO_FRAMES"
-        default_model = getattr(cm, "default_video_model", "omni_1_1_flash") if cm else "omni_1_1_flash"
+        project_model = self._get_project_model()
         batch_aspect = self._get_project_aspect()
         task_interval = getattr(cm, "task_interval", 5) if cm else 5
         
+        project_voice = str(self.current_project.get("voice_name") or "").strip()
+        project_voice_style = str(self.current_project.get("voice_style") or "").strip()
+        eff_mode = "VIDEO_REFERENCES" if project_voice else default_mode
+
         for idx, img in enumerate(images):
-            image_path = Path(img.get("path", ""))
-            image_stem = image_path.stem
-            download_name = f"{image_stem}.mp4"
-            
-            # Just create a path in workspace so it's valid for JSON payload parsing by UI.js
-            ws = Path(self.main_window.workspace_dir) if hasattr(self.main_window, 'workspace_dir') else Path('.')
-            project_name = self.current_project.get("name", "批量任务")
-            download_path_obj = ws / project_name / download_name
-            
-            # Check if video already exists on the actual disk location
-            base_path = self.main_window.storage_manager.get_base_path() if hasattr(self.main_window, 'storage_manager') else None
-            if not base_path:
-                base_path = Path.home() / "Downloads"
-            check_path = Path(base_path) / "Flow" / project_name / f"{image_stem}.mp4"
-            
-            if check_path.exists() and check_path.stat().st_size > 0:
+            raw_img = str(img.get("path", "") or "").strip()
+            image_path = Path(raw_img) if raw_img else Path(f"task_{idx + 1}.png")
+            is_done, download_path_obj = self._is_item_video_done(img, index=idx)
+            if is_done:
                 skipped_count += 1
                 continue
-            
+            item_model = self.model.resolve_item_model(self.current_project, img, default_model=project_model)
+            item_res = self.model.resolve_item_resolution(self.current_project, img, index=idx, config_manager=cm)
+            resolved_dl = str(download_path_obj.resolve())
             task_dict = {
                 "_original_index": idx,
                 "index": idx + 1,
                 "prompt": img.get("prompt", ""),
+                "single_prompt": True,
                 "image_name": image_path.name,
-                "local_image_path": str(image_path.resolve()),
-                "duration": img.get("duration", 8),
-                "mode": default_mode,
-                "model": default_model,
+                "local_image_path": str(image_path.resolve()) if raw_img else "",
+                "duration": ConfigManager.snap_duration_for_model(img.get("duration", self.current_project.get("duration", 8)), item_model),
+                "mode": eff_mode,
+                "model": item_model,
+                "resolution": ConfigManager.to_flow_resolution_code(item_res),
+                "_resolution_label": item_res,
                 "interval": task_interval,
                 "aspect_ratio": batch_aspect,
-                "download_path": str(download_path_obj.resolve())
+                "download_path": resolved_dl,
+                "target_video_path": resolved_dl,
             }
+            if project_voice:
+                task_dict["voice_name"] = project_voice
+                if project_voice_style:
+                    task_dict["voice_style"] = project_voice_style
             all_tasks.append(task_dict)
             
         if not all_tasks:
@@ -1069,47 +1604,71 @@ class BatchGenerateTabWidget(QWidget):
                 QMessageBox.warning(self, "提示", "没有可导出的任务。")
             return
             
-        # Partition tasks using First Fit Decreasing (FFD)
+        # Partition tasks using 0/1 Knapsack optimal subset packing (0-point free models chunked cleanly)
         batches = []
         max_batch_points = self.sb_points.value()
         
         class MockCM:
-            def __init__(self, pts, real_cm=None, aspect_override="9:16"):
+            def __init__(self, pts, real_cm=None, aspect_override="9:16", model_override=None):
                 self._real_cm = real_cm
                 self.max_batch_points = pts
                 self.default_generation_mode = getattr(real_cm, "default_generation_mode", "VIDEO_FRAMES") if real_cm else "VIDEO_FRAMES"
                 self.default_aspect_ratio = aspect_override
                 self.batch_default_aspect_ratio = aspect_override
-                self.default_video_model = getattr(real_cm, "default_video_model", "omni_1_1_flash") if real_cm else "omni_1_1_flash"
+                self.default_video_model = model_override or (
+                    getattr(real_cm, "default_video_model", ConfigManager.DEFAULT_VIDEO_MODEL) if real_cm else ConfigManager.DEFAULT_VIDEO_MODEL
+                )
                 self.task_interval = getattr(real_cm, "task_interval", 5) if real_cm else 5
-            def get_points_for_duration(self, dur):
+            def get_points_for_duration(self, dur, model=None, resolution=None):
+                eff_m = model or self.default_video_model
+                if ConfigManager.is_free_video_model(eff_m):
+                    return 0
                 if self._real_cm and hasattr(self._real_cm, "get_points_for_duration"):
-                    return self._real_cm.get_points_for_duration(dur)
-                points_map = {10: 15, 8: 12, 6: 10, 4: 7}
-                return points_map.get(dur, 10)
+                    return self._real_cm.get_points_for_duration(dur, model=eff_m, resolution=resolution)
+                if ConfigManager.is_veo_3_1_lite_ultra_model(eff_m):
+                    return 5
+                if ConfigManager.is_veo_3_1_lite_model(eff_m):
+                    return 10
+                return ConfigManager.omni_1_2_points_for_duration(dur, resolution=resolution)
                 
-        cm_mock = MockCM(max_batch_points, cm, batch_aspect)
+        cm_mock = MockCM(max_batch_points, cm, batch_aspect, model_override=project_model)
         
         def get_task_points(task):
-            return cm_mock.get_points_for_duration(task.get("duration", 4))
+            return cm_mock.get_points_for_duration(
+                task.get("duration", 8),
+                model=task.get("model"),
+                resolution=task.get("resolution") or task.get("_resolution_label"),
+            )
 
-        all_tasks.sort(key=get_task_points, reverse=True)
+        from services.batch_planner import pack_optimal_subset
+        paid_tasks = [t for t in all_tasks if get_task_points(t) > 0]
+        free_tasks = [t for t in all_tasks if get_task_points(t) <= 0]
 
-        for task in all_tasks:
-            pts = get_task_points(task)
-            placed = False
-            for batch in batches:
-                current_batch_pts = sum(get_task_points(t) for t in batch)
-                if current_batch_pts + pts <= max_batch_points:
-                    batch.append(task)
-                    placed = True
-                    break
-            if not placed:
-                batches.append([task])
+        remaining = list(paid_tasks)
+        while remaining:
+            picked = pack_optimal_subset(
+                remaining,
+                get_task_points,
+                max_batch_points,
+                order_key_fn=lambda t: t["_original_index"],
+            )
+            if not picked:
+                remaining.sort(key=lambda t: (-get_task_points(t), t["_original_index"]))
+                picked = [remaining[0]]
+            picked_ids = {id(t) for t in picked}
+            remaining = [t for t in remaining if id(t) not in picked_ids]
+            batches.append(picked)
+
+        if free_tasks:
+            max_sub = int(getattr(cm, "max_subtasks_per_batch", 0) or 0) if cm else 0
+            free_chunk_size = max_sub if max_sub > 0 else 10
+            for start_i in range(0, len(free_tasks), free_chunk_size):
+                batches.append(free_tasks[start_i:start_i + free_chunk_size])
                 
         # Sort back to original chronological index for clear display
         for batch in batches:
             batch.sort(key=lambda t: t["_original_index"])
+        batches.sort(key=lambda b: b[0]["_original_index"] if b else 0)
             
         # Open the standard batch dialog
         dialog = BatchExportDialog(self, batches, cm_mock, skipped_count=skipped_count)
@@ -1133,37 +1692,28 @@ class BatchGenerateTabWidget(QWidget):
                     item.setData(Qt.ItemDataRole.ForegroundRole, None)
 
     def _get_thumbnail_pixmap(self, path_str: str, max_w: int = 104, max_h: int = 66):
-        """Load and cache a smooth thumbnail QPixmap for the given image path."""
-        if not path_str or not os.path.exists(path_str):
+        """Load and cache a smooth thumbnail QPixmap via shared L1/L2 thumb_cache."""
+        if not path_str:
             return None
         try:
-            mtime = os.path.getmtime(path_str)
-            cache_key = (path_str, mtime, max_w, max_h)
-            if cache_key in self._thumb_cache:
-                return self._thumb_cache[cache_key]
-
-            pix = QPixmap(path_str)
-            if pix.isNull():
-                # Fallback via Pillow for special WebP/EXIF formats
-                from PIL import Image, ImageOps
-                from PyQt6.QtGui import QImage
-                with Image.open(path_str) as pil_img:
-                    pil_img = ImageOps.exif_transpose(pil_img)
-                    pil_img = pil_img.convert("RGBA")
-                    data = pil_img.tobytes("raw", "RGBA")
-                    qimg = QImage(data, pil_img.width, pil_img.height, QImage.Format.Format_RGBA8888).copy()
-                    pix = QPixmap.fromImage(qimg)
-
-            if not pix.isNull():
-                thumb = pix.scaled(
-                    max_w, max_h,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation
-                )
-                if len(self._thumb_cache) > 500:
-                    self._thumb_cache.clear()
-                self._thumb_cache[cache_key] = thumb
+            from services.thumb_cache import load_scaled_pixmap_cached
+            thumb = load_scaled_pixmap_cached(path_str, max_w=max_w, max_h=max_h)
+            if not thumb.isNull():
                 return thumb
+            if not os.path.exists(path_str):
+                return None
+            # Fallback via Pillow for special WebP/EXIF formats
+            from PIL import Image, ImageOps
+            from PyQt6.QtGui import QImage
+            with Image.open(path_str) as pil_img:
+                pil_img = ImageOps.exif_transpose(pil_img)
+                pil_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+                pil_img = pil_img.convert("RGBA")
+                data = pil_img.tobytes("raw", "RGBA")
+                qimg = QImage(data, pil_img.width, pil_img.height, QImage.Format.Format_RGBA8888).copy()
+                pix = QPixmap.fromImage(qimg)
+            if not pix.isNull():
+                return pix
         except Exception as e:
             logger.debug(f"Failed to load thumbnail for {path_str}: {e}")
         return None
@@ -1246,18 +1796,51 @@ class BatchGenerateTabWidget(QWidget):
             images = self.current_project["images"]
             self.table.setRowCount(len(images))
             
-            project_name = self.current_project.get("name", "批量任务")
-            # Get the actual base storage path where Chrome downloads（只取一次）
-            base_path = self.main_window.storage_manager.get_base_path() if hasattr(self.main_window, 'storage_manager') else None
-            if not base_path:
-                base_path = Path.home() / "Downloads"
+            project_model = self._get_project_model()
             self.table.setUpdatesEnabled(False)
-            
+            from models.config_manager import ConfigManager as _CMBatchTbl
+            cm_render = getattr(self.main_window, "config_manager", None) if self.main_window else None
+            prelisted_videos = self._build_project_video_lookup(self.current_project)
+            pending_cnt = 0
+            pending_pts = 0
+            total_pts = 0
+            c720_pend = 0
+            c360_pend = 0
+
             for i, img in enumerate(images):
                 raw_path = img.get("path", "")
-                image_path = Path(raw_path)
+                image_path = Path(raw_path) if raw_path else Path(f"task_{i + 1}.png")
                 name = image_path.name
-                dur = f"{img.get('duration', 8)}秒"
+                row_dur = int(img.get("duration", self.current_project.get("duration", 8)) or 8)
+                item_model = self.model.resolve_item_model(self.current_project, img, default_model=project_model)
+                item_res = self.model.resolve_item_resolution(self.current_project, img, index=i, config_manager=cm_render)
+                if cm_render and hasattr(cm_render, "get_points_for_duration"):
+                    row_pts = int(cm_render.get_points_for_duration(row_dur, model=item_model, resolution=item_res))
+                elif _CMBatchTbl.is_free_video_model(item_model):
+                    row_pts = 0
+                elif _CMBatchTbl.is_veo_3_1_lite_ultra_model(item_model):
+                    row_pts = 5
+                elif _CMBatchTbl.is_veo_3_1_lite_model(item_model):
+                    row_pts = 10
+                else:
+                    row_pts = int(_CMBatchTbl.omni_1_2_points_for_duration(row_dur, resolution=item_res))
+                is_done, resolved_dl = self._is_item_video_done(
+                    img,
+                    index=i,
+                    prelisted_videos=prelisted_videos,
+                )
+                total_pts += row_pts
+                if not is_done:
+                    pending_cnt += 1
+                    pending_pts += row_pts
+                    if item_res == "360p":
+                        c360_pend += 1
+                    else:
+                        c720_pend += 1
+                dur = f"{row_dur}秒 · 360p · {row_pts}分" if item_res == "360p" else f"{row_dur}秒 · {row_pts}分"
+                if img.get("model") and item_model != project_model:
+                    m_short = "Ultra免费" if item_model == _CMBatchTbl.FREE_ULTRA_VIDEO_MODEL else item_model
+                    dur = f"{dur}\n[{m_short}]"
                 prompt = img.get("prompt", "")
                 row_tpl_id = img.get("template_id", "")
                 
@@ -1270,19 +1853,22 @@ class BatchGenerateTabWidget(QWidget):
                 # Col 1: 图片预览（由 ThumbnailDelegate 按需绘制，单击查看大图）
                 thumb_item = QTableWidgetItem("")
                 thumb_item.setData(Qt.ItemDataRole.UserRole, raw_path if os.path.exists(raw_path) else "")
-                thumb_item.setToolTip(f"🔍 点击查看大图预览\n文件: {name}\n路径: {raw_path}")
+                thumb_item.setToolTip(f"🔍 点击查看大图预览\n文件: {name}\n图片路径: {raw_path}\n模型: {item_model}\n下载路径: {resolved_dl}")
                 thumb_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 self.table.setItem(i, 1, thumb_item)
 
                 # Col 2: 图片名称
                 name_item = QTableWidgetItem(name)
-                name_item.setToolTip(f"双击查看大图\n完整路径: {raw_path}")
+                name_item.setToolTip(f"双击查看大图\n图片路径: {raw_path}\n模型: {item_model}\n下载路径: {resolved_dl}")
                 name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.table.setItem(i, 2, name_item)
 
-                # Col 3: 时长
+                # Col 3: 时长 & 积分
                 dur_item = QTableWidgetItem(dur)
                 dur_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                dur_item.setToolTip(
+                    f"时长: {row_dur}秒\n分辨率: {item_res}\n预计消耗: {row_pts} 积分\n模型: {item_model}\n右键可单独修改本行时长/模型/下载路径"
+                )
                 dur_item.setFlags(dur_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.table.setItem(i, 3, dur_item)
 
@@ -1308,14 +1894,29 @@ class BatchGenerateTabWidget(QWidget):
                 op_item = QTableWidgetItem("")
                 op_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 self.table.setItem(i, 6, op_item)
-                # Chrome 下载目录（已在循环外计算一次）
-                    
-                check_path = Path(base_path) / "Flow" / project_name / f"{image_path.stem}.mp4"
-                
-                if check_path.exists() and check_path.stat().st_size > 0:
+                if is_done:
                     self.change_row_color(i, copied=True)
                 else:
                     self.change_row_color(i, copied=False)
+            if hasattr(self, "lbl_batch_points_summary"):
+                if images:
+                    res_part = ""
+                    if c360_pend and c720_pend:
+                        res_part = f"（720p×{c720_pend} + 360p×{c360_pend}）"
+                    elif c360_pend:
+                        res_part = "（全 360p）"
+                    if pending_cnt == len(images):
+                        self.lbl_batch_points_summary.setText(f"⚡ 共 {len(images)} 条 · 预计 {pending_pts} 积分{res_part}")
+                    else:
+                        self.lbl_batch_points_summary.setText(f"⚡ 待生成 {pending_cnt}/{len(images)} 条 · 预计 {pending_pts} 积分{res_part}")
+                    self.lbl_batch_points_summary.setToolTip(
+                        f"全部 {len(images)} 条总计: {total_pts} 积分\n"
+                        f"待生成 {pending_cnt} 条预计: {pending_pts} 积分（720p: {c720_pend} / 360p: {c360_pend}）"
+                    )
+                    self.lbl_batch_points_summary.setVisible(True)
+                else:
+                    self.lbl_batch_points_summary.setText("")
+                    self.lbl_batch_points_summary.setVisible(False)
         finally:
             self.table.setUpdatesEnabled(True)
             self._is_rendering_table = False
@@ -1324,61 +1925,393 @@ class BatchGenerateTabWidget(QWidget):
         self._sync_ui_to_current_project()
         self.model.save_project(self.current_project)
         img = self.current_project["images"][index]
-        image_path = Path(img.get("path", ""))
-        ws = Path(self.main_window.workspace_dir) if hasattr(self.main_window, 'workspace_dir') else Path('.')
-        project_name = self.current_project.get("name", "批量任务")
-        download_path = str((ws / project_name / f"{image_path.stem}.mp4").resolve())
+        raw_p = str(img.get("path", "") or "").strip()
+        image_path = Path(raw_p) if raw_p else Path(f"task_{index + 1}.png")
         cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
         if cm:
             cm.load()
         default_mode = getattr(cm, "default_generation_mode", "VIDEO_FRAMES") if cm else "VIDEO_FRAMES"
-        default_model = getattr(cm, "default_video_model", "omni_1_1_flash") if cm else "omni_1_1_flash"
+        project_model = self._get_project_model()
+        item_model = self.model.resolve_item_model(self.current_project, img, default_model=project_model)
         batch_aspect = self._get_project_aspect()
         task_interval = getattr(cm, "task_interval", 5) if cm else 5
-        data = [{
+        resolved_img_path = str(image_path.resolve()) if raw_p else ""
+        download_path = str(self._resolve_item_download_path(img, index=index).resolve())
+        project_voice = str(self.current_project.get("voice_name") or "").strip()
+        project_voice_style = str(self.current_project.get("voice_style") or "").strip()
+        from models.config_manager import ConfigManager as _CMOne
+        item_res = self.model.resolve_item_resolution(self.current_project, img, index=index, config_manager=cm)
+        one_item = {
             "prompt": img.get("prompt", ""),
+            "single_prompt": True,
             "image": image_path.name,
-            "duration": img.get("duration", 8),
-            "mode": default_mode,
-            "model": default_model,
+            "image_name": image_path.name,
+            "local_image_path": resolved_img_path,
+            "duration": _CMOne.snap_duration_for_model(img.get("duration", self.current_project.get("duration", 8)), item_model),
+            "mode": "VIDEO_REFERENCES" if project_voice else default_mode,
+            "model": item_model,
+            "resolution": _CMOne.to_flow_resolution_code(item_res),
             "interval": task_interval,
             "aspect_ratio": batch_aspect,
-            "download_path": download_path
-        }]
+            "download_path": download_path,
+            "target_video_path": download_path,
+        }
+        if project_voice:
+            one_item["voice_name"] = project_voice
+            if project_voice_style:
+                one_item["voice_style"] = project_voice_style
+        data = [one_item]
         json_str = json.dumps(data, ensure_ascii=False, indent=2)
         QGuiApplication.clipboard().setText(json_str)
         QMessageBox.information(self, "复制成功", "单条 JSON 已复制到剪贴板！")
         
-    def export_all_json(self):
-        if not self.current_project: return
-        self._sync_ui_to_current_project()
-        self.model.save_project(self.current_project)
-        images = self.current_project["images"]
-        if not images: return
-        
-        ws = Path(self.main_window.workspace_dir) if hasattr(self.main_window, 'workspace_dir') else Path('.')
-        project_name = self.current_project.get("name", "批量任务")
+    def build_all_projects_export_payload(self, *, skip_completed: bool = True) -> tuple[list[dict], int, int]:
+        """Builds a combined JSON task list across ALL batch projects in self.model.projects.
+        Returns (tasks_list, projects_included_count, skipped_completed_count).
+        """
+        if self.current_project:
+            self._sync_ui_to_current_project()
+            self.model.save_project(self.current_project)
         cm = getattr(self.main_window, "config_manager", None) if self.main_window else None
         if cm:
             cm.load()
         default_mode = getattr(cm, "default_generation_mode", "VIDEO_FRAMES") if cm else "VIDEO_FRAMES"
-        default_model = getattr(cm, "default_video_model", "omni_1_1_flash") if cm else "omni_1_1_flash"
-        batch_aspect = self._get_project_aspect()
         task_interval = getattr(cm, "task_interval", 5) if cm else 5
-        out = []
-        for i in images:
-            image_path = Path(i.get("path", ""))
-            download_path = str((ws / project_name / f"{image_path.stem}.mp4").resolve())
-            out.append({
-                "prompt": i.get("prompt", ""), 
-                "image": image_path.name, 
-                "duration": i.get("duration", 8), 
-                "mode": default_mode,
-                "model": default_model,
-                "interval": task_interval,
-                "aspect_ratio": batch_aspect,
-                "download_path": download_path
-            })
-            
+
+        out: list[dict] = []
+        projects_used = 0
+        skipped_count = 0
+
+        for proj in (self.model.projects or []):
+            images = proj.get("images") or []
+            if not images:
+                continue
+            proj_model = self._get_project_model(proj)
+            proj_aspect = self._get_project_aspect(proj)
+            proj_dur = int(proj.get("duration", 8) or 8)
+            proj_name = str(proj.get("name") or "批量任务").strip() or "批量任务"
+            proj_voice = str(proj.get("voice_name") or "").strip()
+            proj_voice_style = str(proj.get("voice_style") or "").strip()
+            proj_mode = "VIDEO_REFERENCES" if proj_voice else default_mode
+            proj_added = 0
+            from models.config_manager import ConfigManager as _CMAll
+            for idx, img in enumerate(images):
+                if skip_completed:
+                    is_done, _found_path = self._is_item_video_done(img, index=idx, project=proj)
+                    if is_done:
+                        skipped_count += 1
+                        continue
+                raw_p = str(img.get("path", "") or "").strip()
+                image_path = Path(raw_p) if raw_p else Path(f"task_{idx + 1}.png")
+                resolved_img_path = str(image_path.resolve()) if raw_p else ""
+                item_model = self.model.resolve_item_model(proj, img, default_model=proj_model)
+                item_res = self.model.resolve_item_resolution(proj, img, index=idx, config_manager=cm)
+                download_path = str(self._resolve_item_download_path(img, index=idx, project=proj).resolve())
+                entry = {
+                    "project_name": proj_name,
+                    "prompt": img.get("prompt", ""),
+                    "single_prompt": True,
+                    "image": image_path.name,
+                    "image_name": image_path.name,
+                    "local_image_path": resolved_img_path,
+                    "duration": _CMAll.snap_duration_for_model(img.get("duration", proj_dur), item_model),
+                    "mode": proj_mode,
+                    "model": item_model,
+                    "resolution": _CMAll.to_flow_resolution_code(item_res),
+                    "interval": task_interval,
+                    "aspect_ratio": proj_aspect,
+                    "download_path": download_path,
+                    "target_video_path": download_path,
+                }
+                if proj_voice:
+                    entry["voice_name"] = proj_voice
+                    if proj_voice_style:
+                        entry["voice_style"] = proj_voice_style
+                out.append(entry)
+                proj_added += 1
+            if proj_added > 0:
+                projects_used += 1
+
+        return out, projects_used, skipped_count
+
+    def export_all_json(self):
+        """Exports pending tasks across ALL batch projects in the left list into one JSON array."""
+        if not self.model.projects:
+            QMessageBox.warning(self, "提示", "当前左侧还没有任何批量任务。")
+            return
+
+        out, projects_used, skipped_count = self.build_all_projects_export_payload(skip_completed=True)
+        if not out:
+            if skipped_count > 0:
+                QMessageBox.information(
+                    self,
+                    "提示",
+                    f"全部 {len(self.model.projects)} 个批量任务的 {skipped_count} 个视频均已生成完成，无需再次导出！",
+                )
+            else:
+                QMessageBox.warning(self, "提示", "所有批量任务中均没有可导出的图片条目。")
+            return
+
         QGuiApplication.clipboard().setText(json.dumps(out, ensure_ascii=False, indent=2))
-        QMessageBox.information(self, "复制成功", "已复制全部任务 JSON！")
+        skip_note = f"\n• 已自动跳过已完成视频：{skipped_count} 条" if skipped_count > 0 else ""
+        QMessageBox.information(
+            self,
+            "复制成功",
+            f"✅ 已将全部批量任务的待生成 JSON 合并复制到剪贴板！\n\n"
+            f"• 包含批量任务数：{projects_used} 个（总任务 {len(self.model.projects)} 个）\n"
+            f"• 导出待生成条目：{len(out)} 条"
+            f"{skip_note}",
+        )
+
+    def open_batch_relocate_dialog(self):
+        """Opens the Batch Generate video relocation dialog (BrowserDownload/Flow/<task>/ -> BatchDir/<task>/)."""
+        if self.current_project:
+            self._sync_ui_to_current_project()
+            self.model.save_project(self.current_project)
+        dlg = BatchRelocateDialog(self, parent=self)
+        dlg.exec()
+        if self.current_project:
+            self.render_table()
+
+
+class BatchRelocateDialog(QDialog):
+    """Dialog to scan `<browser_download_dir>/Flow/<task_name>/` and relocate generated videos
+    into `<batch_generate_dir>/<task_name>/` for all Batch Generate projects."""
+
+    def __init__(self, batch_tab: BatchGenerateTabWidget, parent=None):
+        super().__init__(parent or batch_tab)
+        self.batch_tab = batch_tab
+        self.mw = getattr(batch_tab, "main_window", None)
+        self.cm = getattr(self.mw, "config_manager", None) if self.mw else None
+        self.report = None
+        self.setWindowTitle("🔍 批量生成视频一键归位")
+        self.resize(900, 560)
+        self._init_ui()
+        self.refresh_scan()
+
+    def _init_ui(self):
+        self.setStyleSheet("""
+            QDialog { background-color: #FAF6F0; color: #5D4037; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+            QGroupBox { font-weight: bold; font-size: 12px; border: 1px solid #D7CCC8; border-radius: 6px; margin-top: 6px; padding-top: 10px; background-color: white; }
+            QLabel { font-size: 12px; color: #5D4037; }
+            QLineEdit { background-color: white; border: 1px solid #D7CCC8; border-radius: 4px; padding: 4px 8px; font-size: 12px; color: #5D4037; }
+            QTableWidget { background-color: white; border: 1px solid #EFEBE9; border-radius: 4px; font-size: 12px; }
+            QHeaderView::section { background-color: #EFEBE9; color: #5D4037; font-weight: bold; padding: 5px; border: 1px solid #D7CCC8; }
+            QPushButton { background-color: #E0A96D; color: white; border: none; border-radius: 4px; padding: 5px 12px; font-size: 12px; font-weight: bold; }
+            QPushButton:hover { background-color: #D2904C; }
+        """)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        # 1. Source & Destination path controls (synced directly with Unified Settings / ConfigManager)
+        grp_paths = QGroupBox("📁 归位路径配置（修改后自动同步到「统一设置」）")
+        pl = QVBoxLayout(grp_paths)
+        pl.setContentsMargins(10, 10, 10, 10)
+        pl.setSpacing(6)
+
+        row_src = QHBoxLayout()
+        row_src.addWidget(QLabel("<b>📥 浏览器下载目录:</b>"))
+        self.edt_dl_dir = QLineEdit()
+        self.edt_dl_dir.setReadOnly(True)
+        self.edt_dl_dir.setPlaceholderText("留空默认扫描系统 Downloads/Flow/<任务名称>/ ...")
+        row_src.addWidget(self.edt_dl_dir, 1)
+        b_pick_src = QPushButton("📂 选择")
+        b_pick_src.setStyleSheet("background-color: #2563EB; color: white;")
+        b_pick_src.clicked.connect(self._pick_browser_dl_dir)
+        row_src.addWidget(b_pick_src)
+        b_open_src = QPushButton("📁 打开 Flow")
+        b_open_src.setStyleSheet("background-color: #64748B; color: white;")
+        b_open_src.clicked.connect(self._open_flow_source_dir)
+        row_src.addWidget(b_open_src)
+        pl.addLayout(row_src)
+
+        self.lbl_flow_hint = QLabel("")
+        self.lbl_flow_hint.setStyleSheet("font-size: 11px; color: #64748B;")
+        pl.addWidget(self.lbl_flow_hint)
+
+        row_dst = QHBoxLayout()
+        row_dst.addWidget(QLabel("<b>🚀 批量生成目录:</b>"))
+        self.edt_out_dir = QLineEdit()
+        self.edt_out_dir.setReadOnly(True)
+        self.edt_out_dir.setPlaceholderText("归位目标根目录（每个任务自动归位到 <此目录>/<任务名称>/）...")
+        row_dst.addWidget(self.edt_out_dir, 1)
+        b_pick_dst = QPushButton("📂 选择")
+        b_pick_dst.setStyleSheet("background-color: #2563EB; color: white;")
+        b_pick_dst.clicked.connect(self._pick_batch_out_dir)
+        row_dst.addWidget(b_pick_dst)
+        b_open_dst = QPushButton("📁 打开目录")
+        b_open_dst.setStyleSheet("background-color: #64748B; color: white;")
+        b_open_dst.clicked.connect(self._open_batch_out_dir)
+        row_dst.addWidget(b_open_dst)
+        pl.addLayout(row_dst)
+        lay.addWidget(grp_paths)
+
+        # 2. Summary row
+        sum_row = QHBoxLayout()
+        self.lbl_tot_proj = QLabel("任务数: <b>0</b>")
+        self.lbl_already = QLabel("✅ 已归位: <b>0</b>")
+        self.lbl_already.setStyleSheet("color: #059669; font-weight: bold;")
+        self.lbl_pending = QLabel("⚠️ 待归位: <b>0</b>")
+        self.lbl_pending.setStyleSheet("color: #D97706; font-weight: bold;")
+        self.lbl_missing = QLabel("❌ 缺失: <b>0</b>")
+        self.lbl_missing.setStyleSheet("color: #DC2626; font-weight: bold;")
+        sum_row.addWidget(self.lbl_tot_proj)
+        sum_row.addSpacing(14)
+        sum_row.addWidget(self.lbl_already)
+        sum_row.addSpacing(14)
+        sum_row.addWidget(self.lbl_pending)
+        sum_row.addSpacing(14)
+        sum_row.addWidget(self.lbl_missing)
+        sum_row.addStretch(1)
+        lay.addLayout(sum_row)
+
+        # 3. Projects table
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["任务名称", "总条目", "✅ 已归位", "⚠️ 待归位", "❌ 缺失", "Flow 来源子文件夹", "操作"])
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(0, 150)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        lay.addWidget(self.table, 1)
+
+        # 4. Bottom buttons
+        bot = QHBoxLayout()
+        self.btn_relocate_all = QPushButton("📦 一键全部归位")
+        self.btn_relocate_all.setStyleSheet("background-color: #10B981; color: white; font-weight: bold; padding: 6px 16px;")
+        self.btn_relocate_all.clicked.connect(self._do_relocate_all)
+        bot.addWidget(self.btn_relocate_all)
+
+        b_rescan = QPushButton("🔄 重新扫描")
+        b_rescan.clicked.connect(self.refresh_scan)
+        bot.addWidget(b_rescan)
+        bot.addStretch(1)
+        b_close = QPushButton("关闭")
+        b_close.clicked.connect(self.accept)
+        bot.addWidget(b_close)
+        lay.addLayout(bot)
+
+    def _pick_browser_dl_dir(self):
+        cur = self.edt_dl_dir.text().strip()
+        start = cur if cur and os.path.isdir(cur) else ""
+        chosen = QFileDialog.getExistingDirectory(self, "选择浏览器下载根目录（含 Flow 文件夹）", start)
+        if chosen and self.cm:
+            self.cm.batch_browser_download_dir = chosen
+            self.cm.save()
+            self.refresh_scan()
+
+    def _pick_batch_out_dir(self):
+        cur = self.edt_out_dir.text().strip()
+        start = cur if cur and os.path.isdir(cur) else ""
+        chosen = QFileDialog.getExistingDirectory(self, "选择批量生成视频目标目录", start)
+        if chosen and self.cm:
+            self.cm.batch_generate_dir = chosen
+            self.cm.save()
+            self.refresh_scan()
+
+    def _open_flow_source_dir(self):
+        if self.report and self.report.get("flow_root"):
+            p = Path(self.report["flow_root"])
+            target = p if p.is_dir() else p.parent
+            if target.is_dir():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+                return
+        QMessageBox.information(self, "提示", "尚未找到浏览器下载 Flow 目录，请先选择浏览器下载目录。")
+
+    def _open_batch_out_dir(self):
+        raw = self.edt_out_dir.text().strip()
+        if raw:
+            p = Path(raw)
+            p.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+        else:
+            QMessageBox.information(self, "提示", "请先选择「🚀 批量生成目录」。")
+
+    def refresh_scan(self):
+        if self.cm:
+            self.cm.load()
+        batch_dir, base_path = self.batch_tab._get_batch_output_roots()
+        dl_dir = self.batch_tab._get_batch_browser_download_dir()
+        self.edt_dl_dir.setText(dl_dir)
+        self.edt_out_dir.setText(batch_dir or base_path)
+
+        self.report = self.batch_tab.model.scan_relocate_status(
+            browser_download_dir=dl_dir,
+            batch_generate_dir=batch_dir,
+            fallback_base_path=base_path,
+        )
+        flow_root = self.report.get("flow_root", "")
+        exists_tag = "✅ 目录存在" if self.report.get("flow_root_exists") else "⚠️ 目录暂不存在"
+        self.lbl_flow_hint.setText(f"当前扫描 Flow 路径：{flow_root}（{exists_tag}）")
+
+        self.lbl_tot_proj.setText(f"总任务数: <b>{self.report['total_projects']}</b>")
+        self.lbl_already.setText(f"✅ 已归位: <b>{self.report['already_count']}</b>")
+        self.lbl_pending.setText(f"⚠️ 待归位: <b>{self.report['pending_count']}</b>")
+        self.lbl_missing.setText(f"❌ 缺失: <b>{self.report['missing_count']}</b>")
+
+        pending_tot = self.report["pending_count"]
+        if pending_tot > 0:
+            self.btn_relocate_all.setEnabled(True)
+            self.btn_relocate_all.setText(f"📦 一键全部归位 ({pending_tot} 个待归位视频)")
+            self.btn_relocate_all.setStyleSheet("background-color: #10B981; color: white; font-weight: bold; padding: 6px 16px;")
+        else:
+            self.btn_relocate_all.setEnabled(False)
+            self.btn_relocate_all.setText("📦 暂无待归位视频")
+            self.btn_relocate_all.setStyleSheet("background-color: #9CA3AF; color: white; font-weight: bold; padding: 6px 16px;")
+
+        rows = self.report.get("projects_reports") or []
+        self.table.setRowCount(len(rows))
+        for r, pr in enumerate(rows):
+            self.table.setItem(r, 0, QTableWidgetItem(pr["project_name"]))
+            self.table.setItem(r, 1, QTableWidgetItem(str(pr["total_items"])))
+            self.table.setItem(r, 2, QTableWidgetItem(str(pr["already_count"])))
+            self.table.setItem(r, 3, QTableWidgetItem(str(pr["pending_count"])))
+            self.table.setItem(r, 4, QTableWidgetItem(str(pr["missing_count"])))
+            src_txt = pr["source_folder"] + (" (已找到)" if pr["source_exists"] else " (未找到)")
+            it_src = QTableWidgetItem(src_txt)
+            it_src.setToolTip(f"来源: {pr['source_folder']}\n目标: {pr['dest_folder']}")
+            self.table.setItem(r, 5, it_src)
+
+            op_w = QWidget()
+            op_l = QHBoxLayout(op_w)
+            op_l.setContentsMargins(3, 2, 3, 2)
+            op_l.setSpacing(4)
+            if pr["pending_count"] > 0:
+                b_one = QPushButton("📦 归位")
+                b_one.setStyleSheet("background-color: #10B981; color: white; padding: 3px 8px; font-size: 11px;")
+                b_one.clicked.connect(lambda _=False, rep=pr: self._do_relocate_single(rep))
+                op_l.addWidget(b_one)
+            b_open = QPushButton("📂 目录")
+            b_open.setStyleSheet("background-color: #64748B; color: white; padding: 3px 8px; font-size: 11px;")
+            b_open.clicked.connect(lambda _=False, dst=pr["dest_folder"]: (Path(dst).mkdir(parents=True, exist_ok=True), QDesktopServices.openUrl(QUrl.fromLocalFile(dst))))
+            op_l.addWidget(b_open)
+            self.table.setCellWidget(r, 6, op_w)
+
+    def _do_relocate_single(self, proj_rep: dict):
+        res = self.batch_tab.model.relocate_videos(proj_rep)
+        moved = res["moved_count"]
+        errs = res["errors"]
+        msg = f"✅ 任务「{proj_rep['project_name']}」成功归位 {moved} 个视频！" if moved > 0 else "暂无可归位视频。"
+        if errs:
+            msg += "\n\n部分失败：\n" + "\n".join(errs)
+        QMessageBox.information(self, "单任务归位结果", msg)
+        self.refresh_scan()
+        if self.batch_tab.current_project:
+            self.batch_tab.render_table()
+
+    def _do_relocate_all(self):
+        if not self.report:
+            return
+        res = self.batch_tab.model.relocate_videos(self.report)
+        moved = res["moved_count"]
+        errs = res["errors"]
+        msg = f"🎉 已成功归位 {moved} 个批量生成视频到对应任务文件夹！" if moved > 0 else "暂无可归位视频。"
+        if errs:
+            msg += "\n\n部分文件归位出错：\n" + "\n".join(errs)
+        QMessageBox.information(self, "一键归位完成", msg)
+        self.refresh_scan()
+        if self.batch_tab.current_project:
+            self.batch_tab.render_table()

@@ -63,8 +63,21 @@ class ProjectModel:
         self.prompt_template = ""
         self.selected_template_id = ""
         self.selected_motion_id = ""
+        self.selected_voice = ""        # Per-project Google Flow Ingredients voice name (e.g. "Achernar" or custom voice)
+        self.selected_voice_style = ""  # Optional custom performance style ("自定义演绎风格")
+        self.selected_resolution = ""   # ""=follow global | "720p" | "360p" | "head_720p"
+        self.head_720p_count = 3        # Used when selected_resolution == "head_720p"
+        self.default_repeat_count = 1   # Default per-segment repeat generation count (1..26)
         self.enable_end_frame = None  # None: follow config, True/False: explicit project override
         self.custom_srt_text = ""     # 用户自定义断行后的文本（仅用于最终合并生成 SRT 字幕，不影响分句与文案核对）
+        # 批量 Reels 标题卡片（Canva AI 设计）与电话卡片（本地匹配）字段
+        self.title_brief = ""           # 导入的标题文字与设计备注（引号内优先识别为标题正文）
+        self.title_spoken_text = ""     # 提取或指定的标题纯文本（用于匹配开头逐词时间轴计算结束秒数）
+        self.title_card_path = ""       # 透明 PNG 标题卡片本地文件路径
+        self.title_card_end_sec = None  # None: 自动按标题文案逐词对齐推导；float: 用户/AI 显式指定秒数
+        self.phone_card_name = ""       # 导入的电话卡片名称（在本地电话卡片目录中按名称匹配）
+        self.phone_card_path = ""       # 透明 PNG 电话卡片本地文件路径
+        self.phone_card_start_sec = 30.0  # 默认从 30.0 秒开始叠加至视频结束
         
         # Load existing metadata if available
         self.load()
@@ -87,8 +100,44 @@ class ProjectModel:
                     self.prompt_template = data.get("prompt_template", self.prompt_template)
                     self.selected_template_id = data.get("selected_template_id", "")
                     self.selected_motion_id = data.get("selected_motion_id", "")
+                    self.selected_voice = str(data.get("selected_voice", "") or "").strip()
+                    self.selected_voice_style = str(data.get("selected_voice_style", "") or "").strip()
+                    from models.config_manager import ConfigManager
+                    self.selected_resolution = ConfigManager.normalize_video_resolution(
+                        data.get("selected_resolution", ""),
+                        allow_empty=True,
+                        allow_head_rule=True,
+                        default="",
+                    )
+                    self.head_720p_count = ConfigManager._clamp_int(
+                        data.get("head_720p_count", ConfigManager.DEFAULT_HEAD_720P_COUNT),
+                        0,
+                        100,
+                        ConfigManager.DEFAULT_HEAD_720P_COUNT,
+                    )
+                    self.default_repeat_count = ConfigManager._clamp_int(
+                        data.get("default_repeat_count", 1),
+                        1,
+                        26,
+                        1,
+                    )
                     self.enable_end_frame = data.get("enable_end_frame", None)
                     self.custom_srt_text = str(data.get("custom_srt_text", "") or "")
+                    self.title_brief = str(data.get("title_brief", "") or "")
+                    self.title_spoken_text = str(data.get("title_spoken_text", "") or "")
+                    self.title_card_path = str(data.get("title_card_path", "") or "").strip()
+                    raw_end = data.get("title_card_end_sec", None)
+                    try:
+                        self.title_card_end_sec = float(raw_end) if raw_end not in (None, "") else None
+                    except (TypeError, ValueError):
+                        self.title_card_end_sec = None
+                    self.phone_card_name = str(data.get("phone_card_name", "") or "").strip()
+                    self.phone_card_path = str(data.get("phone_card_path", "") or "").strip()
+                    raw_pstart = data.get("phone_card_start_sec", 30.0)
+                    try:
+                        self.phone_card_start_sec = float(raw_pstart) if raw_pstart not in (None, "") else 30.0
+                    except (TypeError, ValueError):
+                        self.phone_card_start_sec = 30.0
 
                 # 记录「刚读到的内容」，之后内容未修改的 save() 可直接跳过写盘
                 try:
@@ -119,8 +168,21 @@ class ProjectModel:
             "prompt_template": self.prompt_template,
             "selected_template_id": self.selected_template_id,
             "selected_motion_id": self.selected_motion_id,
+            "selected_voice": str(getattr(self, "selected_voice", "") or "").strip(),
+            "selected_voice_style": str(getattr(self, "selected_voice_style", "") or "").strip(),
+            "selected_resolution": str(getattr(self, "selected_resolution", "") or "").strip(),
+            "head_720p_count": int(getattr(self, "head_720p_count", 3) if getattr(self, "head_720p_count", 3) is not None else 3),
+            "default_repeat_count": max(1, min(26, int(getattr(self, "default_repeat_count", 1) or 1))),
             "custom_srt_text": getattr(self, "custom_srt_text", "") or "",
+            "title_brief": getattr(self, "title_brief", "") or "",
+            "title_spoken_text": getattr(self, "title_spoken_text", "") or "",
+            "title_card_path": str(getattr(self, "title_card_path", "") or "").strip(),
+            "phone_card_name": str(getattr(self, "phone_card_name", "") or "").strip(),
+            "phone_card_path": str(getattr(self, "phone_card_path", "") or "").strip(),
+            "phone_card_start_sec": float(getattr(self, "phone_card_start_sec", 30.0) if getattr(self, "phone_card_start_sec", 30.0) is not None else 30.0),
         }
+        if getattr(self, "title_card_end_sec", None) is not None:
+            data["title_card_end_sec"] = float(self.title_card_end_sec)
         if self.enable_end_frame is not None:
             data["enable_end_frame"] = self.enable_end_frame
         return json.dumps(data, indent=4, ensure_ascii=False)
@@ -313,6 +375,37 @@ class ProjectModel:
                 if new_p is not None:
                     seg[key] = new_p
                     changed += 1
+            raw_refs = seg.get("reference_images")
+            if isinstance(raw_refs, list) and raw_refs:
+                new_refs = []
+                for rf in raw_refs:
+                    if isinstance(rf, str):
+                        if rf in name_mapping:
+                            new_refs.append(name_mapping[rf])
+                            changed += 1
+                        else:
+                            new_p = self._remap_path_value(rf, name_mapping)
+                            if new_p is not None:
+                                new_refs.append(new_p)
+                                changed += 1
+                            else:
+                                new_refs.append(rf)
+                    elif isinstance(rf, dict):
+                        rf_copy = dict(rf)
+                        for nk in ("name", "displayName", "image_name"):
+                            v = rf_copy.get(nk)
+                            if isinstance(v, str) and v in name_mapping:
+                                rf_copy[nk] = name_mapping[v]
+                                changed += 1
+                        for pk in ("local_image_path", "path"):
+                            new_p = self._remap_path_value(rf_copy.get(pk), name_mapping)
+                            if new_p is not None:
+                                rf_copy[pk] = new_p
+                                changed += 1
+                        new_refs.append(rf_copy)
+                    else:
+                        new_refs.append(rf)
+                seg["reference_images"] = new_refs
         return changed
 
     def rename_images(self, start_idx=None, return_next_idx=False):
@@ -421,3 +514,221 @@ class ProjectModel:
                 
         self.associated_media = final_media
         self.save()
+
+    # ── 稳定片段编号与前后补录子片段（如 11-前 / 11-后） ─────────────────────────
+    @staticmethod
+    def get_segment_key(seg, idx: int) -> str:
+        """Returns the stable video stem/key for a segment (e.g. '01', '11', '11-前', '11-后').
+        Legacy segments without an explicit `segment_key` fall back to zero-padded 1-based index.
+        """
+        if isinstance(seg, dict):
+            raw = str(seg.get("segment_key") or "").strip()
+            if raw:
+                return raw
+        return f"{int(idx) + 1:02d}"
+
+    @classmethod
+    def get_segment_display_label(cls, seg, idx: int, *, compact_digits: bool = False) -> str:
+        """Human-friendly segment label for tables/lists ('11', '11-前', '11-后')."""
+        key = cls.get_segment_key(seg, idx)
+        if compact_digits and key.isdigit():
+            return str(int(key))
+        return key
+
+    REPEAT_MIN = 1
+    REPEAT_MAX = 26
+
+    @classmethod
+    def get_segment_repeat_count(cls, seg) -> int:
+        """Returns per-segment repeat generation count clamped to 1..26 (default 1)."""
+        if not isinstance(seg, dict):
+            return 1
+        try:
+            val = int(seg.get("repeat_count", 1) or 1)
+        except (TypeError, ValueError):
+            val = 1
+        return max(cls.REPEAT_MIN, min(cls.REPEAT_MAX, val))
+
+    @staticmethod
+    def repeat_suffix_for_index(rep_idx: int) -> str:
+        """0 -> 'a', 1 -> 'b', 2 -> 'c', ..."""
+        idx = max(0, min(25, int(rep_idx)))
+        return chr(ord("a") + idx)
+
+    @classmethod
+    def get_segment_video_filename(cls, seg, idx: int) -> str:
+        """Returns canonical finalized video filename in downloads/videos/ (e.g. '11.mp4', '11-后.mp4')."""
+        return f"{cls.get_segment_key(seg, idx)}.mp4"
+
+    @classmethod
+    def get_segment_video_filenames(cls, seg, idx: int) -> list[str]:
+        """Returns expected video filename(s): ['01.mp4'] when repeat==1, or ['01-a.mp4','01-b.mp4',...] when repeat>1."""
+        key = cls.get_segment_key(seg, idx)
+        rep = cls.get_segment_repeat_count(seg)
+        if rep <= 1:
+            return [f"{key}.mp4"]
+        return [f"{key}-{cls.repeat_suffix_for_index(r)}.mp4" for r in range(rep)]
+
+    @classmethod
+    def is_segment_completed_on_disk(cls, seg, idx: int, existing_videos_lower: set[str]) -> bool:
+        """True if finalized `01.mp4` exists on disk, OR (repeat>1 and all `01-a..` copies exist)."""
+        if not existing_videos_lower:
+            return False
+        final_name = cls.get_segment_video_filename(seg, idx).lower()
+        if final_name in existing_videos_lower:
+            return True
+        rep = cls.get_segment_repeat_count(seg)
+        if rep > 1:
+            expected = cls.get_segment_video_filenames(seg, idx)
+            return bool(expected) and all(fn.lower() in existing_videos_lower for fn in expected)
+        return False
+
+    @classmethod
+    def ensure_segment_keys(cls, segments: list) -> None:
+        """Locks stable `segment_key` onto all existing segments that lack one so inserting
+        a sub-segment (11-前 / 11-后) NEVER shifts the video filenames of subsequent segments."""
+        if not isinstance(segments, list):
+            return
+        for idx, seg in enumerate(segments):
+            if isinstance(seg, dict) and not str(seg.get("segment_key") or "").strip():
+                seg["segment_key"] = f"{idx + 1:02d}"
+
+    @classmethod
+    def preview_next_sub_segment_key(cls, segments: list, anchor_index: int, direction: str) -> str:
+        """Computes the next unique sub-segment key (e.g. '11-前', '11-后', '11-后2') without mutating."""
+        suffix = "前" if str(direction).strip().lower() in ("before", "prev", "前") else "后"
+        anchor = segments[anchor_index] if (isinstance(segments, list) and 0 <= anchor_index < len(segments)) else {}
+        anchor_key = cls.get_segment_key(anchor, anchor_index)
+        # Strip any existing -前 / -后 suffix so inserting relative to 11-后 still anchors cleanly under 11
+        base_key = re.sub(r"-(?:前|后)\d*$", "", anchor_key).strip() or f"{int(anchor_index) + 1:02d}"
+        existing_keys = {
+            cls.get_segment_key(s, i).lower()
+            for i, s in enumerate(segments or [])
+            if isinstance(s, dict)
+        }
+        cand = f"{base_key}-{suffix}"
+        if cand.lower() not in existing_keys:
+            return cand
+        n = 2
+        while f"{base_key}-{suffix}{n}".lower() in existing_keys:
+            n += 1
+        return f"{base_key}-{suffix}{n}"
+
+    def insert_sub_segment(
+        self,
+        anchor_index: int,
+        direction: str,
+        raw_text: str,
+        config_manager=None,
+    ) -> tuple[int, dict]:
+        """Inserts a manual supplement sub-segment immediately before ('11-前') or after ('11-后')
+        `anchor_index`. Inherits the anchor segment's image, prompt template, camera motion, and mode,
+        recalculates duration from the new text length, preserves all existing segments' video keys,
+        and saves metadata.json + subtitle txt.
+        """
+        if not self.spanish_segments or not (0 <= int(anchor_index) < len(self.spanish_segments)):
+            raise IndexError(f"anchor_index 越界: {anchor_index}")
+
+        from services.text_processor import TextProcessor
+
+        clean_text = TextProcessor.remove_punctuation(str(raw_text or "").strip())
+        if not clean_text:
+            raise ValueError("补录片段文本不能为空。")
+
+        norm_dir = "before" if str(direction).strip().lower() in ("before", "prev", "前") else "after"
+        # 1. Freeze existing segment keys AND auto-resolved image bindings before inserting,
+        # so subsequent segments keep their exact existing .mp4 and image mappings without shifting.
+        self.ensure_segment_keys(self.spanish_segments)
+        try:
+            proj_dir = getattr(self, "project_dir", None)
+            if proj_dir and Path(proj_dir).exists():
+                from services.batch_planner import list_project_images, resolve_image_name
+                all_imgs = list_project_images(proj_dir)
+                if all_imgs:
+                    for i, s in enumerate(self.spanish_segments):
+                        if isinstance(s, dict) and not str(s.get("image_name") or "").strip():
+                            resolved_img = resolve_image_name(i, s, all_imgs)
+                            if resolved_img:
+                                s["image_name"] = resolved_img
+        except Exception:
+            pass
+
+        anchor = self.spanish_segments[anchor_index]
+        new_key = self.preview_next_sub_segment_key(self.spanish_segments, anchor_index, norm_dir)
+        base_key = re.sub(r"-(?:前|后)\d*$", "", new_key).strip()
+        insert_idx = anchor_index if norm_dir == "before" else (anchor_index + 1)
+
+        # 2. Compute duration strictly from the newly entered text length
+        new_total = len(self.spanish_segments) + 1
+        is_edge = (insert_idx == 0 or insert_idx == new_total - 1)
+        if config_manager is not None and hasattr(config_manager, "get_duration_for_length"):
+            duration_val = int(config_manager.get_duration_for_length(len(clean_text), is_edge=is_edge))
+        else:
+            duration_val = 10
+            for lim, sec in ((30, 3), (45, 4), (65, 5), (90, 6), (110, 7), (130, 8), (150, 9), (170, 10)):
+                if len(clean_text) <= lim:
+                    duration_val = sec
+                    break
+
+        # 3. Inherit image & generation presets (template_id, motion_id, mode) from anchor segment
+        new_seg = {
+            "segment_key": new_key,
+            "sub_of": base_key,
+            "sub_direction": norm_dir,
+            "text": clean_text,
+            "length": len(clean_text),
+            "duration": duration_val,
+            "image_name": str(anchor.get("image_name") or ""),
+            "end_image_name": str(anchor.get("end_image_name") or ""),
+            "template_id": str(anchor.get("template_id") or ""),
+            "motion_id": str(anchor.get("motion_id") or ""),
+            "mode": str(anchor.get("mode") or "VIDEO_FRAMES"),
+            "copied": False,
+            "completed": False,
+            "checked": False,
+            "marked_for_deletion": False,
+        }
+        if anchor.get("mode_overridden"):
+            new_seg["mode_overridden"] = True
+        inherited_refs = self.get_segment_reference_images(anchor)
+        if inherited_refs:
+            new_seg["reference_images"] = inherited_refs
+
+        self.spanish_segments.insert(insert_idx, new_seg)
+        self.save()
+        return insert_idx, new_seg
+
+    @staticmethod
+    def get_segment_reference_images(seg) -> list[str]:
+        """Returns deduplicated ordered list of reference image filenames bound to a segment."""
+        if not isinstance(seg, dict):
+            return []
+        raw = seg.get("reference_images")
+        if not isinstance(raw, list) or not raw:
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            if isinstance(item, str):
+                name = Path(item.replace("\\", "/")).name.strip() if ("/" in item or "\\" in item) else item.strip()
+            elif isinstance(item, dict):
+                raw_n = (
+                    item.get("name")
+                    or item.get("displayName")
+                    or item.get("image_name")
+                    or item.get("local_image_path")
+                    or item.get("path")
+                    or ""
+                )
+                s = str(raw_n).strip()
+                name = Path(s.replace("\\", "/")).name.strip() if ("/" in s or "\\" in s) else s
+            else:
+                continue
+            if not name:
+                continue
+            low = name.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            out.append(name)
+        return out
