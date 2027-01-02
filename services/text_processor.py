@@ -676,3 +676,194 @@ class TextProcessor:
             
         return block_results
 
+    @staticmethod
+    def _get_duration_range_char_bounds(config_manager, min_sec: int, max_sec: int) -> tuple[int, int, float]:
+        """Derives (lo_chars, hi_chars, ideal_chars) for a user-configured [min_sec, max_sec] duration band."""
+        try:
+            lo_s = max(3, min(15, int(min_sec)))
+        except (TypeError, ValueError):
+            lo_s = 8
+        try:
+            hi_s = max(3, min(15, int(max_sec)))
+        except (TypeError, ValueError):
+            hi_s = 10
+        if lo_s > hi_s:
+            lo_s, hi_s = hi_s, lo_s
+
+        # Baseline per-second char-cap map from Omni 1.2 rules, extended linearly (+20/s) for 11..15s
+        caps = {
+            3: 30,
+            4: 45,
+            5: 65,
+            6: 90,
+            7: 110,
+            8: 130,
+            9: 150,
+            10: 170,
+            11: 190,
+            12: 210,
+            13: 230,
+            14: 250,
+            15: 270,
+        }
+        if config_manager is not None and hasattr(config_manager, "get_char_duration_rules"):
+            try:
+                raw_rules = config_manager.get_char_duration_rules()
+            except Exception:
+                raw_rules = None
+            if isinstance(raw_rules, list) and len(raw_rules) >= 3:
+                for r in raw_rules:
+                    if not isinstance(r, dict):
+                        continue
+                    try:
+                        d_val = int(r.get("duration") or 0)
+                        c_val = int(r.get("max_chars") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if 3 <= d_val <= 15 and c_val > 0:
+                        caps[d_val] = c_val
+                # Keep monotonic non-decreasing order
+                prev = 0
+                for s in range(3, 16):
+                    if caps[s] < prev:
+                        caps[s] = prev
+                    prev = caps[s]
+
+        lo_chars = 1 if lo_s <= 3 else (caps[lo_s - 1] + 1)
+        hi_chars = max(lo_chars, caps[hi_s])
+        ideal_chars = (lo_chars + hi_chars) / 2.0
+        return lo_chars, hi_chars, ideal_chars
+
+    @staticmethod
+    def _segment_block_by_duration_range(
+        cleaned_text: str,
+        lo_chars: int,
+        hi_chars: int,
+        ideal_chars: float,
+        language: str = "es",
+    ) -> list[str]:
+        """DP segmentation targeting [lo_chars, hi_chars] for non-final segments without force-padding a short tail."""
+        words, break_types = TextProcessor._extract_words_and_breaks(cleaned_text, language=language)
+        m = len(words)
+        if m == 0:
+            return []
+        joined_all = " ".join(words)
+        if len(joined_all) <= hi_chars:
+            return [joined_all]
+
+        prefix = [0] * (m + 1)
+        for i in range(1, m + 1):
+            prefix[i] = prefix[i - 1] + len(words[i - 1]) + (1 if i > 1 else 0)
+
+        def seg_len(a: int, b: int) -> int:
+            return prefix[b] - prefix[a] - (1 if a > 0 else 0)
+
+        INF = float("inf")
+        dp = [INF] * (m + 1)
+        prev_idx = [-1] * (m + 1)
+        dp[0] = 0.0
+
+        for b in range(1, m + 1):
+            is_final = (b == m)
+            if not is_final:
+                bt = break_types[b - 1]
+                if bt == 2:
+                    b_pen = 0.0
+                elif bt == 1:
+                    b_pen = 120.0
+                else:
+                    b_pen = 480.0
+            else:
+                b_pen = 0.0
+
+            for a in range(b - 1, -1, -1):
+                if dp[a] == INF:
+                    continue
+                L = seg_len(a, b)
+                if L > hi_chars and b > a + 1:
+                    break
+
+                if lo_chars <= L <= hi_chars:
+                    len_cost = 0.04 * ((L - ideal_chars) ** 2)
+                elif L > hi_chars:
+                    len_cost = 500.0 + 2.0 * ((L - hi_chars) ** 2)
+                elif is_final:
+                    # Short trailing segment: never distort earlier valid segments to force-pad the tail
+                    len_cost = 180.0 + 0.05 * (lo_chars - L)
+                else:
+                    len_cost = 1500.0 + 3.0 * ((lo_chars - L) ** 2)
+
+                cand = dp[a] + 120.0 + len_cost + b_pen
+                if cand < dp[b]:
+                    dp[b] = cand
+                    prev_idx[b] = a
+
+        if dp[m] == INF or prev_idx[m] < 0:
+            return [joined_all]
+
+        out: list[str] = []
+        cur = m
+        while cur > 0:
+            p = prev_idx[cur]
+            out.append(" ".join(words[p:cur]))
+            cur = p
+        out.reverse()
+        return out
+
+    @staticmethod
+    def segment_text_by_duration_range(text, min_sec: int = 8, max_sec: int = 10, config_manager=None) -> list[dict]:
+        """Re-segments text to fit user-chosen [min_sec, max_sec] duration band.
+        - Priority 1: Forced split markers (e.g. '///', '|||', '$$') are hard boundaries and never crossed.
+        - Non-final segments strongly target [min_sec, max_sec]; a short final segment is kept as-is (no force-padding).
+        - Does NOT alter segment_spanish_text().
+        """
+        if not text:
+            return []
+
+        custom_marker = getattr(config_manager, "forced_split_marker", "///") if config_manager else "///"
+        language = getattr(config_manager, "speech_language", "es") if config_manager else "es"
+        markers = [custom_marker, "///", "|||", "$$", "###", "[split]", "[断句]"]
+        unique_markers = list(dict.fromkeys([m for m in markers if m]))
+        pattern_str = "|".join(re.escape(m) for m in unique_markers)
+        forced_blocks = re.split(pattern_str, str(text))
+
+        lo_chars, hi_chars, ideal_chars = TextProcessor._get_duration_range_char_bounds(
+            config_manager, min_sec, max_sec
+        )
+
+        results: list[dict] = []
+        for block in forced_blocks:
+            cleaned_block = TextProcessor.clean_text(block, language=language)
+            if not cleaned_block:
+                continue
+            segs = TextProcessor._segment_block_by_duration_range(
+                cleaned_block, lo_chars, hi_chars, ideal_chars, language=language
+            )
+            for seg in segs:
+                seg_text = TextProcessor.remove_punctuation(seg)
+                if not seg_text:
+                    continue
+                length = len(seg_text)
+                if config_manager and hasattr(config_manager, "get_duration_for_length"):
+                    dur = config_manager.get_duration_for_length(length)
+                else:
+                    dur = 10
+                    for lim, sec in ((30, 3), (45, 4), (65, 5), (90, 6), (110, 7), (130, 8), (150, 9), (170, 10)):
+                        if length <= lim:
+                            dur = sec
+                            break
+                results.append({
+                    "text": seg_text,
+                    "length": length,
+                    "duration": dur,
+                })
+
+        if results and config_manager and hasattr(config_manager, "get_duration_for_length"):
+            total_segs = len(results)
+            for idx, seg in enumerate(results):
+                is_edge = (idx == 0 or idx == total_segs - 1)
+                seg["duration"] = config_manager.get_duration_for_length(seg["length"], is_edge=is_edge)
+
+        return results
+
+

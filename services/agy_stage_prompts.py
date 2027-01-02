@@ -28,6 +28,7 @@ STAGE_REELS_DESIGN_TITLE_CARD = "reels_design_title_card"    # Step 12: 批量Re
 STAGE_QUICK_REVIEW_AI_AUDIT = "quick_review_ai_audit"        # Step 13: 快速审核 · AI 逐片质检视频并写入通过/待返修标签与原因备注
 STAGE_QUICK_REVIEW_AI_REWORK = "quick_review_ai_rework"      # Step 14: 快速审核 · AI 视觉返修（废片移入返修/ + 追加英文防穿帮限定词）
 STAGE_MUSE_SHEET_SUBMIT = "muse_sheet_submit"                # Step 15: 故事视频 · AI 上传 Muse 参考图至 Google Drive 并写入 Google 表格派单池
+STAGE_MUSE_FAST_SKELETON = "muse_fast_skeleton"              # Step 15.1: 故事视频 · 写入 Muse 极速快派 10 列骨架表（0 图片上传）
 STAGE_DUET_PERSON_PROMPTS = "duet_person_prompts"            # Step 16: 合拍 · AI 查图鉴为人物图片选/新增预设或定制静默真实反应词
 STAGE_DUET_PLAN_AND_CARDS = "duet_plan_and_cards"            # Step 17: 合拍 · AI 按标题匹配原视频 + 均衡分配人物与模板 + 图鉴设计标题/电话卡
 
@@ -292,6 +293,12 @@ STAGE_META = {
         "step": 6.5,
         "label": "AI 提交 Muse 分镜到 Google 表格",
         "short_label": "提交Muse表格",
+        "scope": "story",
+    },
+    STAGE_MUSE_FAST_SKELETON: {
+        "step": 6.4,
+        "label": "写入 Muse 极速快派骨架表",
+        "short_label": "写快派骨架表",
         "scope": "story",
     },
     STAGE_PLAN_STORY_BGM: {
@@ -1531,6 +1538,30 @@ def build_stage_prompt(stage: str, context: dict, agy_config: dict | None = None
             + "   - 调用 `flowcue_update_project_segments(project_id=\"<project_id>\", workspace_id=\"<workspace_id>\", segment_updates=[{\"index\": <index>, \"rework_constraints\": \"<English visual constraints>\"}, ...])` 保存落盘（FlowCue 导出任务与全局托管时会自动将其追加到最终提示词末尾）。\n"
             + "4. 若某套不属于口播项目（无 `metadata.json` / `project_id` 为空），仅完成第 2 步归档腾位并汇报归档清单即可。\n"
             + "5. 全部完成后调用 `flowcue_refresh_ui({\"scope\": \"all\"})` 刷新桌面端，并汇总列出：归档到 `返修/` 的视频清单、跳过的仅镜像翻转片段（如有）、以及每个分句追加的英文防穿帮限定词。\n"
+        )
+
+    if stage == STAGE_MUSE_FAST_SKELETON:
+        from services.muse_sheet_service import _ps_quote
+        script_path = str(ctx.get("script_path") or "").strip()
+        result_path = str(ctx.get("result_path") or "").strip()
+        sheet_id = str(ctx.get("sheet_id") or "").strip()
+        sheet_tab = str(ctx.get("sheet_tab") or "Muse快派").strip()
+        item_count = int(ctx.get("item_count") or 0)
+        ps_script = _ps_quote(script_path)
+        return (
+            header
+            + f"- 目标 Google 表格 ID：`{sheet_id}`（分页：`{sheet_tab}`）\n"
+            + f"- 预计写入骨架行数：{item_count} 条（0 图片上传，纯 10 列极简骨架）\n"
+            + f"- 预生成执行脚本：`{script_path}`\n"
+            + f"- 结果 JSON：`{result_path}`\n\n"
+            + "## 本次目标（2 步极速完成）\n"
+            + "### 第 1 步：运行预生成脚本写入极简骨架行\n"
+            + "```powershell\n"
+            + f"powershell -NoProfile -ExecutionPolicy Bypass -File {ps_script}\n"
+            + "```\n"
+            + "### 第 2 步：核验结果 JSON 并简洁汇报\n"
+            + f"- 用 `read_file` 读取 `{result_path}`，确认 `ok == true`、`written_count` 与 `row_map`。\n"
+            + "- 简洁回复写入行数与行号范围即可，无需修改其他分页或上传任何图片。\n"
         )
 
     if stage == STAGE_MUSE_SHEET_SUBMIT:

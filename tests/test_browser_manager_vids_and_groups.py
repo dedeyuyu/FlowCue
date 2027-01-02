@@ -169,6 +169,7 @@ class TestBrowserManagerVidsAndGroups(unittest.TestCase):
                     "Dola分组",
                     "PixVerse分组",
                     "Muse分组",
+                    "Gemini分组",
                     "RunningHub分组",
                     "GPT",
                     "GPT Pro",
@@ -363,12 +364,12 @@ class TestBrowserManagerVidsAndGroups(unittest.TestCase):
                 self.assertEqual(tab.btn_batch_open_muse.text(), "✨ 开Muse")
                 self.assertLessEqual(tab.minimumSizeHint().width(), 1050)
 
-                # 3) 单行快捷按钮包含 Vids / Muse 且全部 7 按钮分发正确
-                self.assertEqual(tab._action_delegate.labels, ["Flow", "Vids", "Dola", "PX", "Muse", "GPT", "关"])
+                # 3) 单行快捷按钮包含 Vids / Muse / Gem 且全部 8 按钮分发正确
+                self.assertEqual(tab._action_delegate.labels, ["Flow", "Vids", "Dola", "PX", "Muse", "Gem", "GPT", "关"])
                 calls = []
                 tab._launch_single = lambda pid, plat: calls.append(("launch", pid, plat))
                 tab._close_single = lambda pid: calls.append(("close", pid))
-                for idx in range(7):
+                for idx in range(8):
                     tab._on_action_btn_clicked(0, idx)
                 self.assertEqual(
                     calls,
@@ -378,6 +379,7 @@ class TestBrowserManagerVidsAndGroups(unittest.TestCase):
                         ("launch", p1["id"], "dola"),
                         ("launch", p1["id"], "pixverse"),
                         ("launch", p1["id"], "muse"),
+                        ("launch", p1["id"], "gemini"),
                         ("launch", p1["id"], "chatgpt"),
                         ("close", p1["id"]),
                     ],

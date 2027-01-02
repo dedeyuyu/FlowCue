@@ -1,5 +1,5 @@
 // background.js - 后台 Service Worker，负责处理下载任务、路径重定向与配置持久化
-const BG_SCRIPT_VERSION = "2.1.68";
+const BG_SCRIPT_VERSION = "2.1.72";
 let activeWsRelayCount = 0;
 let activeKeepAwakeCount = 0;
 const dockedTabIds = new Set();
@@ -47,6 +47,31 @@ function normalizeRectDip(rectDip) {
     width: Math.max(120, Math.round(Number(rectDip.width))),
     height: Math.max(120, Math.round(Number(rectDip.height))),
   };
+}
+
+function isTaskGenerationPageUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+    const h = u.hostname.toLowerCase();
+    const p = (u.pathname || "").toLowerCase();
+    if (h === "docs.google.com") {
+      return p.startsWith("/videos");
+    }
+    return (
+      h === "flow.google.com" || h.endsWith(".flow.google.com") ||
+      h === "labs.google" || h.endsWith(".labs.google") ||
+      h === "runninghub.ai" || h.endsWith(".runninghub.ai") ||
+      h === "chatgpt.com" || h.endsWith(".chatgpt.com") ||
+      h === "gemini.google.com" || h.endsWith(".gemini.google.com") ||
+      h === "colab.research.google.com" || h.endsWith(".colab.research.google.com") ||
+      h === "pixverse.ai" || h.endsWith(".pixverse.ai") ||
+      h === "dola.com" || h.endsWith(".dola.com") ||
+      h === "muse.ai" || h.endsWith(".muse.ai")
+    );
+  } catch (_) {
+    return false;
+  }
 }
 
 function isAllowedNavigateUrl(rawUrl) {
@@ -197,11 +222,29 @@ async function enforceDockLayout(
   }
 
   let effWinId = windowId;
-  if (effWinId == null && typeof chrome.tabs?.get === "function") {
+  let tabInfo = null;
+  if (typeof chrome.tabs?.get === "function") {
     try {
-      const tInfo = await chrome.tabs.get(tabId);
-      effWinId = tInfo?.windowId ?? null;
-    } catch (_) {}
+      tabInfo = await chrome.tabs.get(tabId);
+      if (effWinId == null) effWinId = tabInfo?.windowId ?? null;
+    } catch (_) {
+      tabInfo = null;
+    }
+  }
+  // 严格保护办公浏览器：若该标签页已跳离生成任务页（如切到表格/文档/其他网站），立即解除工位锁定且绝不挪窗/缩放！
+  if (tabInfo && tabInfo.url && !isTaskGenerationPageUrl(tabInfo.url)) {
+    dockedTabIds.delete(tabId);
+    clearTabRetryTimers(tabId);
+    dockedTabTargets.delete(tabId);
+    return {
+      ok: false,
+      zoom_ok: false,
+      bounds_ok: false,
+      error: "当前标签页不在生成任务页面，已跳过工位调整",
+      tabId,
+      window_id: effWinId,
+      slot_index: slotIndex,
+    };
   }
 
   dockedTabIds.add(tabId);
@@ -223,8 +266,33 @@ async function enforceDockLayout(
   const runOnce = async () => {
     const cur = dockedTabTargets.get(tabId);
     if (!cur || !cur.docked) return null;
+    let liveTab = tabInfo;
+    if (typeof chrome.tabs?.get === "function") {
+      try {
+        liveTab = await chrome.tabs.get(tabId);
+      } catch (_) {
+        liveTab = null;
+      }
+    }
+    if (liveTab && liveTab.url && !isTaskGenerationPageUrl(liveTab.url)) {
+      dockedTabIds.delete(tabId);
+      clearTabRetryTimers(tabId);
+      dockedTabTargets.delete(tabId);
+      return {
+        ok: false,
+        zoom_ok: false,
+        bounds_ok: false,
+        error: "标签页已离开生成任务页面，已自动解除工位锁定",
+        tabId,
+        window_id: cur.windowId ?? null,
+        slot_index: cur.slotIndex,
+      };
+    }
     cur.lastZoomFixAt = Date.now();
-    const bRes = cur.rectDip
+    // 仅在目标生成页处于当前窗口激活态（tab.active !== false）时才允许调整 OS 窗口位置与大小，
+    // 防止用户切到同窗口其他标签页看表格/文档时被后台任务页强制调小窗口！
+    const allowResizeWindow = !(liveTab && liveTab.active === false);
+    const bRes = (cur.rectDip && allowResizeWindow)
       ? await applyWindowBounds(cur.windowId, cur.rectDip)
       : { ok: true, skipped: true, windowId: cur.windowId, bounds: null };
     const zRes = await applyPerTabZoom(tabId, cur.zoom, { docked: true });
@@ -319,6 +387,18 @@ if (chrome.tabs?.onUpdated?.addListener) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     const target = dockedTabTargets.get(tabId);
     if (!target || !target.docked) return;
+    if (changeInfo.url && !isTaskGenerationPageUrl(changeInfo.url)) {
+      dockedTabIds.delete(tabId);
+      clearTabRetryTimers(tabId);
+      dockedTabTargets.delete(tabId);
+      return;
+    }
+    if (tab && tab.url && !isTaskGenerationPageUrl(tab.url)) {
+      dockedTabIds.delete(tabId);
+      clearTabRetryTimers(tabId);
+      dockedTabTargets.delete(tabId);
+      return;
+    }
     if (changeInfo.status !== "complete" && !changeInfo.url) return;
     if (tab && tab.windowId != null) target.windowId = tab.windowId;
     if (target.updatedTimer) {
@@ -653,7 +733,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     message.action === "saveRemoteVideoToDesktopHttp" ||
     message.action === "uploadVideoChunkHttp" ||
     message.action === "fetchImageDataUrl" ||
-    message.action === "fetchFlowVideoBase64"
+    message.action === "fetchFlowVideoBase64" ||
+    message.action === "fetchGeminiAudioBase64"
   ) {
     // 静默高频存储与读取日志
   } else {
@@ -1883,6 +1964,8 @@ function isAllowedFlowVideoFetchUrl(rawUrl) {
       h === "labs.google" ||
       h.endsWith(".labs.google") ||
       h === "docs.google.com" ||
+      h === "gemini.google.com" ||
+      h.endsWith(".gemini.google.com") ||
       h === "storage.googleapis.com" ||
       h.endsWith(".googlevideo.com") ||
       h.endsWith(".googleusercontent.com") ||

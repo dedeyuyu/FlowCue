@@ -138,6 +138,7 @@ class AllocationMixin:
         if restrict_cids:
             clients = [c for c in clients if c.get("client_id") in restrict_cids]
         is_muse = hasattr(self, "_is_muse_engine") and self._is_muse_engine()
+        is_gemini = hasattr(self, "_is_gemini_engine") and self._is_gemini_engine()
         is_vids = hasattr(self, "_active_hosted_engine") and self._active_hosted_engine() == "vids"
         is_dual = hasattr(self, "_is_dual_flow_vids_engine") and self._is_dual_flow_vids_engine()
         if is_vids:
@@ -180,12 +181,29 @@ class AllocationMixin:
                 if not silent:
                     if is_muse:
                         QMessageBox.information(self, "提示", "当前没有已连接的 Muse 浏览器。\n请打开 https://muse.ai/thread/new 或使用「🎨 单窗并发」自动拉起 Muse分组 浏览器。")
+                    elif is_gemini:
+                        QMessageBox.information(self, "提示", "当前没有已连接的 Gemini 浏览器。\n请打开 https://gemini.google.com/app 或使用「💎 单窗并发」自动拉起 Gemini分组 浏览器。")
                     else:
                         QMessageBox.information(self, "提示", "当前没有已连接的浏览器。")
                 if on_allocated_cb:
                     on_allocated_cb(False, "no_clients")
                 return
-        if is_muse:
+        if is_gemini:
+            known = [
+                c for c in clients
+                if not c.get("secondary_tab") and self._is_gemini_client_available(c)[0]
+            ]
+            if not known:
+                if not silent:
+                    QMessageBox.information(
+                        self, "提示",
+                        "当前没有可用的 Gemini 浏览器（已连接的账号均处于冷却期、正在生成音乐或未登录 Gemini）。\n"
+                        "可在「🌐 浏览器管理」右键清除冷却标记，或更换未冷却账号。"
+                    )
+                if on_allocated_cb:
+                    on_allocated_cb(False, "no_available_gemini")
+                return
+        elif is_muse:
             known = [
                 c for c in clients
                 if not c.get("secondary_tab") and self._is_muse_client_available(c)[0]
@@ -296,6 +314,7 @@ class AllocationMixin:
                 on_allocated_cb(False, "busy")
             return
         is_muse = hasattr(self, "_is_muse_engine") and self._is_muse_engine()
+        is_gemini = hasattr(self, "_is_gemini_engine") and self._is_gemini_engine()
         is_vids = hasattr(self, "_active_hosted_engine") and self._active_hosted_engine() == "vids"
         other_busy = self._other_channel_busy_cids() if hasattr(self, "_other_channel_busy_cids") else set()
         if is_vids:
@@ -312,6 +331,23 @@ class AllocationMixin:
                     on_allocated_cb(False, "no_available_vids")
                 return
             self._allocate_vids_batches(batches, avail_vids)
+            if on_allocated_cb:
+                on_allocated_cb(bool(self.batches), self.batches)
+            return
+        if is_gemini:
+            avail_gemini = [
+                c for c in self._clients()
+                if not c.get("secondary_tab") and c.get("client_id") not in other_busy and self._is_gemini_client_available(c)[0]
+            ]
+            if restrict_cids:
+                avail_gemini = [c for c in avail_gemini if c.get("client_id") in restrict_cids]
+            if not avail_gemini:
+                if not silent:
+                    QMessageBox.information(self, "提示", "当前没有可用的未冷却 Gemini 浏览器，请确认登录状态后重新分配。")
+                if on_allocated_cb:
+                    on_allocated_cb(False, "no_available_gemini")
+                return
+            self._allocate_gemini_batches(batches, avail_gemini)
             if on_allocated_cb:
                 on_allocated_cb(bool(self.batches), self.batches)
             return
@@ -553,6 +589,88 @@ class AllocationMixin:
         self._log(
             f"🎨 Muse 口播分配完成：共 {len(new_batches)} 条分镜任务（免预上传 · 直存目标路径免归位），"
             f"轮询分配给 {len(self.plan)} 个可用 Muse 浏览器（单号串行连刷至冷却，遇额度耗尽自动故障转移）"
+        )
+        self._schedule_refresh()
+
+    def _allocate_gemini_batches(self, batches, avail_clients):
+        """Gemini 创作视频分配算法：单号严格串行每次 1 条分镜，免预上传，直存目标路径（免归位），轮询均分到可用 Gemini 浏览器。"""
+        ordered_clients = sorted(
+            avail_clients,
+            key=lambda c: ((self._alias(c) or "").lower(), self._iid(c) or c.get("client_id", "")),
+        )
+        self.plan = {}
+        new_batches = []
+        batch_counter: dict[str, int] = {}
+        rr_idx = 0
+
+        for b in batches:
+            pp = str(b.get("project_path") or "")
+            label = str(b.get("project_label") or Path(pp).name or "项目")
+            pid = Path(pp).name if pp else (label or "gemini")
+            is_ext = bool(b.get("_external_batch"))
+            for t, seg in zip(b.get("tasks") or [], b.get("seg_indices") or []):
+                c = ordered_clients[rr_idx % len(ordered_clients)]
+                rr_idx += 1
+                cid = str(c.get("client_id") or "")
+                batch_counter[pp] = batch_counter.get(pp, 0) + 1
+                seq = batch_counter[pp]
+
+                task_copy = dict(t)
+                dl_path = str(task_copy.get("download_path") or task_copy.get("target_video_path") or "").strip()
+                if dl_path:
+                    task_copy["target_video_path"] = dl_path
+                    task_copy["download_path"] = dl_path
+                task_copy["is_talking_head"] = True
+                task_copy["platform"] = "gemini"
+                task_copy["video_format"] = "video"
+                task_copy["segment_name"] = Path(dl_path).stem if dl_path else f"seg_{int(seg) + 1:02d}"
+
+                imgs = _collect_task_image_paths(task_copy)
+                gb = {
+                    "id": self._make_batch_id(f"{pid}#G{seq}"),
+                    "short": f"{label.split()[0] if label else pid}-#{int(seg) + 1}",
+                    "project_path": pp,
+                    "project_label": label,
+                    "batch_no": seq,
+                    "tasks": [task_copy],
+                    "seg_indices": [int(seg)],
+                    "images": imgs,
+                    "points": 0,
+                    "engine": "gemini",
+                    "cid": cid,
+                    "email": self._email(c),
+                    "iid": self._iid(c),
+                    "who": self._who(c),
+                    "to_low": False,
+                    "upload_state": "成功",
+                    "upload_failed": {},
+                    "run_state": "未开始",
+                    "ok": 0,
+                    "fail": 0,
+                    "done_paths": set(),
+                    "fail_msgs": {},
+                    "_external_batch": is_ext,
+                }
+                e = self.plan.setdefault(
+                    cid,
+                    {
+                        "cid": cid,
+                        "email": self._email(c),
+                        "iid": self._iid(c),
+                        "who": self._who(c),
+                        "points": 0,
+                        "low": False,
+                        "engine": "gemini",
+                        "batch_ids": [],
+                    },
+                )
+                e["batch_ids"].append(gb["id"])
+                new_batches.append(gb)
+
+        self.batches = new_batches
+        self._log(
+            f"💎 Gemini 创作视频分配完成：共 {len(new_batches)} 条分镜任务（免预上传 · 直存目标路径免归位），"
+            f"轮询分配给 {len(self.plan)} 个可用 Gemini 浏览器（单号串行连刷至冷却，遇额度耗尽自动故障转移）"
         )
         self._schedule_refresh()
 

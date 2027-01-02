@@ -53,7 +53,7 @@ _PLATFORM_DISPLAY_LABELS = {
     "dola": "Dola视频",
     "muse": "Muse视频",
     "vids": "Vids视频",
-    "gemini": "Gemini配乐",
+    "gemini": "Gemini视频/配乐",
 }
 
 
@@ -479,9 +479,26 @@ def launch_browser_profile(
                 ):
                     nav_url = attach_launch_profile_tag(target_url, pid) if (attach_profile_tag and target_url and pid) else target_url
                     plugin_server.navigate_client_tab(existing_cid, nav_url)
+                    if use_dock and owner_id:
+                        try:
+                            from services.browser_dock_manager import get_browser_dock_manager
+
+                            _dk = get_browser_dock_manager()
+                            if _dk is not None and _dk.enabled:
+                                _dk.acquire_slot(
+                                    pid,
+                                    owner_id=owner_id,
+                                    owner_label=owner_label,
+                                    profile_label=prof_label,
+                                    platform=platform,
+                                    client_id=existing_cid,
+                                    instance_id=str((profile or {}).get("instance_id") or ""),
+                                )
+                        except Exception:
+                            pass
                     if callable(getattr(plugin_server, "snap_and_zoom_client", None)):
                         try:
-                            plugin_server.snap_and_zoom_client(existing_cid, allow_assign=True, raise_no_activate=True, retries=False)
+                            plugin_server.snap_and_zoom_client(existing_cid, allow_assign=False, raise_no_activate=True, retries=False)
                         except Exception:
                             pass
                     return True, f"已复用在线窗口 [{prof_label}] 原地跳转 → {target_url}"

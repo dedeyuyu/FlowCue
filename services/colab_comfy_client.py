@@ -12,6 +12,7 @@ FlowCue 零额外依赖 Colab ComfyUI MiniMax-H3 客户端（R2VA 多参考为�
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import os
 import random
@@ -41,12 +42,47 @@ VIDEO_VAE_NAME = "minimax_h3_video_vae_fp16.safetensors"
 AUDIO_VAE_NAME = "minimax_h3_audio_vae_fp32.safetensors"
 
 
+_BLOCKED_BRIDGE_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "169.254.169.254",
+    "0.0.0.0",
+    "::",
+})
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
 def normalize_comfy_url(raw: str) -> str:
     url = str(raw or "").strip().rstrip("/")
     if not url:
         raise ValueError("ComfyUI Bridge 地址不能为空。")
-    if not (url.startswith("http://") or url.startswith("https://")):
+    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise ValueError("ComfyUI Bridge 地址包含非法空白或控制字符。")
+    if "://" not in url:
         url = "https://" + url
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"安全拦截：不支持的协议 ({scheme})，仅允许 https/http。")
+    if parsed.username or parsed.password:
+        raise ValueError("安全拦截：禁止在 Bridge URL 中内嵌明文凭据。")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("ComfyUI Bridge 地址缺少有效主机名。")
+    if host in _BLOCKED_BRIDGE_HOSTS:
+        raise ValueError(f"安全拦截：禁止访问元数据或未指定地址 ({host})。")
+    is_loopback = host in _LOOPBACK_HOSTS
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+            raise ValueError(f"安全拦截：禁止访问链路本地/未指定/组播地址 ({host})。")
+        if ip_obj.is_loopback:
+            is_loopback = True
+    if scheme == "http" and not is_loopback:
+        raise ValueError("安全拦截：非本机 Bridge 地址必须使用 https://。")
     return url
 
 
@@ -75,8 +111,26 @@ _DEFAULT_USER_AGENT = (
 _TRANSIENT_HTTP_CODES = (408, 429, 502, 503, 504, 520, 522, 524)
 
 
-_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _SafeBridgeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validates redirect targets against SSRF rules and strips X-Bridge-Token on cross-origin hops."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validated = normalize_comfy_url(newurl)
+        orig_p = urllib.parse.urlparse(req.full_url)
+        new_p = urllib.parse.urlparse(validated)
+        orig_origin = ((orig_p.scheme or "").lower(), (orig_p.hostname or "").lower(), orig_p.port)
+        new_origin = ((new_p.scheme or "").lower(), (new_p.hostname or "").lower(), new_p.port)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and new_origin != orig_origin:
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for k in list(hdr_dict.keys()):
+                    if k.lower() == "x-bridge-token":
+                        hdr_dict.pop(k, None)
+        return new_req
+
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeBridgeRedirectHandler())
+_SAFE_OPENER = urllib.request.build_opener(_SafeBridgeRedirectHandler())
 
 
 def bridge_request(
@@ -90,9 +144,12 @@ def bridge_request(
     timeout: float = 60.0,
     retries: int = 3,
 ) -> tuple[int, dict[str, str], bytes]:
-    url = normalize_comfy_url(bridge_url) + path
+    clean_path = str(path or "")
+    if clean_path and not clean_path.startswith("/"):
+        raise ValueError("Bridge 请求路径必须以 '/' 开头。")
+    url = normalize_comfy_url(bridge_url) + clean_path
     parsed_host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
-    opener_fn = _DIRECT_OPENER.open if parsed_host in _LOOPBACK_HOSTS else urllib.request.urlopen
+    opener_fn = _DIRECT_OPENER.open if parsed_host in _LOOPBACK_HOSTS else _SAFE_OPENER.open
     hdrs = {
         "Connection": "close",
         "User-Agent": _DEFAULT_USER_AGENT,

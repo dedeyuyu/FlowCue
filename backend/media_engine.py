@@ -94,6 +94,7 @@ def build_range_media_response(request: Request, file_path: Path) -> Response:
         "Accept-Ranges": "bytes",
         "ETag": etag,
         "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff",
     }
 
     range_header = request.headers.get("range") or request.headers.get("Range")

@@ -11,6 +11,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -306,10 +307,19 @@ class HeadlessAgyRunner:
         return {"removed": removed, "deduped": deduped}
 
     def get_job_log(self, job_id: str, max_bytes: int = 200_000) -> str:
-        log_path = self._logs_dir / f"{job_id}.log"
+        jid = str(job_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", jid):
+            return ""
+        try:
+            logs_root = self._logs_dir.resolve()
+            log_path = (logs_root / f"{jid}.log").resolve()
+            if not log_path.is_relative_to(logs_root):
+                return ""
+        except (OSError, ValueError):
+            return ""
         if not log_path.is_file():
             with self._lock:
-                job = self._jobs.get(job_id)
+                job = self._jobs.get(jid)
                 if job:
                     return "\n".join(list(job.get("_log_tail") or []))
             return ""

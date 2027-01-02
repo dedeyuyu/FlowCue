@@ -158,8 +158,11 @@ class CoreContext:
         dl_home = Path.home() / "Downloads"
         for sub in ("Flow", "FlowCue_Story", "合拍"):
             sub_p = dl_home / sub
-            if sub_p.is_dir():
-                roots.append(str(sub_p))
+            try:
+                if sub_p.is_dir():
+                    roots.append(str(sub_p))
+            except OSError:
+                continue
         try:
             sk_dir = resolve_skills_dir(load_agy_config(self.data_dir))
             if sk_dir and sk_dir.is_dir():

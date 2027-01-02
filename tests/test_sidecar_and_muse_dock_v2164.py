@@ -269,17 +269,19 @@ def test_4_force_drop_client_and_extension_zoom_handlers():
     assert fake_sock.close.called
     assert ps.force_drop_client("FC-MISSING@muse") is False
 
+    from version import __version__ as APP_VERSION
+
     muse_js = (ROOT / "extension" / "injects" / "muse-ui.js").read_text(encoding="utf-8")
     assert 'sendToExtension("setDockLayout"' in muse_js
     assert 'action: "set_tab_zoom_response"' in muse_js
-    assert 'const MUSE_SCRIPT_VERSION = "2.1.68";' in muse_js
+    assert f'const MUSE_SCRIPT_VERSION = "{APP_VERSION}";' in muse_js
 
     bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
     assert "widthOk" in bg_js and "heightOk" in bg_js
-    assert 'const BG_SCRIPT_VERSION = "2.1.68";' in bg_js
+    assert f'const BG_SCRIPT_VERSION = "{APP_VERSION}";' in bg_js
 
     manifest = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "2.1.68"
+    assert manifest["version"] == APP_VERSION
 
 
 def test_5_story_video_min_valid_video_bytes_imported():

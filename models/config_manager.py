@@ -125,6 +125,8 @@ class ConfigManager:
     DEFAULT_MAX_SUBTASKS_PER_BATCH = 10  # Default max subtasks per batch/account in hosted mode (0 means unlimited)
     DEFAULT_MIN_SEGMENT_CHARS = 45  # Default 45 chars (0 means disabled)
     DEFAULT_PREFER_6_7S_SEGMENTS = False
+    DEFAULT_RESEGMENT_MIN_SEC = 8
+    DEFAULT_RESEGMENT_MAX_SEC = 10
     DEFAULT_EDGE_EXTRA_DURATION = 1  # Default extra seconds for first & last segments (capped at max 10s)
 
     # Smooth per-second (3~10s) char-count -> duration rules for Omni 1.2 Flash
@@ -327,6 +329,19 @@ class ConfigManager:
     DEFAULT_MUSE_DEFAULT_MODEL = ""
     DEFAULT_MUSE_SHEET_AUTO_POLL = False
     DEFAULT_MUSE_SHEET_POLL_MINUTES = 5
+    DEFAULT_MUSE_EXEC_MODE = "direct"  # "direct" | "fast_async" | "sheet_patrol"
+    DEFAULT_MUSE_FAST_SHEET_TAB = "Muse快派"
+    DEFAULT_MUSE_CLOUD_PROVIDER = "cloudflare_r2"  # "cloudflare_r2" | "google_drive"
+    DEFAULT_MUSE_R2_WORKER_URL = "https://flowcue-muse-relay.dedeyu.workers.dev"
+    DEFAULT_MUSE_R2_SIGNING_KEY = ""
+    DEFAULT_MUSE_DRIVE_OUTPUT_URL = ""
+    DEFAULT_MUSE_FAST_OBSERVE_SEC = 20
+    DEFAULT_MUSE_FAST_SEND_NUDGE = True
+    DEFAULT_MUSE_FAST_NUDGE_TEXT = (
+        "请不要偷懒，尽快完成刚才派发的视频生成任务，生成完毕后立即按要求上传到云端并把视频链接与状态准确填入表格指定行。"
+        "中间出现任何常规步骤都不需要向我请示或等待确认，请一口气全部完成直到填表结束。"
+    )
+    DEFAULT_MUSE_FAST_TIMEOUT_MIN = 30
     DEFAULT_ATLAS_ROOT_DIR = ""
     DEFAULT_GPT_IMPORT_AUTO_START_AI = True
     DEFAULT_GPT_IMPORT_ATLAS_MODE = "ai_auto"
@@ -493,6 +508,8 @@ class ConfigManager:
         self.max_subtasks_per_batch = self.DEFAULT_MAX_SUBTASKS_PER_BATCH
         self.min_segment_chars = self.DEFAULT_MIN_SEGMENT_CHARS
         self.prefer_6_7s_segments = self.DEFAULT_PREFER_6_7S_SEGMENTS
+        self.resegment_min_sec = self.DEFAULT_RESEGMENT_MIN_SEC
+        self.resegment_max_sec = self.DEFAULT_RESEGMENT_MAX_SEC
         self.edge_extra_duration = self.DEFAULT_EDGE_EXTRA_DURATION
         self.forced_split_marker = self.DEFAULT_FORCED_SPLIT_MARKER
         self.char_duration_rules = [dict(r) for r in self.DEFAULT_CHAR_DURATION_RULES]
@@ -594,6 +611,16 @@ class ConfigManager:
         self.muse_default_model = self.DEFAULT_MUSE_DEFAULT_MODEL
         self.muse_sheet_auto_poll = self.DEFAULT_MUSE_SHEET_AUTO_POLL
         self.muse_sheet_poll_minutes = self.DEFAULT_MUSE_SHEET_POLL_MINUTES
+        self.muse_exec_mode = self.DEFAULT_MUSE_EXEC_MODE
+        self.muse_fast_sheet_tab = self.DEFAULT_MUSE_FAST_SHEET_TAB
+        self.muse_cloud_provider = self.DEFAULT_MUSE_CLOUD_PROVIDER
+        self.muse_r2_worker_url = self.DEFAULT_MUSE_R2_WORKER_URL
+        self.muse_r2_signing_key = self.DEFAULT_MUSE_R2_SIGNING_KEY
+        self.muse_drive_output_url = self.DEFAULT_MUSE_DRIVE_OUTPUT_URL
+        self.muse_fast_observe_sec = self.DEFAULT_MUSE_FAST_OBSERVE_SEC
+        self.muse_fast_send_nudge = self.DEFAULT_MUSE_FAST_SEND_NUDGE
+        self.muse_fast_nudge_text = self.DEFAULT_MUSE_FAST_NUDGE_TEXT
+        self.muse_fast_timeout_min = self.DEFAULT_MUSE_FAST_TIMEOUT_MIN
         self.atlas_root_dir = self.DEFAULT_ATLAS_ROOT_DIR
         self.gpt_import_auto_start_ai = self.DEFAULT_GPT_IMPORT_AUTO_START_AI
         self.gpt_import_atlas_mode = self.DEFAULT_GPT_IMPORT_ATLAS_MODE
@@ -711,6 +738,18 @@ class ConfigManager:
                     self.prefer_6_7s_segments = bool(
                         data.get("prefer_6_7s_segments", self.DEFAULT_PREFER_6_7S_SEGMENTS)
                     )
+                    rmin = self._clamp_int(
+                        data.get("resegment_min_sec", self.DEFAULT_RESEGMENT_MIN_SEC),
+                        3, 15, self.DEFAULT_RESEGMENT_MIN_SEC,
+                    )
+                    rmax = self._clamp_int(
+                        data.get("resegment_max_sec", self.DEFAULT_RESEGMENT_MAX_SEC),
+                        3, 15, self.DEFAULT_RESEGMENT_MAX_SEC,
+                    )
+                    if rmin > rmax:
+                        rmin, rmax = rmax, rmin
+                    self.resegment_min_sec = rmin
+                    self.resegment_max_sec = rmax
                     try:
                         raw_edge_extra = data.get("edge_extra_duration", self.DEFAULT_EDGE_EXTRA_DURATION)
                         self.edge_extra_duration = max(0, min(10, int(raw_edge_extra)))
@@ -1105,7 +1144,7 @@ class ConfigManager:
                     except (TypeError, ValueError):
                         self.muse_cooldown_hours = self.DEFAULT_MUSE_COOLDOWN_HOURS
                     raw_he = str(data.get("hosted_engine", self.DEFAULT_HOSTED_ENGINE) or "").strip().lower()
-                    self.hosted_engine = raw_he if raw_he in ("flow", "vids", "flow_then_vids", "muse") else self.DEFAULT_HOSTED_ENGINE
+                    self.hosted_engine = raw_he if raw_he in ("flow", "vids", "flow_then_vids", "muse", "gemini") else self.DEFAULT_HOSTED_ENGINE
                     raw_dkp = str(data.get("dola_keyframe_policy", self.DEFAULT_DOLA_KEYFRAME_POLICY) or "").strip()
                     self.dola_keyframe_policy = raw_dkp if raw_dkp in ("full_keyframes", "selective_keyframes") else self.DEFAULT_DOLA_KEYFRAME_POLICY
                     self.story_mixed_res_720p = bool(data.get("story_mixed_res_720p", self.DEFAULT_STORY_MIXED_RES_720P))
@@ -1125,6 +1164,26 @@ class ConfigManager:
                         self.muse_sheet_poll_minutes = max(1, min(120, int(data.get("muse_sheet_poll_minutes", self.DEFAULT_MUSE_SHEET_POLL_MINUTES) or self.DEFAULT_MUSE_SHEET_POLL_MINUTES)))
                     except (TypeError, ValueError):
                         self.muse_sheet_poll_minutes = self.DEFAULT_MUSE_SHEET_POLL_MINUTES
+                    _raw_mem = str(data.get("muse_exec_mode", self.DEFAULT_MUSE_EXEC_MODE) or "").strip().lower()
+                    self.muse_exec_mode = _raw_mem if _raw_mem in ("direct", "fast_async", "sheet_patrol") else self.DEFAULT_MUSE_EXEC_MODE
+                    self.muse_fast_sheet_tab = str(data.get("muse_fast_sheet_tab", self.DEFAULT_MUSE_FAST_SHEET_TAB) or "").strip() or self.DEFAULT_MUSE_FAST_SHEET_TAB
+                    _raw_mcp = str(data.get("muse_cloud_provider", self.DEFAULT_MUSE_CLOUD_PROVIDER) or "").strip().lower()
+                    self.muse_cloud_provider = _raw_mcp if _raw_mcp in ("cloudflare_r2", "google_drive") else self.DEFAULT_MUSE_CLOUD_PROVIDER
+                    self.muse_r2_worker_url = str(data.get("muse_r2_worker_url", self.DEFAULT_MUSE_R2_WORKER_URL) or "").strip() or self.DEFAULT_MUSE_R2_WORKER_URL
+                    self.muse_r2_signing_key = str(data.get("muse_r2_signing_key", self.DEFAULT_MUSE_R2_SIGNING_KEY) or "").strip()
+                    self.muse_drive_output_url = str(data.get("muse_drive_output_url", self.DEFAULT_MUSE_DRIVE_OUTPUT_URL) or "").strip()
+                    try:
+                        self.muse_fast_observe_sec = max(5, min(60, int(data.get("muse_fast_observe_sec", self.DEFAULT_MUSE_FAST_OBSERVE_SEC) or self.DEFAULT_MUSE_FAST_OBSERVE_SEC)))
+                    except (TypeError, ValueError):
+                        self.muse_fast_observe_sec = self.DEFAULT_MUSE_FAST_OBSERVE_SEC
+                    _raw_nudge = data.get("muse_fast_send_nudge", self.DEFAULT_MUSE_FAST_SEND_NUDGE)
+                    self.muse_fast_send_nudge = self.DEFAULT_MUSE_FAST_SEND_NUDGE if _raw_nudge is None else bool(_raw_nudge)
+                    _raw_nudge_txt = str(data.get("muse_fast_nudge_text", self.DEFAULT_MUSE_FAST_NUDGE_TEXT) or "").strip()
+                    self.muse_fast_nudge_text = _raw_nudge_txt or self.DEFAULT_MUSE_FAST_NUDGE_TEXT
+                    try:
+                        self.muse_fast_timeout_min = max(10, min(180, int(data.get("muse_fast_timeout_min", self.DEFAULT_MUSE_FAST_TIMEOUT_MIN) or self.DEFAULT_MUSE_FAST_TIMEOUT_MIN)))
+                    except (TypeError, ValueError):
+                        self.muse_fast_timeout_min = self.DEFAULT_MUSE_FAST_TIMEOUT_MIN
                     self.atlas_root_dir = str(data.get("atlas_root_dir", self.DEFAULT_ATLAS_ROOT_DIR) or "").strip()
                     _raw_auto_ai = data.get("gpt_import_auto_start_ai", self.DEFAULT_GPT_IMPORT_AUTO_START_AI)
                     self.gpt_import_auto_start_ai = self.DEFAULT_GPT_IMPORT_AUTO_START_AI if _raw_auto_ai is None else bool(_raw_auto_ai)
@@ -1303,6 +1362,14 @@ class ConfigManager:
             "max_subtasks_per_batch": int(getattr(self, "max_subtasks_per_batch", self.DEFAULT_MAX_SUBTASKS_PER_BATCH)),
             "min_segment_chars": self.min_segment_chars,
             "prefer_6_7s_segments": bool(getattr(self, "prefer_6_7s_segments", self.DEFAULT_PREFER_6_7S_SEGMENTS)),
+            "resegment_min_sec": int(min(
+                self._clamp_int(getattr(self, "resegment_min_sec", self.DEFAULT_RESEGMENT_MIN_SEC), 3, 15, self.DEFAULT_RESEGMENT_MIN_SEC),
+                self._clamp_int(getattr(self, "resegment_max_sec", self.DEFAULT_RESEGMENT_MAX_SEC), 3, 15, self.DEFAULT_RESEGMENT_MAX_SEC),
+            )),
+            "resegment_max_sec": int(max(
+                self._clamp_int(getattr(self, "resegment_min_sec", self.DEFAULT_RESEGMENT_MIN_SEC), 3, 15, self.DEFAULT_RESEGMENT_MIN_SEC),
+                self._clamp_int(getattr(self, "resegment_max_sec", self.DEFAULT_RESEGMENT_MAX_SEC), 3, 15, self.DEFAULT_RESEGMENT_MAX_SEC),
+            )),
             "edge_extra_duration": getattr(self, "edge_extra_duration", self.DEFAULT_EDGE_EXTRA_DURATION),
             "forced_split_marker": self.forced_split_marker,
             "char_duration_rules": self.char_duration_rules,
@@ -1405,6 +1472,24 @@ class ConfigManager:
             "muse_default_model": str(getattr(self, "muse_default_model", self.DEFAULT_MUSE_DEFAULT_MODEL) or "").strip(),
             "muse_sheet_auto_poll": bool(getattr(self, "muse_sheet_auto_poll", self.DEFAULT_MUSE_SHEET_AUTO_POLL)),
             "muse_sheet_poll_minutes": max(1, min(120, int(getattr(self, "muse_sheet_poll_minutes", self.DEFAULT_MUSE_SHEET_POLL_MINUTES) or self.DEFAULT_MUSE_SHEET_POLL_MINUTES))),
+            "muse_exec_mode": (
+                str(getattr(self, "muse_exec_mode", self.DEFAULT_MUSE_EXEC_MODE) or "").strip().lower()
+                if str(getattr(self, "muse_exec_mode", self.DEFAULT_MUSE_EXEC_MODE) or "").strip().lower() in ("direct", "fast_async", "sheet_patrol")
+                else self.DEFAULT_MUSE_EXEC_MODE
+            ),
+            "muse_fast_sheet_tab": str(getattr(self, "muse_fast_sheet_tab", self.DEFAULT_MUSE_FAST_SHEET_TAB) or "").strip() or self.DEFAULT_MUSE_FAST_SHEET_TAB,
+            "muse_cloud_provider": (
+                str(getattr(self, "muse_cloud_provider", self.DEFAULT_MUSE_CLOUD_PROVIDER) or "").strip().lower()
+                if str(getattr(self, "muse_cloud_provider", self.DEFAULT_MUSE_CLOUD_PROVIDER) or "").strip().lower() in ("cloudflare_r2", "google_drive")
+                else self.DEFAULT_MUSE_CLOUD_PROVIDER
+            ),
+            "muse_r2_worker_url": str(getattr(self, "muse_r2_worker_url", self.DEFAULT_MUSE_R2_WORKER_URL) or "").strip() or self.DEFAULT_MUSE_R2_WORKER_URL,
+            "muse_r2_signing_key": str(getattr(self, "muse_r2_signing_key", self.DEFAULT_MUSE_R2_SIGNING_KEY) or "").strip(),
+            "muse_drive_output_url": str(getattr(self, "muse_drive_output_url", self.DEFAULT_MUSE_DRIVE_OUTPUT_URL) or "").strip(),
+            "muse_fast_observe_sec": max(5, min(60, int(getattr(self, "muse_fast_observe_sec", self.DEFAULT_MUSE_FAST_OBSERVE_SEC) or self.DEFAULT_MUSE_FAST_OBSERVE_SEC))),
+            "muse_fast_send_nudge": bool(getattr(self, "muse_fast_send_nudge", self.DEFAULT_MUSE_FAST_SEND_NUDGE)),
+            "muse_fast_nudge_text": str(getattr(self, "muse_fast_nudge_text", self.DEFAULT_MUSE_FAST_NUDGE_TEXT) or "").strip() or self.DEFAULT_MUSE_FAST_NUDGE_TEXT,
+            "muse_fast_timeout_min": max(10, min(180, int(getattr(self, "muse_fast_timeout_min", self.DEFAULT_MUSE_FAST_TIMEOUT_MIN) or self.DEFAULT_MUSE_FAST_TIMEOUT_MIN))),
             "atlas_root_dir": str(getattr(self, "atlas_root_dir", self.DEFAULT_ATLAS_ROOT_DIR) or "").strip(),
             "gpt_import_auto_start_ai": bool(getattr(self, "gpt_import_auto_start_ai", self.DEFAULT_GPT_IMPORT_AUTO_START_AI)),
             "gpt_import_atlas_mode": (
@@ -1495,6 +1580,8 @@ class ConfigManager:
         self.max_subtasks_per_batch = self.DEFAULT_MAX_SUBTASKS_PER_BATCH
         self.min_segment_chars = self.DEFAULT_MIN_SEGMENT_CHARS
         self.prefer_6_7s_segments = self.DEFAULT_PREFER_6_7S_SEGMENTS
+        self.resegment_min_sec = self.DEFAULT_RESEGMENT_MIN_SEC
+        self.resegment_max_sec = self.DEFAULT_RESEGMENT_MAX_SEC
         self.edge_extra_duration = self.DEFAULT_EDGE_EXTRA_DURATION
         self.char_duration_rules = [dict(r) for r in self.DEFAULT_CHAR_DURATION_RULES]
         self.duration_points_rules = [dict(r) for r in self.DEFAULT_DURATION_POINTS_RULES]
@@ -2279,6 +2366,40 @@ class ConfigManager:
     def segment_foreign_oral_script(self, foreign_script: str) -> list[dict]:
         """Segments a foreign oral script strictly according to FlowCue's oral video char/duration settings."""
         return segment_oral_script_with_config(foreign_script, self)
+
+    def get_effective_muse_r2_signing_key(self) -> str:
+        """返回生效的 Cloudflare R2 签名密钥：优先用户配置 -> 环境变量 -> 本地 .env（绝不写入日志）。"""
+        import os as _os
+        direct = str(getattr(self, "muse_r2_signing_key", "") or "").strip()
+        if direct:
+            return direct
+        env_val = str(_os.environ.get("FLOWCUE_MUSE_R2_SIGNING_KEY") or "").strip()
+        if env_val:
+            return env_val
+        cand_files: list[Path] = []
+        cfg_file = getattr(self, "config_path", None) or getattr(self, "file_path", None)
+        if cfg_file:
+            cand_files.append(Path(cfg_file).parent / ".env")
+        cand_files.append(Path.cwd() / ".env")
+        try:
+            cand_files.append(Path(__file__).resolve().parent.parent / ".env")
+        except Exception:
+            pass
+        for env_p in cand_files:
+            try:
+                if not env_p.is_file():
+                    continue
+                for line in env_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    if s.startswith("FLOWCUE_MUSE_R2_SIGNING_KEY="):
+                        val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                        if val:
+                            return val
+            except Exception:
+                continue
+        return ""
 
 
 def segment_oral_script_with_config(foreign_script: str, config_manager=None) -> list[dict]:

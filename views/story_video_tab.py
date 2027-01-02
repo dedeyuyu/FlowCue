@@ -286,6 +286,7 @@ class StoryDualWaveConfigDialog(QDialog):
         default_pixverse_only_checked: bool = False,
         default_muse_group: str = "Muse分组",
         default_muse_only_checked: bool = False,
+        default_muse_exec_mode: str = "direct",
         default_wave_size: int = 10,
         default_flow_wave_size: int = 3,
         default_dola_wave_size: int = 4,
@@ -496,6 +497,16 @@ class StoryDualWaveConfigDialog(QDialog):
         self.chk_auto_close = QCheckBox("单个浏览器完成或异常后立即关闭该窗口（并自动开启下一个分身补位）")
         self.chk_auto_close.setChecked(bool(default_auto_close))
         form.addWidget(self.chk_auto_close, 15, 0, 1, 2)
+
+        form.addWidget(QLabel("🎨 Muse 执行模式："), 16, 0)
+        self.combo_muse_exec_mode = QComboBox()
+        self.combo_muse_exec_mode.addItem("⚡ 直连等待下载（原模式）", "direct")
+        self.combo_muse_exec_mode.addItem("🚀 极速快派·云端交片（单号单发 + 极简表）", "fast_async")
+        init_m_mode = "fast_async" if str(default_muse_exec_mode or "").strip().lower() == "fast_async" else "direct"
+        m_idx = self.combo_muse_exec_mode.findData(init_m_mode)
+        if m_idx >= 0:
+            self.combo_muse_exec_mode.setCurrentIndex(m_idx)
+        form.addWidget(self.combo_muse_exec_mode, 16, 1)
         lay.addLayout(form)
 
         row = QHBoxLayout()
@@ -644,6 +655,7 @@ class StoryDualWaveConfigDialog(QDialog):
             "dola_wave_size": dl_ws,
             "pixverse_wave_size": px_ws,
             "muse_wave_size": ms_ws,
+            "muse_exec_mode": str(self.combo_muse_exec_mode.currentData() or "direct"),
             "flow_max_points": int(self.spin_flow_max_points.value()),
             "flow_allow_pro_fallback": bool(self.chk_flow_pro_fallback.isChecked()),
             "connect_timeout_sec": int(self.spin_timeout.value()),
@@ -823,8 +835,17 @@ class StoryVideoTabWidget(QWidget):
         self._muse_sheet_fetched_at: str = ""
         self._muse_sheet_fetch_thread = None
         self._muse_sheet_dl_thread = None
+        self._muse_fast_sheet_rows: list[dict] = []
+        self._muse_fast_fetched_at: str = ""
+        self._muse_fast_reconcile: dict = {}
+        self._muse_fast_fetch_thread = None
+        self._muse_fast_skeleton_thread = None
+        self._muse_fast_dl_thread = None
+        self._pending_muse_fast_launch: dict | None = None
+        self._muse_fast_dispatch_active: bool = False
+        self._fast_dispatch_queue_by_pid: dict[str, dict] = {}
         self._muse_sheet_poll_timer = QTimer(self)
-        self._muse_sheet_poll_timer.timeout.connect(lambda: self.on_muse_sheet_refresh(silent=True))
+        self._muse_sheet_poll_timer.timeout.connect(self._on_muse_poll_timer_tick)
         self._last_fs_signature: tuple | None = None
         self._fs_watcher = QFileSystemWatcher(self)
         self._fs_debounce_timer = QTimer(self)
@@ -1300,6 +1321,7 @@ class StoryVideoTabWidget(QWidget):
         self.review_widget.collectMergedRequested.connect(self.on_collect_current_merged_video)
         self.review_widget.openBgmLibraryRequested.connect(self._open_bgm_library_tab)
         self.review_widget.batchApplyBgmRequested.connect(self.on_batch_apply_bgm_config_to_checked)
+        self.review_widget.segmentInserted.connect(self._on_review_segment_inserted)
 
         # 将「成品验收与复审」控件直接挂载在 review_widget 成品模式页并双向兼容绑定
         self.final_review_box = self.review_widget.final_review_box
@@ -1498,7 +1520,69 @@ class StoryVideoTabWidget(QWidget):
         bar.addWidget(btn_seg_more)
         lay.addLayout(bar)
 
-        # 🎨 Muse Google 表格协同工具条（直接放在「分镜与提示词」分镜表上方，提交/刷新/下载无需切页）
+        # 🎨 Muse 三模式切换条（A: 直连等待下载 / B2: 极速快派·云端交片 / B1: 表格领单·组长副组长巡航）
+        self.frame_muse_mode_bar = QFrame()
+        self.frame_muse_mode_bar.setObjectName("museModeBar")
+        self.frame_muse_mode_bar.setStyleSheet(
+            "QFrame#museModeBar { background: rgba(79, 70, 229, 0.06); border: 1px solid rgba(79, 70, 229, 0.25); border-radius: 6px; }"
+        )
+        muse_mode_lay = QHBoxLayout(self.frame_muse_mode_bar)
+        muse_mode_lay.setContentsMargins(8, 3, 8, 3)
+        muse_mode_lay.setSpacing(6)
+        lbl_mm = QLabel("🎨 Muse 生成模式:")
+        lbl_mm.setStyleSheet("font-size: 11px; font-weight: bold; color: #3730A3;")
+        muse_mode_lay.addWidget(lbl_mm)
+        self.combo_muse_exec_mode = QComboBox()
+        self.combo_muse_exec_mode.addItem("⚡ 直连等待下载（原模式）", "direct")
+        self.combo_muse_exec_mode.addItem("🚀 极速快派·云端交片（单号单发 + 极简表）", "fast_async")
+        self.combo_muse_exec_mode.addItem("📋 表格领单·组长副组长巡航（旧模式）", "sheet_patrol")
+        self.combo_muse_exec_mode.currentIndexChanged.connect(self._on_muse_exec_mode_combo_changed)
+        muse_mode_lay.addWidget(self.combo_muse_exec_mode)
+        self.btn_muse_bind_identity = self._btn("🪪 记Muse身份", "#4F46E5", "#4338CA", compact=True)
+        self.btn_muse_bind_identity.setToolTip("打开浏览器管理的「记Muse身份」弹窗，为在线 Muse 浏览器绑定全局唯一名称")
+        self.btn_muse_bind_identity.clicked.connect(self._open_remember_muse_identity_dialog)
+        muse_mode_lay.addWidget(self.btn_muse_bind_identity)
+        self.lbl_muse_mode_hint = QLabel("")
+        self.lbl_muse_mode_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_muse_mode_hint.setStyleSheet("font-size: 11px; color: #475569;")
+        muse_mode_lay.addWidget(self.lbl_muse_mode_hint, stretch=1)
+        lay.addWidget(self.frame_muse_mode_bar)
+
+        # 🚀 Muse 极速快派（Mode B2）工具条
+        self.frame_muse_fast_bar = QFrame()
+        self.frame_muse_fast_bar.setObjectName("museFastBar")
+        self.frame_muse_fast_bar.setStyleSheet(
+            "QFrame#museFastBar { background: rgba(79, 70, 229, 0.08); border: 1px solid rgba(79, 70, 229, 0.30); border-radius: 6px; }"
+        )
+        fast_bar = QHBoxLayout(self.frame_muse_fast_bar)
+        fast_bar.setContentsMargins(8, 4, 8, 4)
+        fast_bar.setSpacing(6)
+        lbl_mf = QLabel("🚀 极速快派:")
+        lbl_mf.setStyleSheet("font-size: 11px; font-weight: bold; color: #4338CA;")
+        fast_bar.addWidget(lbl_mf)
+        self.btn_muse_fast_dispatch = self._btn("🚀 一键快派 ▾", "#4F46E5", "#4338CA", compact=True)
+        self.btn_muse_fast_dispatch.setToolTip("先预写极简 10 列骨架表（0 传图），再按「单号单发」将任务分给空闲 Muse 账号，观察 20s + 催促后释放窗口")
+        self.btn_muse_fast_dispatch.setMenu(self._build_muse_fast_dispatch_menu(self.btn_muse_fast_dispatch))
+        fast_bar.addWidget(self.btn_muse_fast_dispatch)
+        self.btn_muse_fast_refresh = self._btn("🔄 刷新回执表", "#0D9488", "#0F766E", compact=True)
+        self.btn_muse_fast_refresh.setToolTip("0 AI 额度直连读取极简回执表，同步已完成链接、超时单与账号冷却状态")
+        self.btn_muse_fast_refresh.clicked.connect(lambda: self.on_muse_fast_refresh(silent=False))
+        fast_bar.addWidget(self.btn_muse_fast_refresh)
+        self.btn_muse_fast_download = self._btn("⬇️ 一键下载已出片", "#2563EB", "#1D4ED8", compact=True)
+        self.btn_muse_fast_download.setToolTip("批量拉取回执表中已完成的 R2 / Google Drive 视频至对应 videos/ 目录")
+        self.btn_muse_fast_download.clicked.connect(lambda: self.on_muse_fast_download_ready())
+        fast_bar.addWidget(self.btn_muse_fast_download)
+        self.btn_muse_fast_open_sheet = self._btn("📊 打开表格", "#475569", "#334155", compact=True)
+        self.btn_muse_fast_open_sheet.clicked.connect(self.on_muse_open_sheet)
+        fast_bar.addWidget(self.btn_muse_fast_open_sheet)
+        self.lbl_muse_fast_status = QLabel("未刷新（请先配置表格与云端交片通道）")
+        self.lbl_muse_fast_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_muse_fast_status.setStyleSheet("font-size: 11px; color: #312E81;")
+        fast_bar.addWidget(self.lbl_muse_fast_status, stretch=1)
+        self.frame_muse_fast_bar.setVisible(False)
+        lay.addWidget(self.frame_muse_fast_bar)
+
+        # 🎨 Muse Google 表格协同工具条（Mode B1：原封保留，切换到「表格领单」模式时显示）
         self.frame_muse_sheet_bar = QFrame()
         self.frame_muse_sheet_bar.setObjectName("museSheetBar")
         self.frame_muse_sheet_bar.setStyleSheet(
@@ -1541,9 +1625,10 @@ class StoryVideoTabWidget(QWidget):
         self.lbl_muse_sheet_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_muse_sheet_status.setStyleSheet("font-size: 11px; color: #475569;")
         muse_bar.addWidget(self.lbl_muse_sheet_status, stretch=1)
-        # 旧版 Muse Google 表格派单栏直接隐藏（Muse 现已升级为浏览器插件全自动托管与直存目标路径）
+        # 初始按配置的 Muse 执行模式显示对应工具条（direct / fast_async / sheet_patrol）
         self.frame_muse_sheet_bar.setVisible(False)
         lay.addWidget(self.frame_muse_sheet_bar)
+        self._apply_muse_exec_mode_ui()
 
         self.lbl_copy_banner = QLabel("")
         self.lbl_copy_banner.setStyleSheet(
@@ -2186,6 +2271,8 @@ class StoryVideoTabWidget(QWidget):
         if not self.cm:
             return
         self.txt_root_dir.setText(str(getattr(self.cm, "story_root_dir", "") or ""))
+        if hasattr(self, "_apply_muse_exec_mode_ui"):
+            self._apply_muse_exec_mode_ui()
         if hasattr(self, "_sync_muse_sheet_poll_timer"):
             self._sync_muse_sheet_poll_timer()
         for combo, attr, default in (
@@ -2931,34 +3018,71 @@ class StoryVideoTabWidget(QWidget):
         muse_state_override = ""
         if normalize_story_platform(plat) == STORY_PLATFORM_MUSE and ms_info:
             ms_st = ms_info.get("ui_state", "not_submitted")
-            ms_who = f"({ms_info['assignee']})" if ms_info.get("assignee") else ""
-            ms_r = f"R{ms_info['round']}" if ms_info.get("round") else ""
-            if ms_st == "pending":
-                muse_badge = f" · 📤表待领{ms_r}"
-            elif ms_st == "running":
-                muse_badge = f" · ⏳表进行中{ms_who}"
-            elif ms_st == "rework":
-                muse_badge = f" · 🔁表待修改{ms_who}"
-            elif ms_st == "local_rework":
-                muse_badge = f" · 🔁表为旧片{ms_r}(待重提)"
-                muse_state_override = "local_rework"
-            elif ms_st == "ready_to_download":
-                muse_badge = f" · ⬇️表已出片待下载{ms_r}"
-                muse_state_override = "ready"
-            elif ms_st == "done_no_link":
-                muse_badge = f" · ⚠️表标完成缺链接"
-            elif ms_st == "failed":
-                muse_badge = f" · ❌表失败"
-                muse_state_override = "failed"
-            elif ms_st == "downloaded":
-                muse_badge = f" · 📦表已拉取{ms_r}"
-            if ms_info.get("task_id"):
-                muse_tip = (
-                    f"\n[Muse 表格] ID={ms_info['task_id']} | 状态={ms_st}"
-                    + (f" | 领取人={ms_info['assignee']}" if ms_info.get("assignee") else "")
-                    + (f" | 更新={ms_info['updated_at']}" if ms_info.get("updated_at") else "")
-                    + (f" | 备注={ms_info['fail_note']}" if ms_info.get("fail_note") else "")
-                )
+            if "assigned_muse" in ms_info:
+                # Mode B2: 极速快派极简回执表角标
+                who_b2 = f"[{ms_info['assigned_muse']}]" if ms_info.get("assigned_muse") else ""
+                if ms_st == "dispatched":
+                    muse_badge = f" · 🚀已快派{who_b2}"
+                elif ms_st == "timed_out":
+                    muse_badge = f" · ⏰超时未回执{who_b2}"
+                    muse_state_override = "failed"
+                elif ms_st == "ready_to_download":
+                    muse_badge = f" · ⬇️快派待下载{who_b2}"
+                    muse_state_override = "ready"
+                elif ms_st == "downloaded":
+                    muse_badge = f" · 📦已拉取{who_b2}"
+                elif ms_st == "done_no_link":
+                    muse_badge = f" · ⚠️完成缺链接{who_b2}"
+                elif ms_st == "failed_restricted":
+                    muse_badge = f" · ⛔受限(需改词){who_b2}"
+                    muse_state_override = "failed"
+                elif ms_st == "failed_busy":
+                    muse_badge = f" · 🔄繁忙(可重派){who_b2}"
+                    muse_state_override = "failed"
+                elif ms_st == "failed_quota":
+                    muse_badge = f" · ❄️无额度(可重派){who_b2}"
+                    muse_state_override = "failed"
+                elif ms_st == "failed_other":
+                    muse_badge = f" · ❌快派失败{who_b2}"
+                    muse_state_override = "failed"
+                if ms_info.get("task_id"):
+                    muse_tip = (
+                        f"\n[Muse 极速快派] ID={ms_info['task_id']} | 状态={ms_st}"
+                        + (f" | 指派Muse={ms_info['assigned_muse']}" if ms_info.get("assigned_muse") else "")
+                        + (f" | 行号={ms_info['row_number']}" if ms_info.get("row_number") else "")
+                        + (f" | 派发={ms_info['dispatched_at']}" if ms_info.get("dispatched_at") else "")
+                        + (f" | 原因={ms_info['reason']}" if ms_info.get("reason") else "")
+                        + (f" | 恢复时间={ms_info['reset_at']}" if ms_info.get("reset_at") else "")
+                    )
+            else:
+                ms_who = f"({ms_info['assignee']})" if ms_info.get("assignee") else ""
+                ms_r = f"R{ms_info['round']}" if ms_info.get("round") else ""
+                if ms_st == "pending":
+                    muse_badge = f" · 📤表待领{ms_r}"
+                elif ms_st == "running":
+                    muse_badge = f" · ⏳表进行中{ms_who}"
+                elif ms_st == "rework":
+                    muse_badge = f" · 🔁表待修改{ms_who}"
+                elif ms_st == "local_rework":
+                    muse_badge = f" · 🔁表为旧片{ms_r}(待重提)"
+                    muse_state_override = "local_rework"
+                elif ms_st == "ready_to_download":
+                    muse_badge = f" · ⬇️表已出片待下载{ms_r}"
+                    muse_state_override = "ready"
+                elif ms_st == "done_no_link":
+                    muse_badge = f" · ⚠️表标完成缺链接"
+                elif ms_st == "failed":
+                    muse_badge = f" · ❌表失败"
+                    muse_state_override = "failed"
+                elif ms_st == "downloaded":
+                    muse_badge = f" · 📦表已拉取{ms_r}"
+                if ms_info.get("task_id"):
+                    muse_tip = (
+                        f"\n[Muse 表格] ID={ms_info['task_id']} | 状态={ms_st}"
+                        + (f" | 领取人={ms_info['assignee']}" if ms_info.get("assignee") else "")
+                        + (f" | 更新={ms_info['updated_at']}" if ms_info.get("updated_at") else "")
+                        + (f" | 备注={ms_info['fail_note']}" if ms_info.get("fail_note") else "")
+                    )
 
         if seg["completed"]:
             mb = cached_mb
@@ -3019,7 +3143,7 @@ class StoryVideoTabWidget(QWidget):
             self._display_project(proj, keep_seg_idx=self.current_segment_index, sync_review=False)
             return
 
-        muse_status_map = self._get_muse_sheet_status_map(proj) if self._muse_sheet_rows else {}
+        muse_status_map = self._get_active_muse_status_map(proj)
         for r, seg in enumerate(segs):
             st_info = get_segment_note_state(edit_notes, seg["name"])
             note_mode = st_info["note_mode"]
@@ -3066,6 +3190,31 @@ class StoryVideoTabWidget(QWidget):
                     rev_btn.setStyleSheet(
                         f"padding: 2px 8px; font-size: 11px; background-color: {rev_bg}; color: white; border-radius: 3px;"
                     )
+
+    def _on_review_segment_inserted(self, project_dir: str, new_seg_name: str):
+        """审核页插入 R-新增 片段后立即重扫项目并定位到新片段（不破坏原有片段视频绑定）。"""
+        self._ignore_fs_until = time.monotonic() + 3.0
+        self.reload_story_projects(from_watcher=False)
+        target_dir_norm = str(project_dir or "").replace("\\", "/").rstrip("/").lower()
+        target_proj = None
+        if self.current_project and str(self.current_project.get("dir") or "").replace("\\", "/").rstrip("/").lower() == target_dir_norm:
+            target_proj = self.current_project
+        else:
+            for p in self.projects or []:
+                if str(p.get("dir") or "").replace("\\", "/").rstrip("/").lower() == target_dir_norm:
+                    target_proj = p
+                    break
+        if target_proj is None:
+            return
+        segs = target_proj.get("segments") or []
+        new_idx = next((i for i, s in enumerate(segs) if str(s.get("name") or "") == new_seg_name), -1)
+        if new_idx >= 0 and hasattr(self, "review_widget") and self.review_widget is not None:
+            self.review_widget.set_project(target_proj, initial_seg_index=new_idx)
+            if self.right_tabs.currentWidget() is self.review_widget:
+                self.review_widget.select_segment_index(new_idx, autoplay=False, scroll_to_card=True)
+            if hasattr(self, "tbl_segments") and new_idx < self.tbl_segments.rowCount():
+                self.tbl_segments.selectRow(new_idx)
+        self._log_rh(f"➕ 已插入防串位新增片段：{new_seg_name}（原有片段命名与视频绑定保持不变）")
 
     def _on_review_notes_changed(self):
         self._ignore_fs_until = time.monotonic() + 3.0
@@ -3179,7 +3328,7 @@ class StoryVideoTabWidget(QWidget):
             self.btn_asset_review.setText(f"🖼️ 全部资产备注 ({a_cnt})" if a_cnt > 0 else "🖼️ 全部资产备注")
 
         segs = proj.get("segments") or []
-        muse_status_map = self._get_muse_sheet_status_map(proj) if self._muse_sheet_rows else {}
+        muse_status_map = self._get_active_muse_status_map(proj)
         self.tbl_segments.blockSignals(True)
         with bulk_table_update(self.tbl_segments):
             self.tbl_segments.setRowCount(len(segs))
@@ -3365,14 +3514,33 @@ class StoryVideoTabWidget(QWidget):
         plat = normalize_story_platform(seg.get("platform"))
         act_muse_dl = None
         act_muse_resubmit = None
+        act_muse_open_browser = None
+        act_muse_fast_dl = None
+        act_muse_fast_retry = None
         act_switch_muse = None
+        muse_mode = self._current_muse_exec_mode()
         if plat == STORY_PLATFORM_MUSE:
+            fast_info = self._get_muse_fast_status_map(self.current_project).get(seg["name"]) or {}
             ms_info = self._get_muse_sheet_status_map(self.current_project).get(seg["name"]) or {}
-            act_muse_dl = menu.addAction("⬇️ 从 Muse 表格下载此镜成品")
-            act_muse_dl.setEnabled(bool(ms_info.get("video_url")))
-            if not ms_info.get("video_url"):
-                act_muse_dl.setToolTip("请先点击「🔄 刷新表格」确认该镜已有成品链接")
-            act_muse_resubmit = menu.addAction("🔁 提交 / 返修重提此镜到 Muse 表格")
+            target_muse_name = str(
+                (fast_info.get("assigned_muse") if muse_mode == "fast_async" else "")
+                or ms_info.get("assignee")
+                or fast_info.get("assigned_muse")
+                or ""
+            ).strip()
+            target_thread_url = str(fast_info.get("thread_url") or "").strip()
+            if target_muse_name:
+                act_muse_open_browser = menu.addAction(f"🌐 打开执行此镜的 Muse 浏览器（{target_muse_name}）")
+            if muse_mode == "fast_async":
+                act_muse_fast_dl = menu.addAction("⬇️ 从快派表下载此镜成品")
+                act_muse_fast_dl.setEnabled(bool(fast_info.get("video_url")))
+                act_muse_fast_retry = menu.addAction("🔁 极速快派重派此镜")
+            else:
+                act_muse_dl = menu.addAction("⬇️ 从 Muse 表格下载此镜成品")
+                act_muse_dl.setEnabled(bool(ms_info.get("video_url")))
+                if not ms_info.get("video_url"):
+                    act_muse_dl.setToolTip("请先点击「🔄 刷新表格」确认该镜已有成品链接")
+                act_muse_resubmit = menu.addAction("🔁 提交 / 返修重提此镜到 Muse 表格")
             menu.addSeparator()
         else:
             act_switch_muse = menu.addAction("🎨 将此镜改派为 Muse（10s · 表格派单）")
@@ -3380,6 +3548,20 @@ class StoryVideoTabWidget(QWidget):
         act_save_atlas = menu.addAction("⭐ 收藏该分镜/视频到 📚 创作图鉴...")
         chosen = menu.exec(self.tbl_segments.viewport().mapToGlobal(pos))
         if chosen is None:
+            return
+        if act_muse_open_browser is not None and chosen == act_muse_open_browser:
+            self._open_muse_browser_by_name(target_muse_name, thread_url=target_thread_url)
+            return
+        if act_muse_fast_dl is not None and chosen == act_muse_fast_dl:
+            self.on_muse_fast_download_ready(only_project=self.current_project, only_segment_name=seg["name"])
+            return
+        if act_muse_fast_retry is not None and chosen == act_muse_fast_retry:
+            self.on_muse_fast_dispatch_start(
+                retry_only=False,
+                all_projects=False,
+                only_project=self.current_project,
+                only_segment_names=[seg["name"]],
+            )
             return
         if act_muse_dl is not None and chosen == act_muse_dl:
             self.on_muse_download_ready(only_project=self.current_project, only_segment_name=seg["name"])
@@ -5264,10 +5446,14 @@ class StoryVideoTabWidget(QWidget):
                 self._log_rh(f"✅ Antigravity 完成 [{snap.get('stage_label')}]：{pname} ({snap.get('elapsed_sec', 0):.1f}s)")
                 if snap.get("stage") == "muse_sheet_submit":
                     QTimer.singleShot(1200, lambda: self.on_muse_sheet_refresh(silent=True))
+                elif snap.get("stage") == "muse_fast_skeleton":
+                    self._on_muse_fast_skeleton_agy_done(snap)
                 elif self.get_story_root_dir():
                     self.reload_story_projects(from_watcher=False)
             elif st == "failed":
                 self._log_rh(f"❌ Antigravity 失败 [{snap.get('stage_label')}]：{pname} -> {snap.get('error')}")
+                if snap.get("stage") == "muse_fast_skeleton":
+                    self._pending_muse_fast_launch = None
 
     def on_story_edit_progress(self, payload: dict):
         """Receives live AI fast-edit render progress events from MCP Bridge or local engine."""
@@ -8222,6 +8408,46 @@ class StoryVideoTabWidget(QWidget):
                 if logged_val is False:
                     reason = str(msg.get("login_reason") or data.get("login_reason") or "Muse 页面未登录")
                     self._mark_client_not_logged_in(cid_r, reason=reason)
+                    if (
+                        self.rh_running
+                        and self._is_story_rolling_platform(STORY_PLATFORM_MUSE)
+                        and cid_r
+                        and cid_r not in self._story_retired_cids
+                        and cid_r not in self._story_rolling_closing_cids
+                    ):
+                        has_gen = any(
+                            x.get("cid") == cid_r
+                            and normalize_story_platform(x.get("platform")) == STORY_PLATFORM_MUSE
+                            and x.get("status") in ("上传提交中", "上传参考图中", "生成中", "下载中")
+                            for x in self.rh_tasks
+                        )
+                        if not has_gen:
+                            rq_m = self._story_rolling_retry_tasks.setdefault(STORY_PLATFORM_MUSE, [])
+                            rq_keys = {self._story_task_key(x) for x in rq_m if self._story_task_key(x)}
+                            for x in self.rh_tasks:
+                                if (
+                                    x.get("cid") == cid_r
+                                    and normalize_story_platform(x.get("platform")) == STORY_PLATFORM_MUSE
+                                    and x.get("status") in ("待发送", "已发送")
+                                ):
+                                    tid_x = self._story_task_key(x)
+                                    x["_rolling_retry_waiting"] = True
+                                    x["status"] = "换号重试..."
+                                    x["cid"] = ""
+                                    x["iid"] = ""
+                                    x["batch_id"] = ""
+                                    x["browser_label"] = "🔄 等待新浏览器..."
+                                    x["result_msg"] = f"Muse 未登录（{reason}），已自动关闭并切换下一可用账号"
+                                    if not tid_x or tid_x not in rq_keys:
+                                        rq_m.append(x)
+                                        if tid_x:
+                                            rq_keys.add(tid_x)
+                            self._retire_story_rolling_client(
+                                STORY_PLATFORM_MUSE,
+                                cid_r,
+                                reason=f"Muse 未登录（{reason}）",
+                                close_browser=True,
+                            )
                 else:
                     if cid_r:
                         self._muse_not_logged_in_cids.discard(cid_r)
@@ -8392,6 +8618,11 @@ class StoryVideoTabWidget(QWidget):
                 self._mark_client_not_logged_in(t_cid, reason=reason)
                 self._log_rh(f"🔒 [{t['segment_name']}] {t['browser_label']} 未登录 {plat_lbl}，已直接跳过并在浏览器管理标注未登录")
                 self._release_submit_lock_and_advance(batch_id, delay_ms=300)
+                if t_plat == STORY_PLATFORM_MUSE and not self.rh_wave_active:
+                    self._failover_manual_muse_tasks(t_cid, current_task=t, reason=reason, is_not_logged_in=True)
+                    self._refresh_rh_clients()
+                    self._check_rh_all_done()
+                    return
                 if not self._handle_story_task_failure_in_wave(
                     [t], t_cid, reason=f"{plat_lbl} 未登录（{reason}）", is_browser_issue=True, check_done=True
                 ):
@@ -8684,6 +8915,16 @@ class StoryVideoTabWidget(QWidget):
                     t["status"] = "生成中"
                     t["_muse_nav_wait_until"] = time.monotonic() + 45.0
                     self._release_muse_focus_baton(t_cid_m, trigger_next=True)
+                elif phase in ("observing", "nudging"):
+                    t["status"] = "观察催促中" if phase == "observing" else "补发催促中"
+                    if msg.get("thread_url"):
+                        t["thread_url"] = str(msg.get("thread_url"))
+                    for k_cand in (lock_key, STORY_PLATFORM_MUSE):
+                        if self._story_submitting_batches.get(k_cand) == batch_id:
+                            new_dl = time.monotonic() + 180.0
+                            if new_dl > float(self._story_submit_deadlines.get(k_cand, 0.0)):
+                                self._story_submit_deadlines[k_cand] = new_dl
+                                self._reschedule_submit_watchdog()
                 elif phase == "downloading":
                     t["status"] = "下载中"
                     self._release_muse_focus_baton(t_cid_m, trigger_next=False)
@@ -8696,6 +8937,9 @@ class StoryVideoTabWidget(QWidget):
                 if msg.get("message"):
                     t["result_msg"] = str(msg.get("message"))
                 self._refresh_rh_tasks_table()
+                return
+            if st == "dispatched" and t_plat == STORY_PLATFORM_MUSE:
+                self._handle_muse_fast_dispatched(t, msg, batch_id, cid)
                 return
             if st == "submitted":
                 t["status"] = "生成中"
@@ -8756,6 +9000,11 @@ class StoryVideoTabWidget(QWidget):
                     self._mark_client_not_logged_in(t_cid, reason=reason)
                     self._log_rh(f"🔒 [{t['segment_name']}] {t['browser_label']} 未登录 {t_plat}，已跳过并在浏览器管理标注未登录")
                     self._release_submit_lock_and_advance(batch_id, delay_ms=300)
+                    if t_plat == STORY_PLATFORM_MUSE and not self.rh_wave_active:
+                        self._failover_manual_muse_tasks(t_cid, current_task=t, reason=reason, is_not_logged_in=True)
+                        self._refresh_rh_clients()
+                        self._check_rh_all_done()
+                        return
                     if not self._handle_story_task_failure_in_wave(
                         [t], t_cid, reason=f"{t_plat} 未登录（{reason}）", is_browser_issue=True, check_done=True
                     ):
@@ -8810,8 +9059,11 @@ class StoryVideoTabWidget(QWidget):
         )
         t_cid = str(t.get("cid") or cid or "")
         terminal_rh_sts = (
-            "完成", "下载中", "跳过(未登录)", "失败", "换号重试...", "关窗重开重试...", "等待关窗重开...",
+            "完成", "已快派", "下载中", "跳过(未登录)", "失败", "换号重试...", "关窗重开重试...", "等待关窗重开...",
         ) + STORY_SKIPPED_STATUSES
+        if r0 and r0.get("status") == "dispatched" and t_plat == STORY_PLATFORM_MUSE:
+            self._handle_muse_fast_dispatched(t, r0, batch_id, cid)
+            return
         if r0 and r0.get("status") == "success":
             if t_plat == STORY_PLATFORM_MUSE:
                 self._handle_muse_task_success(t, r0, batch_id)
@@ -8842,19 +9094,29 @@ class StoryVideoTabWidget(QWidget):
                 self._check_rh_all_done()
             return
         elif batch_not_logged and t.get("status") not in terminal_rh_sts and not t.get("_failover_pending") and not t.get("_reopen_retry_pending"):
+            plat_lbl_b = {
+                STORY_PLATFORM_MUSE: "Muse",
+                STORY_PLATFORM_PIXVERSE: "PixVerse",
+                STORY_PLATFORM_DOLA: "Dola",
+            }.get(t_plat, "RunningHub")
             reason = str(
                 msg.get("login_reason")
                 or (r0.get("login_reason") if isinstance(r0, dict) else "")
                 or (r0.get("message") if isinstance(r0, dict) else "")
-                or "RunningHub 页面未登录"
+                or f"{plat_lbl_b} 页面未登录"
             )
             self._mark_client_not_logged_in(t_cid, reason=reason)
             self._release_submit_lock_and_advance(batch_id, delay_ms=300)
+            if t_plat == STORY_PLATFORM_MUSE and not self.rh_wave_active:
+                self._failover_manual_muse_tasks(t_cid, current_task=t, reason=reason, is_not_logged_in=True)
+                self._refresh_rh_clients()
+                self._check_rh_all_done()
+                return
             if not self._handle_story_task_failure_in_wave(
-                [t], t_cid, reason=f"RunningHub 未登录（{reason}）", is_browser_issue=True, check_done=True
+                [t], t_cid, reason=f"{plat_lbl_b} 未登录（{reason}）", is_browser_issue=True, check_done=True
             ):
                 t["status"] = "跳过(未登录)"
-                t["result_msg"] = (r0.get("message") if isinstance(r0, dict) else "") or f"RunningHub 未登录（{reason}），已跳过该浏览器"
+                t["result_msg"] = (r0.get("message") if isinstance(r0, dict) else "") or f"{plat_lbl_b} 未登录（{reason}），已跳过该浏览器"
                 self._refresh_rh_clients()
                 self._check_rh_all_done()
             return
@@ -9483,6 +9745,10 @@ class StoryVideoTabWidget(QWidget):
 
     def _try_continue_muse_rolling_client(self, cid: str, *, prev_task: dict | None = None) -> bool:
         """单窗滚动模式下：同一 Muse 浏览器完成一条视频后，继续认领下一条未分配分镜，直到额度真正耗尽或全部做完！"""
+        if getattr(self, "_muse_fast_dispatch_active", False):
+            return False
+        if isinstance(prev_task, dict) and str(prev_task.get("dispatch_mode") or "").lower() == "fast_async":
+            return False
         if not self.rh_running or getattr(self, "_rh_draining_stop", False) or not self._is_story_rolling_platform(STORY_PLATFORM_MUSE):
             return False
         if not cid or cid in self._story_retired_cids or cid in self._story_rolling_closing_cids:
@@ -9538,8 +9804,8 @@ class StoryVideoTabWidget(QWidget):
         QTimer.singleShot(2500, self._dispatch_next_rh_task)
         return True
 
-    def _failover_manual_muse_tasks(self, exhausted_cid: str, *, current_task: dict | None = None, reason: str = ""):
-        """手动模式下某 Muse 浏览器额度耗尽时，将其当前未完成与排队的 Muse 分镜转移至其他健康在线 Muse 浏览器。"""
+    def _failover_manual_muse_tasks(self, exhausted_cid: str, *, current_task: dict | None = None, reason: str = "", is_not_logged_in: bool = False):
+        """手动模式下某 Muse 浏览器额度耗尽或未登录（含解除关联/需提交工单）时，将其未完成分镜转移至其他健康在线 Muse 浏览器。"""
         other_healthy = [
             c for c in self._muse_clients()
             if not c.get("secondary_tab")
@@ -9554,10 +9820,12 @@ class StoryVideoTabWidget(QWidget):
             and (x is current_task or x.get("status") == "待发送")
             and x.get("status") != "完成"
         ]
+        tag_short = "未登录" if is_not_logged_in else "额度已耗尽"
+        fail_prefix = "🔒 Muse 未登录" if is_not_logged_in else "❄️ Muse 额度已耗尽"
         if not other_healthy:
             for x in affected:
-                x["status"] = "失败"
-                x["result_msg"] = f"❄️ Muse 额度已耗尽且无其他可用在线账号（{reason or '已冷却'}）"
+                x["status"] = "跳过(未登录)" if is_not_logged_in else "失败"
+                x["result_msg"] = f"{fail_prefix}且无其他可用在线账号（{reason or tag_short}）"
         else:
             for idx, x in enumerate(affected):
                 nc = other_healthy[idx % len(other_healthy)]
@@ -9575,8 +9843,8 @@ class StoryVideoTabWidget(QWidget):
                 x["browser_label"] = nlabel
                 x["batch_id"] = ""
                 x["status"] = "待发送"
-                x["result_msg"] = f"🔁 原 Muse 账号耗尽，已自动改派至 [{nlabel}]"
-            self._log_rh(f"🔁 [手动换号] 原 Muse 账号耗尽，已将 {len(affected)} 条剩余分镜无缝改派至其他 {len(other_healthy)} 个健康 Muse 浏览器！")
+                x["result_msg"] = f"🔁 原 Muse 账号{tag_short}，已自动改派至 [{nlabel}]"
+            self._log_rh(f"🔁 [手动换号] 原 Muse 账号{tag_short}，已将 {len(affected)} 条剩余分镜无缝改派至其他 {len(other_healthy)} 个健康 Muse 浏览器！")
             QTimer.singleShot(600, self._dispatch_next_rh_task)
         # 手动模式下也立即关闭已耗尽的 Muse 浏览器并释放工位，避免占着格子
         if exhausted_cid:
@@ -10322,7 +10590,8 @@ class StoryVideoTabWidget(QWidget):
         return (
             st in (
                 "待发送", "排队中", "已发送", "上传提交中", "上传参考图中",
-                "生成中", "下载中", "换号重试...", "关窗重开重试...", "等待关窗重开...",
+                "生成中", "下载中", "观察催促中", "补发催促中",
+                "换号重试...", "关窗重开重试...", "等待关窗重开...",
             )
             or st.startswith("等待重试")
         )
@@ -12047,6 +12316,8 @@ class StoryVideoTabWidget(QWidget):
             self._muse_focus_baton_cid = ""
             self._muse_focus_baton_until = 0.0
             self._muse_probe_last_activate_at.clear()
+            self._muse_fast_dispatch_active = False
+            self._fast_dispatch_queue_by_pid = {}
             for p in (STORY_PLATFORM_MUSE, STORY_PLATFORM_DOLA, STORY_PLATFORM_PIXVERSE, STORY_PLATFORM_RUNNINGHUB, STORY_PLATFORM_FLOW):
                 self._story_rolling_mode[p] = False
                 self._story_rolling_retry_tasks[p] = []
@@ -12057,6 +12328,8 @@ class StoryVideoTabWidget(QWidget):
             self._muse_focus_baton_cid = ""
             self._muse_focus_baton_until = 0.0
             self._muse_probe_last_activate_at.clear()
+            self._muse_fast_dispatch_active = False
+            self._fast_dispatch_queue_by_pid = {}
         for cid in [k for k, v in list(self._story_rolling_probes.items()) if (v or {}).get("platform") == norm]:
             self._story_rolling_probes.pop(cid, None)
         if not self._story_rolling_probes and hasattr(self, "_story_rolling_probe_timer"):
@@ -12071,6 +12344,8 @@ class StoryVideoTabWidget(QWidget):
         if getattr(self, "_rh_draining_stop", False):
             return 0
         norm_plat = normalize_story_platform(platform or self._story_wave_current_phase or STORY_PLATFORM_RUNNINGHUB)
+        if norm_plat == STORY_PLATFORM_MUSE and getattr(self, "_muse_fast_dispatch_active", False):
+            return len(getattr(self, "_fast_dispatch_queue_by_pid", None) or {})
         self._ensure_projects_indexed_for_scheduling()
         all_checked = bool((self._rh_wave_cfg or {}).get("all_projects", True))
         targets = self._checked_projects() if all_checked else ([self.current_project] if self.current_project else [])
@@ -12328,6 +12603,66 @@ class StoryVideoTabWidget(QWidget):
 
         if norm_plat == STORY_PLATFORM_MUSE:
             pid_m = str((prof or {}).get("id") or "").strip()
+            if getattr(self, "_muse_fast_dispatch_active", False):
+                fast_q = getattr(self, "_fast_dispatch_queue_by_pid", None) or {}
+                fast_t = fast_q.pop(pid_m, None)
+                if self._is_muse_client_not_logged_in(c):
+                    reason = str(c.get("login_reason") or "Muse 页面未登录")
+                    self._mark_client_not_logged_in(cid, reason=reason)
+                    if isinstance(fast_t, dict):
+                        fast_t["status"] = "失败"
+                        fast_t["result_msg"] = f"Muse 未登录（{reason}）"
+                        try:
+                            from services.muse_async_dispatch_service import upsert_async_dispatch_record
+                            upsert_async_dispatch_record(
+                                self.get_story_root_dir() or fast_t.get("project_dir") or "",
+                                str(fast_t.get("task_id") or ""),
+                                {"status": "failed", "reason": fast_t["result_msg"]},
+                            )
+                        except Exception:
+                            pass
+                    self._retire_story_rolling_client(norm_plat, cid, reason=f"Muse 未登录（{reason}）", close_browser=True)
+                    return
+                if self._is_muse_client_cooling(c):
+                    if isinstance(fast_t, dict):
+                        fast_t["status"] = "失败"
+                        fast_t["result_msg"] = "Muse 账号处于额度冷却中"
+                        try:
+                            from services.muse_async_dispatch_service import upsert_async_dispatch_record
+                            upsert_async_dispatch_record(
+                                self.get_story_root_dir() or fast_t.get("project_dir") or "",
+                                str(fast_t.get("task_id") or ""),
+                                {"status": "failed", "reason": fast_t["result_msg"]},
+                            )
+                        except Exception:
+                            pass
+                    self._retire_story_rolling_client(norm_plat, cid, reason="Muse 额度冷却中", close_browser=True)
+                    return
+                if not isinstance(fast_t, dict):
+                    self._retire_story_rolling_client(norm_plat, cid, reason="该分身无待快派任务", close_browser=True)
+                    return
+                fast_t.pop("_failover_pending", None)
+                fast_t.pop("_rolling_retry_waiting", None)
+                fast_t.pop("_reconnecting", None)
+                fast_t["cid"] = cid
+                fast_t["iid"] = iid
+                fast_t["browser_label"] = label
+                fast_t["batch_id"] = ""
+                fast_t["status"] = "待发送"
+                fast_t["result_msg"] = f"🚀 Muse 快派窗口已就绪 [{label}]，准备发单..."
+                self.rh_plan[cid] = {
+                    "cid": cid, "iid": iid, "email": c.get("email") or "", "label": label,
+                    "platform": STORY_PLATFORM_MUSE, "profile": dict(prof) if isinstance(prof, dict) else None,
+                    "client_info": dict(c), "url": str(c.get("url") or ""),
+                }
+                if not any(x is fast_t for x in self.rh_tasks):
+                    self.rh_tasks.append(fast_t)
+                self.rh_running = True
+                self._story_wave_running_plat_tasks[norm_plat] = True
+                self._log_rh(f"🚀 [极速快派 · 单号单发] [{label}] 已配对 [{fast_t.get('segment_name')}]，立即发单！")
+                self._refresh_rh_clients()
+                self._dispatch_next_rh_task()
+                return
             if self._is_muse_profile_busy(cid, pid=pid_m, iid=iid):
                 self._log_rh(f"🛡️ [单窗并发 · Muse] 分身 [{label}] 已有在途视频任务，严格单号串行，忽略重复认领 ({cid})")
                 return
@@ -12642,6 +12977,9 @@ class StoryVideoTabWidget(QWidget):
                 if cid_in_flight:
                     continue
                 if plat == STORY_PLATFORM_MUSE:
+                    if getattr(self, "_muse_fast_dispatch_active", False):
+                        self._retire_story_rolling_client(plat, cid, reason="Muse 快派完成，释放窗口", close_browser=True)
+                        continue
                     # 若同一 Muse 分身正在切新旁聊等待重连或已有新连接正在跑任务，绝不重复派发或提前误关！
                     pid_chk, iid_chk, _ = self._muse_identity_tokens(cid)
                     pending_m = getattr(self, "_muse_pending_continue", None) or {}
@@ -13099,6 +13437,7 @@ class StoryVideoTabWidget(QWidget):
             default_pixverse_only_checked=(self.pixverse_wave_group == "__CHECKED__") and checked_cnt > 0,
             default_muse_group=def_muse_g,
             default_muse_only_checked=(self.muse_wave_group == "__CHECKED__") and checked_cnt > 0,
+            default_muse_exec_mode=self._current_muse_exec_mode(),
             default_wave_size=saved_wsize,
             default_flow_wave_size=saved_flow_wsize,
             default_dola_wave_size=saved_dola_wsize,
@@ -13147,7 +13486,11 @@ class StoryVideoTabWidget(QWidget):
             self.cm.story_wave_timeout = max(10, min(300, int(cfg.get("connect_timeout_sec", 60) or 60)))
             self.cm.story_wave_auto_close = bool(cfg.get("auto_close_wave", True))
             self.cm.story_wave_all_projects = bool(cfg.get("all_projects", True))
+            chosen_m_mode = str(cfg.get("muse_exec_mode") or "").strip().lower()
+            if chosen_m_mode in ("direct", "fast_async") and self.cm.muse_exec_mode != "sheet_patrol":
+                self.cm.muse_exec_mode = chosen_m_mode
             self.cm.save()
+        self._apply_muse_exec_mode_ui()
         self._update_rh_hosted_param_summary()
         if cfg.get("save_only"):
             self._log_rh(
@@ -13168,9 +13511,18 @@ class StoryVideoTabWidget(QWidget):
             return
 
         engine_scope = str(cfg.get("engine_scope") or "all").strip().lower()
+        if engine_scope == STORY_PLATFORM_MUSE and self._current_muse_exec_mode() == "fast_async":
+            self.on_muse_fast_dispatch_start(
+                retry_only=False,
+                all_projects=bool(cfg.get("all_projects", True)),
+            )
+            return
         need_muse = engine_scope in ("all", STORY_PLATFORM_MUSE) and any(
             normalize_story_platform(t.get("platform")) == STORY_PLATFORM_MUSE for t in valid_scope
         )
+        if engine_scope == "all" and need_muse and self._current_muse_exec_mode() == "fast_async":
+            self._log_rh("ℹ️ 当前 Muse 处于「🚀 极速快派」模式，跳过直连 Muse 浏览器波次（请点分镜表上方「🚀 一键快派」派发 Muse）")
+            need_muse = False
         need_colab = engine_scope in ("all", STORY_PLATFORM_COLAB_H3) and any(
             normalize_story_platform(t.get("platform")) == STORY_PLATFORM_COLAB_H3 for t in valid_scope
         )
@@ -13924,9 +14276,59 @@ class StoryVideoTabWidget(QWidget):
             except RuntimeError:
                 pass
 
-    # ----------------------------------------------------
-    # 🎨 Muse Google 表格协同（提交走 agy CLI，刷新与下载 0 AI 额度直连）
-    # ----------------------------------------------------
+    def _current_muse_exec_mode(self) -> str:
+        cm = getattr(self, "cm", None) or getattr(self, "config_manager", None)
+        mode = str(getattr(cm, "muse_exec_mode", "direct") or "direct").strip().lower() if cm else "direct"
+        return mode if mode in ("direct", "fast_async", "sheet_patrol") else "direct"
+
+    def _on_muse_exec_mode_combo_changed(self, _idx: int = 0):
+        if not hasattr(self, "combo_muse_exec_mode"):
+            return
+        mode = str(self.combo_muse_exec_mode.currentData() or "direct").strip().lower()
+        if mode not in ("direct", "fast_async", "sheet_patrol"):
+            mode = "direct"
+        cm = getattr(self, "cm", None) or getattr(self, "config_manager", None)
+        if cm is not None:
+            cm.muse_exec_mode = mode
+            try:
+                cm.save()
+            except Exception:
+                pass
+        self._apply_muse_exec_mode_ui()
+        if self.current_project is not None:
+            self._refresh_current_project_review_badges()
+
+    def _apply_muse_exec_mode_ui(self):
+        mode = self._current_muse_exec_mode()
+        if hasattr(self, "combo_muse_exec_mode"):
+            self.combo_muse_exec_mode.blockSignals(True)
+            idx = self.combo_muse_exec_mode.findData(mode)
+            if idx >= 0:
+                self.combo_muse_exec_mode.setCurrentIndex(idx)
+            self.combo_muse_exec_mode.blockSignals(False)
+        if hasattr(self, "frame_muse_fast_bar"):
+            self.frame_muse_fast_bar.setVisible(mode == "fast_async")
+        if hasattr(self, "frame_muse_sheet_bar"):
+            self.frame_muse_sheet_bar.setVisible(mode == "sheet_patrol")
+        if hasattr(self, "lbl_muse_mode_hint"):
+            cm = getattr(self, "cm", None) or getattr(self, "config_manager", None)
+            cloud_p = str(getattr(cm, "muse_cloud_provider", "cloudflare_r2") or "cloudflare_r2").lower() if cm else "cloudflare_r2"
+            cloud_lbl = "☁️ R2(24h自动清)" if cloud_p == "cloudflare_r2" else "📁 Google Drive"
+            hints = {
+                "direct": "原模式：打开 Muse → 等待出片 → 灯箱提取直存 videos/",
+                "fast_async": f"极速快派：单号单发 · 0 传图写 10 列骨架表 · 云端通道={cloud_lbl}",
+                "sheet_patrol": "旧模式：21 列协作表 · 组长/副组长巡航领单（手动开窗点允许）",
+            }
+            self.lbl_muse_mode_hint.setText(hints.get(mode, ""))
+        self._update_muse_fast_status_label()
+
+    def _on_muse_poll_timer_tick(self):
+        mode = self._current_muse_exec_mode()
+        if mode == "fast_async":
+            self.on_muse_fast_refresh(silent=True)
+        elif mode == "sheet_patrol":
+            self.on_muse_sheet_refresh(silent=True)
+
     def _sync_muse_sheet_poll_timer(self):
         if not hasattr(self, "_muse_sheet_poll_timer") or self._muse_sheet_poll_timer is None:
             return
@@ -13934,13 +14336,685 @@ class StoryVideoTabWidget(QWidget):
         sheet_url = str(getattr(cm, "muse_sheet_url", "") or "").strip() if cm else ""
         auto_poll = bool(getattr(cm, "muse_sheet_auto_poll", False)) if cm else False
         minutes = max(1, min(120, int(getattr(cm, "muse_sheet_poll_minutes", 5) or 5))) if cm else 5
-        if auto_poll and sheet_url:
+        if auto_poll and sheet_url and self._current_muse_exec_mode() in ("fast_async", "sheet_patrol"):
             self._muse_sheet_poll_timer.setInterval(minutes * 60 * 1000)
             if not self._muse_sheet_poll_timer.isActive():
                 self._muse_sheet_poll_timer.start()
         else:
             self._muse_sheet_poll_timer.stop()
         self._update_muse_sheet_status_label()
+        self._update_muse_fast_status_label()
+
+    def _get_active_muse_status_map(self, proj: dict | None) -> dict:
+        if self._current_muse_exec_mode() == "fast_async":
+            return self._get_muse_fast_status_map(proj)
+        return self._get_muse_sheet_status_map(proj) if self._muse_sheet_rows else {}
+
+    def _get_muse_fast_status_map(self, proj: dict | None) -> dict:
+        if not isinstance(proj, dict) or not proj.get("segments"):
+            return {}
+        from services.muse_async_dispatch_service import (
+            compute_project_muse_fast_status,
+            load_async_dispatch_ledger,
+        )
+        cm = getattr(self, "cm", None) or getattr(self, "config_manager", None)
+        timeout_min = int(getattr(cm, "muse_fast_timeout_min", 30) or 30) if cm else 30
+        ledger = load_async_dispatch_ledger(self.get_story_root_dir() or proj.get("dir"))
+        return compute_project_muse_fast_status(
+            proj,
+            self._muse_fast_sheet_rows,
+            ledger,
+            timeout_minutes=timeout_min,
+        )
+
+    def _open_remember_muse_identity_dialog(self):
+        bm_tab = getattr(self.mw, "browser_manager_tab", None) if self.mw else None
+        if bm_tab is None and self.mw and hasattr(self.mw, "_get_loaded_tab"):
+            try:
+                bm_tab = self.mw._get_loaded_tab("browser_manager")
+            except Exception:
+                bm_tab = None
+        if bm_tab is None or not hasattr(bm_tab, "on_remember_muse_identity_clicked"):
+            QMessageBox.information(self, "提示", "请先打开「🌐 浏览器管理」分页，再点击顶部「🪪 记Muse身份」。")
+            return
+        bm_tab.on_remember_muse_identity_clicked()
+        self._update_muse_fast_status_label()
+
+    def _open_muse_browser_by_name(self, muse_name: str, *, thread_url: str = ""):
+        bm_tab = getattr(self.mw, "browser_manager_tab", None) if self.mw else None
+        if bm_tab is None and self.mw and hasattr(self.mw, "_get_loaded_tab"):
+            try:
+                bm_tab = self.mw._get_loaded_tab("browser_manager")
+            except Exception:
+                bm_tab = None
+        if bm_tab is None or not hasattr(bm_tab, "launch_muse_by_name"):
+            QMessageBox.warning(self, "未找到浏览器管理", "当前未初始化「🌐 浏览器管理」，无法按 Muse 名称打开浏览器。")
+            return
+        ok, msg = bm_tab.launch_muse_by_name(muse_name, target_url=thread_url)
+        if not ok:
+            QMessageBox.warning(self, "无法打开 Muse 浏览器", msg)
+        else:
+            self._log_rh(f"🌐 已按 Muse 唯一名称「{muse_name}」打开对应浏览器" + (f"（直达对话页）" if thread_url else ""))
+
+    def _build_muse_fast_dispatch_menu(self, parent_widget) -> QMenu:
+        menu = QMenu(parent_widget)
+        menu.addAction("🚀 派发全部待生成（单号单发 · 自动写骨架表）").triggered.connect(
+            lambda: self.on_muse_fast_dispatch_start(retry_only=False, all_projects=True)
+        )
+        menu.addAction("🔁 仅换号重派异常单（繁忙 / 无额度 / 超时）").triggered.connect(
+            lambda: self.on_muse_fast_dispatch_start(retry_only=True, all_projects=True)
+        )
+        menu.addAction("📌 仅派发当前项目待生成").triggered.connect(
+            lambda: self.on_muse_fast_dispatch_start(retry_only=False, all_projects=False, only_project=self.current_project)
+        )
+        menu.addSeparator()
+        menu.addAction("🪪 打开「记 Muse 身份」绑定唯一名称...").triggered.connect(
+            self._open_remember_muse_identity_dialog
+        )
+        menu.addAction("⚙️ 配置 R2 / Google Drive 与表格...").triggered.connect(
+            self._open_unified_story_settings
+        )
+        return menu
+
+    def _update_muse_fast_status_label(self):
+        if not hasattr(self, "lbl_muse_fast_status"):
+            return
+        from services.muse_async_dispatch_service import (
+            DEFAULT_MUSE_FAST_SHEET_TAB,
+            load_async_dispatch_ledger,
+            summarize_muse_fast_projects,
+        )
+        from services.muse_sheet_service import extract_spreadsheet_id
+        cm = getattr(self, "cm", None) or getattr(self, "config_manager", None)
+        sheet_url = str(getattr(cm, "muse_sheet_url", "") or "").strip() if cm else ""
+        tab = str(getattr(cm, "muse_fast_sheet_tab", DEFAULT_MUSE_FAST_SHEET_TAB) or DEFAULT_MUSE_FAST_SHEET_TAB).strip() if cm else DEFAULT_MUSE_FAST_SHEET_TAB
+        if not extract_spreadsheet_id(sheet_url):
+            self.lbl_muse_fast_status.setText("未配置表格链接（点「🚀 一键快派 ▾ -> 配置...」填入）")
+            if hasattr(self, "btn_muse_fast_download"):
+                self.btn_muse_fast_download.setText("⬇️ 一键下载已出片")
+            return
+        scope_projs = self._muse_target_projects() or list(self.projects or [])
+        timeout_min = int(getattr(cm, "muse_fast_timeout_min", 30) or 30) if cm else 30
+        ledger = load_async_dispatch_ledger(self.get_story_root_dir())
+        counts = summarize_muse_fast_projects(scope_projs, self._muse_fast_sheet_rows, ledger, timeout_minutes=timeout_min)
+        ready = counts["ready_to_download"]
+        busy_cnt = len((self._muse_fast_reconcile or {}).get("busy_accounts") or set())
+        retry_cnt = counts["failed_busy"] + counts["failed_quota"] + counts["timed_out"]
+        ts_part = self._muse_fast_fetched_at or "未刷新"
+        self.lbl_muse_fast_status.setText(
+            f"表「{tab}」{ts_part}｜在跑号 {busy_cnt} · 待派 {counts['not_submitted']} · 生成中 {counts['dispatched']} · "
+            f"待下载 {ready} · 异常可重派 {retry_cnt} · 受限 {counts['failed_restricted']}"
+        )
+        if hasattr(self, "btn_muse_fast_download"):
+            self.btn_muse_fast_download.setText(f"⬇️ 一键下载已出片 ({ready})" if ready > 0 else "⬇️ 一键下载已出片")
+
+    def _ensure_muse_fast_config(self) -> dict | None:
+        from services.muse_async_dispatch_service import (
+            DEFAULT_MUSE_FAST_SHEET_TAB,
+            DEFAULT_MUSE_R2_WORKER_URL,
+        )
+        from services.muse_sheet_service import extract_spreadsheet_id
+        cm = getattr(self, "cm", None) or getattr(self, "config_manager", None)
+        sheet_url = str(getattr(cm, "muse_sheet_url", "") or "").strip() if cm else ""
+        sheet_id = extract_spreadsheet_id(sheet_url)
+        sheet_tab = str(getattr(cm, "muse_fast_sheet_tab", DEFAULT_MUSE_FAST_SHEET_TAB) or DEFAULT_MUSE_FAST_SHEET_TAB).strip()
+        provider = str(getattr(cm, "muse_cloud_provider", "cloudflare_r2") or "cloudflare_r2").strip().lower()
+        provider = "google_drive" if provider == "google_drive" else "cloudflare_r2"
+        worker_url = str(getattr(cm, "muse_r2_worker_url", DEFAULT_MUSE_R2_WORKER_URL) or DEFAULT_MUSE_R2_WORKER_URL).strip()
+        signing_key = cm.get_effective_muse_r2_signing_key() if (cm and hasattr(cm, "get_effective_muse_r2_signing_key")) else ""
+        drive_output_url = str(getattr(cm, "muse_drive_output_url", "") or "").strip() if cm else ""
+        missing = []
+        if not sheet_id:
+            missing.append("• Google 表格链接（或 Spreadsheet ID）")
+        if provider == "cloudflare_r2":
+            if not worker_url.startswith(("https://", "http://")):
+                missing.append("• Cloudflare R2 Worker 地址")
+            if not signing_key:
+                missing.append("• Cloudflare R2 签名密钥（或本地 .env 的 FLOWCUE_MUSE_R2_SIGNING_KEY）")
+        else:
+            if not drive_output_url:
+                missing.append("• Google Drive 成品上传根目录链接")
+        if missing:
+            ans = QMessageBox.question(
+                self,
+                "尚未完成 Muse 极速快派配置",
+                "请先在「⚙️ 统一设置 -> 故事视频 -> 2.2 Muse 协同与极速快派设置」补齐：\n\n"
+                + "\n".join(missing)
+                + "\n\n是否立即打开设置？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._open_unified_story_settings()
+            return None
+        return {
+            "sheet_id": sheet_id,
+            "sheet_url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit",
+            "sheet_tab": sheet_tab,
+            "cloud_provider": provider,
+            "r2_worker_url": worker_url,
+            "r2_signing_key": signing_key,
+            "drive_output_url": drive_output_url,
+            "observe_sec": int(getattr(cm, "muse_fast_observe_sec", 20) or 20) if cm else 20,
+            "timeout_min": int(getattr(cm, "muse_fast_timeout_min", 30) or 30) if cm else 30,
+            "send_nudge": bool(getattr(cm, "muse_fast_send_nudge", True)) if cm else True,
+            "nudge_text": str(getattr(cm, "muse_fast_nudge_text", "") or "").strip() if cm else "",
+        }
+
+    def on_muse_fast_refresh(self, *, silent: bool = False):
+        cm = getattr(self, "cm", None) or getattr(self, "config_manager", None)
+        from services.muse_async_dispatch_service import DEFAULT_MUSE_FAST_SHEET_TAB
+        from services.muse_sheet_service import extract_spreadsheet_id
+        sid = extract_spreadsheet_id(getattr(cm, "muse_sheet_url", "") if cm else "")
+        tab = str(getattr(cm, "muse_fast_sheet_tab", DEFAULT_MUSE_FAST_SHEET_TAB) or DEFAULT_MUSE_FAST_SHEET_TAB).strip()
+        if not sid:
+            if not silent:
+                self._ensure_muse_fast_config()
+            return
+        if self._muse_fast_fetch_thread is not None and self._muse_fast_fetch_thread.isRunning():
+            return
+        if hasattr(self, "btn_muse_fast_refresh"):
+            self.btn_muse_fast_refresh.setEnabled(False)
+            self.btn_muse_fast_refresh.setText("⏳ 刷新中...")
+        proxy = str(getattr(cm, "proxy_url", "") or "").strip() if cm else ""
+        from views.muse_sheet_workers import MuseFastSheetFetchThread
+        th = MuseFastSheetFetchThread(sid, tab, proxy=proxy, parent=self)
+        th.finished_signal.connect(lambda res, s=silent: self._on_muse_fast_fetched(res, silent=s))
+        self._muse_fast_fetch_thread = th
+        th.start()
+
+    def _on_muse_fast_fetched(self, res: dict, *, silent: bool = False):
+        self._muse_fast_fetch_thread = None
+        if hasattr(self, "btn_muse_fast_refresh"):
+            self.btn_muse_fast_refresh.setEnabled(True)
+            self.btn_muse_fast_refresh.setText("🔄 刷新回执表")
+        if not res.get("ok"):
+            err = str(res.get("error") or "未知错误")
+            if not silent:
+                QMessageBox.warning(self, "刷新快派回执表失败", err)
+            if hasattr(self, "lbl_muse_fast_status"):
+                self.lbl_muse_fast_status.setText(f"⚠️ {err}")
+            return
+        from services.muse_async_dispatch_service import (
+            load_async_dispatch_ledger,
+            reconcile_muse_accounts_from_fast_sheet,
+        )
+        self._muse_fast_sheet_rows = list(res.get("rows") or [])
+        self._muse_fast_fetched_at = str(res.get("fetched_at") or time.strftime("%H:%M:%S"))
+        cm = getattr(self, "cm", None) or getattr(self, "config_manager", None)
+        timeout_min = int(getattr(cm, "muse_fast_timeout_min", 30) or 30) if cm else 30
+        ledger = load_async_dispatch_ledger(self.get_story_root_dir())
+        bm_model = self._get_bm_model()
+        self._muse_fast_reconcile = reconcile_muse_accounts_from_fast_sheet(
+            self._muse_fast_sheet_rows,
+            ledger,
+            bm_model=bm_model,
+            timeout_minutes=timeout_min,
+        )
+        bm_tab = getattr(self.mw, "browser_manager_tab", None) if self.mw else None
+        if bm_tab is not None and callable(getattr(bm_tab, "schedule_refresh", None)):
+            if self._muse_fast_reconcile.get("cooled_accounts") or self._muse_fast_reconcile.get("uncooled_accounts"):
+                bm_tab.schedule_refresh()
+        self._update_muse_fast_status_label()
+        if self.current_project is not None:
+            self._refresh_current_project_review_badges()
+        if not silent:
+            cooled = self._muse_fast_reconcile.get("cooled_accounts") or []
+            if cooled:
+                self._log_rh(f"❄️ 已根据快派回执表自动冷却无额度 Muse 账号：{', '.join(cooled)}")
+
+    def on_muse_fast_dispatch_start(
+        self,
+        *,
+        retry_only: bool = False,
+        all_projects: bool = True,
+        only_project: dict | None = None,
+        only_segment_names: list[str] | None = None,
+    ):
+        cfg = self._ensure_muse_fast_config()
+        if not cfg:
+            return
+        if self.rh_running:
+            QMessageBox.warning(self, "提示", "当前已有托管任务在运行中，请先等待或停止后再启动极速快派。")
+            return
+        bm_tab = getattr(self.mw, "browser_manager_tab", None) if self.mw else None
+        bm_model = self._get_bm_model()
+        if bm_tab is None or bm_model is None:
+            QMessageBox.warning(self, "提示", "尚未初始化「🌐 浏览器管理」模块。")
+            return
+        targets = (
+            [only_project]
+            if isinstance(only_project, dict) and only_project.get("dir")
+            else (self._checked_projects() if all_projects else ([self.current_project] if self.current_project else []))
+        )
+        if not targets:
+            QMessageBox.information(self, "提示", "请先勾选或选中至少一个故事项目。")
+            return
+
+        from services.muse_async_dispatch_service import (
+            build_fast_skeleton_batch_and_ps1,
+            compute_project_muse_fast_status,
+            fetch_muse_fast_sheet_rows,
+            load_async_dispatch_ledger,
+            make_fast_task_id,
+            pair_segments_to_idle_muse_profiles,
+            reconcile_muse_accounts_from_fast_sheet,
+        )
+        cm = getattr(self, "cm", None) or getattr(self, "config_manager", None)
+        proxy = str(getattr(cm, "proxy_url", "") or "").strip() if cm else ""
+        fresh = fetch_muse_fast_sheet_rows(cfg["sheet_id"], cfg["sheet_tab"], timeout=12, proxy=proxy)
+        if fresh.get("ok"):
+            self._muse_fast_sheet_rows = list(fresh.get("rows") or [])
+            self._muse_fast_fetched_at = str(fresh.get("fetched_at") or time.strftime("%H:%M:%S"))
+        story_root = self.get_story_root_dir()
+        ledger = load_async_dispatch_ledger(story_root)
+        reconcile = reconcile_muse_accounts_from_fast_sheet(
+            self._muse_fast_sheet_rows,
+            ledger,
+            bm_model=bm_model,
+            timeout_minutes=cfg["timeout_min"],
+        )
+        self._muse_fast_reconcile = reconcile
+        only_set = {str(x).strip() for x in (only_segment_names or []) if str(x).strip()} or None
+
+        candidates: list[dict] = []
+        skipped_restricted = 0
+        for proj in targets:
+            pname = str(proj.get("name") or "").strip()
+            pdir = str(proj.get("dir") or "").strip()
+            ptask_id = str((proj.get("meta") or {}).get("task_id") or "").strip()
+            smap = compute_project_muse_fast_status(
+                proj, self._muse_fast_sheet_rows, ledger, timeout_minutes=cfg["timeout_min"]
+            )
+            for seg in (proj.get("segments") or []):
+                if normalize_story_platform(seg.get("platform")) != STORY_PLATFORM_MUSE:
+                    continue
+                sname = str(seg.get("name") or "").strip()
+                if only_set is not None and sname not in only_set:
+                    continue
+                if seg.get("completed") and only_set is None:
+                    continue
+                info = smap.get(sname) or {}
+                st = info.get("ui_state", "not_submitted")
+                if only_set is None:
+                    if st == "failed_restricted":
+                        skipped_restricted += 1
+                        continue
+                    if retry_only:
+                        if st not in ("failed_busy", "failed_quota", "failed_other", "timed_out"):
+                            continue
+                    else:
+                        if st not in ("not_submitted", "failed_busy", "failed_quota", "failed_other", "timed_out"):
+                            continue
+                raw_imgs = seg.get("images") or []
+                img_paths = [
+                    str(im.get("path") if isinstance(im, dict) else im or "").strip()
+                    for im in raw_imgs
+                    if str(im.get("path") if isinstance(im, dict) else im or "").strip()
+                    and Path(str(im.get("path") if isinstance(im, dict) else im or "").strip()).is_file()
+                ]
+                prompt_txt = str(seg.get("prompt") or "").strip()
+                if not prompt_txt:
+                    continue
+                round_no = int(info.get("next_round") or 1)
+                tid = make_fast_task_id(pname, sname, round_no=round_no, project_task_id=ptask_id)
+                void_rows = [
+                    {"row_number": int(ar.get("row_number") or 0), "task_id": str(ar.get("task_id") or "")}
+                    for ar in (info.get("active_rows") or [])
+                    if int(ar.get("row_number") or 0) > 0 and str(ar.get("task_id") or "").strip()
+                ]
+                candidates.append({
+                    "task_id": tid,
+                    "project_name": pname,
+                    "project_dir": pdir,
+                    "segment_name": sname,
+                    "clean_stem": str(seg.get("clean_stem") or sname),
+                    "duration": int(seg.get("duration") or 10),
+                    "aspect_ratio": "9:16",
+                    "prompt": prompt_txt,
+                    "images": img_paths,
+                    "reference_images": img_paths,
+                    "target_video_path": str(seg.get("target_video_path") or ""),
+                    "platform": STORY_PLATFORM_MUSE,
+                    "void_rows": void_rows,
+                    "round": round_no,
+                })
+
+        if not candidates:
+            QMessageBox.information(
+                self,
+                "无待派发分镜",
+                f"当前范围内没有可{'换号重派' if retry_only else '派发'}的 Muse 分镜。\n"
+                + (f"（已跳过 {skipped_restricted} 条「失败-受限」，请先 AI 合规改词/换图后再派。）" if skipped_restricted else ""),
+            )
+            return
+
+        ms_profiles = bm_tab.get_profiles_for_wave(group_name=self.muse_wave_group or "Muse分组", only_checked=False)
+        paired_res = pair_segments_to_idle_muse_profiles(
+            candidates,
+            ms_profiles,
+            busy_muse_names=reconcile.get("busy_accounts") or set(),
+            bm_model=bm_model,
+        )
+        paired = paired_res["paired"]
+        if not paired:
+            miss_cnt = len(paired_res["missing_name"])
+            busy_cnt = len(paired_res["busy_profiles"])
+            cool_cnt = len(paired_res["cooling_or_unlogged"])
+            msg = (
+                f"当前没有可用的空闲 Muse 账号（待派分镜 {len(candidates)} 条）：\n\n"
+                f"• 在跑锁定（单号单发）：{busy_cnt} 个\n"
+                f"• 冷却中 / 未登录：{cool_cnt} 个\n"
+                f"• 尚未登记唯一 Muse 名称：{miss_cnt} 个\n"
+            )
+            if miss_cnt > 0:
+                msg += "\n请先在「🌐 浏览器管理」点击「🪪 记Muse身份」绑定唯一名称后再派发。"
+            QMessageBox.warning(self, "暂无空闲 Muse 账号", msg)
+            return
+
+        cloud_desc = "☁️ Cloudflare R2（12h 签名 · 24h 自动清空）" if cfg["cloud_provider"] == "cloudflare_r2" else "📁 Google Drive 成品目录"
+        confirm_txt = (
+            f"即将启动【🚀 Muse 极速快派（单号单发）】：\n\n"
+            f"• 本轮配对派发：{len(paired)} 条任务 → {len(paired)} 个空闲 Muse 账号（1:1 绑定）\n"
+            f"• 待下轮再派：{len(paired_res['unpaired_tasks'])} 条\n"
+            f"• 跳过账号：在跑 {len(paired_res['busy_profiles'])} / 冷却 {len(paired_res['cooling_or_unlogged'])} / 未命名 {len(paired_res['missing_name'])}\n"
+            f"• 跳过受限分镜：{skipped_restricted} 条\n"
+            f"• 预写表分页：「{cfg['sheet_tab']}」（10 列极简骨架，0 图片上传）\n"
+            f"• 云端交片通道：{cloud_desc}\n"
+            f"• 发后观察窗：{cfg['observe_sec']} 秒" + (" + 自动补发催促" if cfg["send_nudge"] else "") + "\n\n"
+            "确认开始写入骨架表并逐个开窗极速发单？"
+        )
+        if QMessageBox.question(self, "确认启动 Muse 极速快派", confirm_txt, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+
+        skeleton_entries = [
+            {
+                "task_id": t["task_id"],
+                "project_name": t["project_name"],
+                "segment_name": t["segment_name"],
+                "muse_name": str(prof.get("muse_name") or "").strip(),
+                "void_rows": t.get("void_rows") or [],
+            }
+            for t, prof in paired
+        ]
+        batch = build_fast_skeleton_batch_and_ps1(
+            skeleton_entries,
+            sheet_id=cfg["sheet_id"],
+            sheet_tab=cfg["sheet_tab"],
+            batch_root_dir=story_root or targets[0].get("dir") or ".",
+            write_files=True,
+        )
+        self._pending_muse_fast_launch = {
+            "cfg": cfg,
+            "paired": paired,
+            "batch": batch,
+            "story_root": story_root,
+        }
+        import shutil as _shutil_gs
+        if _shutil_gs.which("gsheets"):
+            self._log_rh(f"📋 检测到本机 gsheets CLI，正在直写 {len(skeleton_entries)} 行极简骨架表（0 AI 额度）...")
+            from views.muse_sheet_workers import MuseFastSkeletonDirectThread
+            th = MuseFastSkeletonDirectThread(batch["script_path"], batch["result_path"], parent=self)
+            th.finished_signal.connect(self._on_muse_fast_skeleton_direct_done)
+            self._muse_fast_skeleton_thread = th
+            th.start()
+        elif self.agy_runner is not None:
+            from services.agy_stage_prompts import STAGE_MUSE_FAST_SKELETON
+            self._log_rh(f"📋 正在通过 Antigravity CLI 写入 {len(skeleton_entries)} 行极简骨架表...")
+            self.agy_runner.submit_stage(
+                STAGE_MUSE_FAST_SKELETON,
+                f"Muse快派骨架表({len(skeleton_entries)}条)",
+                project_dir=story_root or str(targets[0].get("dir") or "."),
+                context={
+                    "sheet_id": cfg["sheet_id"],
+                    "sheet_tab": cfg["sheet_tab"],
+                    "script_path": batch["script_path"],
+                    "result_path": batch["result_path"],
+                    "item_count": len(skeleton_entries),
+                },
+            )
+        else:
+            self._pending_muse_fast_launch = None
+            QMessageBox.warning(self, "无法写表", "本机未找到 gsheets CLI 且未初始化 Antigravity CLI，无法预写入骨架表。")
+
+    def _on_muse_fast_skeleton_direct_done(self, res: dict):
+        self._muse_fast_skeleton_thread = None
+        ctx = self._pending_muse_fast_launch
+        self._pending_muse_fast_launch = None
+        if not ctx:
+            return
+        if not res.get("ok"):
+            err = str(res.get("error") or "未知错误")
+            self._log_rh(f"❌ 写入 Muse 快派骨架表失败：{err}")
+            QMessageBox.warning(self, "写入快派骨架表失败", err)
+            return
+        self._log_rh(f"✅ 已预写入 {res.get('written_count', 0)} 行极简骨架表（作废旧行 {res.get('voided_count', 0)} 条），立即开窗极速发单！")
+        self._launch_muse_fast_dispatch_browsers(ctx, res.get("row_map") or {})
+
+    def _on_muse_fast_skeleton_agy_done(self, _snap: dict):
+        ctx = self._pending_muse_fast_launch
+        self._pending_muse_fast_launch = None
+        if not ctx:
+            return
+        rp = Path(str(ctx["batch"]["result_path"]))
+        if not rp.is_file():
+            self._log_rh("❌ 未找到快派骨架表结果 JSON，已中止开窗发单")
+            return
+        try:
+            res = json.loads(rp.read_text(encoding="utf-8"))
+        except Exception as e:
+            self._log_rh(f"❌ 解析快派骨架表结果 JSON 失败：{e}")
+            return
+        if not res.get("ok"):
+            self._log_rh(f"❌ 骨架表写入未成功：{res.get('error')}")
+            return
+        self._launch_muse_fast_dispatch_browsers(ctx, res.get("row_map") or {})
+
+    def _launch_muse_fast_dispatch_browsers(self, ctx: dict, row_map: dict):
+        from services.muse_async_dispatch_service import (
+            build_muse_fast_dispatch_prompt,
+            build_r2_object_key,
+            sign_r2_upload_url,
+            upsert_async_dispatch_record,
+        )
+        cfg = ctx["cfg"]
+        paired = ctx["paired"]
+        story_root = ctx["story_root"]
+        now_str = time.strftime("%Y-%m-%d %H:%M")
+        now_ts = time.time()
+
+        if not self._is_recognizing():
+            self.on_toggle_recognition()
+            if not self._is_recognizing():
+                return
+
+        sched = self._ensure_muse_wave_scheduler()
+        if sched is None:
+            self._log_rh("❌ 未能初始化 Muse 浏览器调度器")
+            return
+
+        prepared_tasks: list[dict] = []
+        profiles_to_launch: list[dict] = []
+        for task, prof in paired:
+            mname = str(prof.get("muse_name") or "").strip()
+            tid = task["task_id"]
+            rno = int(row_map.get(tid) or 0)
+            r2_upload_url = ""
+            if cfg["cloud_provider"] == "cloudflare_r2":
+                obj_key = build_r2_object_key(task["project_name"], task["segment_name"], tid)
+                signed = sign_r2_upload_url(cfg["r2_worker_url"], cfg["r2_signing_key"], obj_key, ttl_sec=12 * 3600)
+                r2_upload_url = signed["upload_url"]
+            fast_prompt = build_muse_fast_dispatch_prompt(
+                task,
+                muse_name=mname,
+                task_id=tid,
+                sheet_url=cfg["sheet_url"],
+                sheet_tab=cfg["sheet_tab"],
+                row_number=rno,
+                cloud_provider=cfg["cloud_provider"],
+                r2_upload_url=r2_upload_url,
+                drive_output_url=cfg["drive_output_url"],
+                uploaded_count=len(task.get("images") or []),
+            )
+            upsert_async_dispatch_record(
+                story_root or task["project_dir"],
+                tid,
+                {
+                    "project_name": task["project_name"],
+                    "segment_name": task["segment_name"],
+                    "muse_name": mname,
+                    "profile_id": str(prof.get("id") or ""),
+                    "row_number": rno,
+                    "dispatched_at": now_str,
+                    "dispatched_ts": now_ts,
+                    "status": "sending",
+                },
+            )
+            t_item = {
+                **task,
+                "dispatch_mode": "fast_async",
+                "assigned_muse_name": mname,
+                "sheet_row_number": rno,
+                "observe_sec": int(cfg["observe_sec"]),
+                "send_nudge": bool(cfg["send_nudge"]),
+                "nudge_text": str(cfg["nudge_text"]),
+                "fast_dispatch_prompt": fast_prompt,
+                "_profile_id": str(prof.get("id") or ""),
+                "status": "待发送",
+                "result_msg": f"等待打开 [{mname}] 极速发单...",
+            }
+            prepared_tasks.append(t_item)
+            profiles_to_launch.append(prof)
+
+        self._clear_story_rolling_state(STORY_PLATFORM_MUSE)
+        self._story_retired_cids.clear()
+        self._story_rolling_mode[STORY_PLATFORM_MUSE] = True
+        self._muse_fast_dispatch_active = True
+        self._fast_dispatch_queue_by_pid = {t["_profile_id"]: t for t in prepared_tasks if t.get("_profile_id")}
+        self.rh_tasks = prepared_tasks
+        self.rh_running = True
+        self.rh_wave_active = True
+        self._story_wave_active_platforms.add(STORY_PLATFORM_MUSE)
+        self._story_wave_running_plat_tasks[STORY_PLATFORM_MUSE] = True
+        wave_size = max(1, min(10, int(getattr(self.cm, "story_muse_wave_size", 3) or 3) if self.cm else 3))
+        self._log_rh(f"🚀 [Muse 极速快派] 开始逐批打开 {len(profiles_to_launch)} 个空闲 Muse 浏览器（单号单发，并发上限 {wave_size}）")
+        sched.start(
+            profiles_to_launch,
+            wave_size=wave_size,
+            platform="muse",
+            connect_timeout_sec=max(30, int(getattr(self.cm, "story_wave_timeout", 60) or 60) if self.cm else 60),
+            auto_close_wave=True,
+            rolling_pool=True,
+        )
+        self._update_muse_fast_status_label()
+
+    def _handle_muse_fast_dispatched(self, t: dict, msg: dict, batch_id: str, cid: str):
+        """Mode B2 单条快派完成：保存 thread_url、释放提交锁并立刻关闭该浏览器窗口（绝不塞第二条！）。"""
+        from services.muse_async_dispatch_service import upsert_async_dispatch_record
+        t_cid = str(t.get("cid") or cid or "")
+        thread_url = str(msg.get("thread_url") or t.get("thread_url") or "").strip()
+        mname = str(t.get("assigned_muse_name") or "").strip()
+        t["status"] = "已快派"
+        t["thread_url"] = thread_url
+        t["result_msg"] = f"🚀 已快派给 [{mname}]，交云端执行并填表"
+        upsert_async_dispatch_record(
+            self.get_story_root_dir() or t.get("project_dir") or "",
+            str(t.get("task_id") or ""),
+            {
+                "status": "dispatched",
+                "thread_url": thread_url,
+                "muse_name": mname,
+                "dispatched_ts": time.time(),
+            },
+        )
+        self._log_rh(f"🚀 [{t.get('segment_name')}] 已快派至 [{mname}]（观察窗与催促已完成，正在关闭窗口释放工位）")
+        self._release_submit_lock_and_advance(batch_id, delay_ms=400)
+        if self.rh_wave_active and t_cid:
+            self._retire_story_rolling_client(
+                STORY_PLATFORM_MUSE,
+                t_cid,
+                reason="Muse 快派完成，关闭窗口切换下一空闲账号",
+                close_browser=True,
+            )
+        self._update_muse_fast_status_label()
+        self._refresh_rh_clients()
+        self._check_rh_all_done()
+
+    def on_muse_fast_download_ready(self, *, only_project: dict | None = None, only_segment_name: str | None = None):
+        cfg = self._ensure_muse_fast_config()
+        if not cfg:
+            return
+        if self._muse_fast_dl_thread is not None and self._muse_fast_dl_thread.isRunning():
+            ans = QMessageBox.question(self, "下载进行中", "当前正在批量下载快派成品，是否取消？", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if ans == QMessageBox.StandardButton.Yes:
+                self._muse_fast_dl_thread.cancel()
+            return
+        cm = getattr(self, "cm", None) or getattr(self, "config_manager", None)
+        proxy = str(getattr(cm, "proxy_url", "") or "").strip() if cm else ""
+        from services.muse_async_dispatch_service import (
+            compute_project_muse_fast_status,
+            fetch_muse_fast_sheet_rows,
+            load_async_dispatch_ledger,
+        )
+        if not self._muse_fast_sheet_rows:
+            fresh = fetch_muse_fast_sheet_rows(cfg["sheet_id"], cfg["sheet_tab"], timeout=12, proxy=proxy)
+            if not fresh.get("ok"):
+                QMessageBox.warning(self, "无法读取快派回执表", str(fresh.get("error") or ""))
+                return
+            self._muse_fast_sheet_rows = list(fresh.get("rows") or [])
+            self._muse_fast_fetched_at = str(fresh.get("fetched_at") or time.strftime("%H:%M:%S"))
+        targets = self._muse_target_projects(only_project=only_project)
+        ledger = load_async_dispatch_ledger(self.get_story_root_dir())
+        jobs: list[dict] = []
+        for proj in targets:
+            smap = compute_project_muse_fast_status(proj, self._muse_fast_sheet_rows, ledger, timeout_minutes=cfg["timeout_min"])
+            for seg in (proj.get("segments") or []):
+                if only_segment_name and seg["name"] != only_segment_name:
+                    continue
+                if not only_segment_name and normalize_story_platform(seg.get("platform")) != STORY_PLATFORM_MUSE:
+                    continue
+                info = smap.get(seg["name"]) or {}
+                vurl = str(info.get("video_url") or "").strip()
+                if not vurl:
+                    continue
+                if not only_segment_name and info.get("ui_state") != "ready_to_download":
+                    continue
+                jobs.append({
+                    "project_name": proj.get("name") or "",
+                    "project_dir": proj.get("dir") or "",
+                    "seg": seg,
+                    "video_url": vurl,
+                    "task_id": info.get("task_id") or "",
+                    "round": int(info.get("max_round") or 1),
+                    "force": bool(only_segment_name),
+                })
+        if not jobs:
+            QMessageBox.information(self, "没有待下载成品", "当前快派回执表中没有新的待下载视频链接。")
+            return
+        from views.muse_sheet_workers import MuseSheetDownloadThread
+        th = MuseSheetDownloadThread(jobs, proxy=proxy, parent=self)
+        th.progress_signal.connect(
+            lambda _d, _t, msg: self.lbl_muse_fast_status.setText(msg) if hasattr(self, "lbl_muse_fast_status") else None
+        )
+        th.item_done_signal.connect(self._on_muse_download_item_done)
+        th.finished_signal.connect(self._on_muse_fast_download_finished)
+        self._muse_fast_dl_thread = th
+        th.start()
+
+    def _on_muse_fast_download_finished(self, summary: dict):
+        self._muse_fast_dl_thread = None
+        ok_cnt = len(summary.get("succeeded") or [])
+        fail_list = summary.get("failed") or []
+        if ok_cnt > 0 and self.get_story_root_dir():
+            self.reload_story_projects(from_watcher=False)
+        self._update_muse_fast_status_label()
+        self._log_rh(f"📦 Muse 极速快派成品下载结束：成功 {ok_cnt} 条，失败 {len(fail_list)} 条")
+        if fail_list:
+            lines = [f"• {f['segment_name']}: {f.get('error')}" for f in fail_list[:8]]
+            QMessageBox.warning(self, "部分视频下载失败", f"成功 {ok_cnt} 条，失败 {len(fail_list)} 条：\n\n" + "\n".join(lines))
+
+    # ----------------------------------------------------
+    # 🎨 Muse Google 表格协同（Mode B1：提交走 agy CLI，刷新与下载 0 AI 额度直连）
+    # ----------------------------------------------------
 
     def _muse_target_projects(self, only_project: dict | None = None) -> list[dict]:
         if isinstance(only_project, dict) and only_project.get("dir"):

@@ -5,8 +5,10 @@ System, Media Streaming (HTTP 206), Thumbnail Cache, AI Queue, & Real-time /ws/u
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any
@@ -20,6 +22,7 @@ from backend.media_engine import build_range_media_response
 from version import __version__ as LEGACY_VERSION
 
 router = APIRouter()
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 
 def _ctx(request: Request) -> CoreContext:
@@ -29,6 +32,15 @@ def _ctx(request: Request) -> CoreContext:
 @router.get("/api/health")
 async def health(request: Request) -> dict[str, Any]:
     ctx = _ctx(request)
+    expected_token = getattr(request.app.state, "core_token", "")
+    if expected_token:
+        provided = (request.headers.get("x-flowcue-core-token") or "").strip()
+        if not hmac.compare_digest(provided.encode("utf-8"), expected_token.encode("utf-8")):
+            return {
+                "ok": True,
+                "service": "FlowCue-Core",
+                "version": CORE_VERSION,
+            }
     return {
         "ok": True,
         "service": "FlowCue-Core",
@@ -119,6 +131,8 @@ async def clear_finished_ai_jobs(request: Request) -> dict[str, Any]:
 
 @router.get("/api/ai-queue/{job_id}/log")
 async def get_ai_job_log(job_id: str, request: Request) -> dict[str, Any]:
+    if not _JOB_ID_RE.fullmatch(job_id):
+        raise HTTPException(status_code=400, detail="无效的 job_id")
     ctx = _ctx(request)
     text = ctx.agy_runner.get_job_log(job_id)
     return {"ok": True, "job_id": job_id, "log": text, "log_path": str(ctx.agy_runner._logs_dir / f"{job_id}.log")}
@@ -209,6 +223,19 @@ async def get_media_meta(request: Request, path: str = Query(..., min_length=1))
 
 @router.websocket("/ws/ui")
 async def ui_websocket(ws: WebSocket) -> None:
+    from backend.server import is_allowed_ui_ws_origin, is_core_token_valid
+
+    origin = ws.headers.get("origin", "")
+    if not is_allowed_ui_ws_origin(origin):
+        await ws.close(code=1008)
+        return
+    expected_token = getattr(ws.app.state, "core_token", "")
+    if expected_token:
+        provided = (ws.query_params.get("token") or ws.headers.get("x-flowcue-core-token") or "").strip()
+        if not is_core_token_valid(provided, expected_token):
+            await ws.close(code=1008)
+            return
+
     ctx: CoreContext = ws.app.state.ctx
     await ctx.event_bus.connect(ws)
     try:

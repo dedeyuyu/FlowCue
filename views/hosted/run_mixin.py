@@ -253,6 +253,19 @@ class RunMixin:
                 b["images"] = new_images
                 b["upload_state"] = "成功"
                 b["points"] = 0
+            elif b.get("engine") == "gemini":
+                for t in b.get("tasks") or []:
+                    dl_p = str(t.get("download_path") or t.get("target_video_path") or "").strip()
+                    if dl_p:
+                        t["target_video_path"] = dl_p
+                        t["download_path"] = dl_p
+                    t["is_talking_head"] = True
+                    t["platform"] = "gemini"
+                    t["video_format"] = "video"
+                    t["aspect_ratio"] = default_aspect
+                b["images"] = new_images
+                b["upload_state"] = "成功"
+                b["points"] = 0
             elif b.get("engine") == "vids":
                 for t in b.get("tasks") or []:
                     t["platform"] = "vids"
@@ -394,6 +407,10 @@ class RunMixin:
             (hasattr(self, "_is_muse_engine") and self._is_muse_engine())
             or (bool(ready) and all(b.get("engine") == "muse" for b in ready))
         )
+        is_gemini_dialog = (
+            (hasattr(self, "_is_gemini_engine") and self._is_gemini_engine())
+            or (bool(ready) and all(b.get("engine") == "gemini" for b in ready))
+        )
         is_vids_dialog = (
             (hasattr(self, "_active_hosted_engine") and self._active_hosted_engine() == "vids")
             or (bool(ready) and all(b.get("engine") == "vids" for b in ready))
@@ -414,6 +431,11 @@ class RunMixin:
             add_info_row("🎬 单号执行策略：", "单浏览器严格串行连刷（每条自动切 /thread/new，耗尽额度自动标记冷却并故障转移）", highlight_color="#7C3AED")
             add_info_row("👤 执行浏览器账号：", f"{account_count} 个 Muse 账号（共 {task_count} 条口播视频任务）", highlight_color="#0F766E")
             add_info_row("⚡ 积分与归位说明：", "无需消耗 Flow 积分 · 视频生成后直接落盘至 downloads/videos/，无需手动归位", highlight_color="#15803D")
+        elif is_gemini_dialog:
+            add_info_row("💎 当前生成引擎：", "Google Gemini 创作视频托管（自动点 + → 创作视频 → 画幅/视频模式 · 直存免归位）", highlight_color="#0891B2")
+            add_info_row("⏱️ 时长与分段提示：", "Gemini 创作视频默认约 8~10 秒（建议先用项目管理「✂️ 重新分段」按 8~10s 重分）", highlight_color="#0284C7")
+            add_info_row("👤 执行浏览器账号：", f"{account_count} 个 Gemini 账号（共 {task_count} 条口播视频任务）", highlight_color="#0F766E")
+            add_info_row("⚡ 积分与归位说明：", "无需消耗 Flow 积分 · 耗尽额度自动冷却换号 · 审核拦截跳过不冷却 · 视频直存免归位", highlight_color="#15803D")
         else:
             add_info_row("🤖 当前生成模型：", model_label, highlight_color="#1D4ED8")
             add_info_row("🎬 当前生成模式：", mode_label, highlight_color="#7C3AED")
@@ -580,11 +602,17 @@ class RunMixin:
             return
         c = self._resolve_client(entry)
         is_muse_batch = (nxt.get("engine") == "muse")
+        is_gemini_batch = (nxt.get("engine") == "gemini")
         is_vids_batch = (nxt.get("engine") == "vids")
         if is_muse_batch and hasattr(self, "_is_muse_profile_busy") and self._is_muse_profile_busy(entry["cid"], exclude_batch=nxt):
             return
+        if is_gemini_batch and hasattr(self, "_is_gemini_profile_busy") and self._is_gemini_profile_busy(entry["cid"], exclude_batch=nxt):
+            return
         if not c:
             if is_muse_batch and hasattr(self, "_is_muse_in_nav_grace") and self._is_muse_in_nav_grace(entry["cid"]):
+                QTimer.singleShot(1200, lambda e=entry: self._dispatch_next(e))
+                return
+            if is_gemini_batch and hasattr(self, "_is_gemini_in_nav_grace") and self._is_gemini_in_nav_grace(entry["cid"]):
                 QTimer.singleShot(1200, lambda e=entry: self._dispatch_next(e))
                 return
             nxt["run_state"] = "连接断开"
@@ -602,8 +630,13 @@ class RunMixin:
             self._clear_muse_nav_grace(entry["cid"])
             if c.get("client_id"):
                 self._clear_muse_nav_grace(c["client_id"])
+        if is_gemini_batch and hasattr(self, "_clear_gemini_nav_grace"):
+            self._clear_gemini_nav_grace(entry["cid"])
+            if c.get("client_id"):
+                self._clear_gemini_nav_grace(c["client_id"])
         nxt["run_state"] = "已发送"
         nxt.pop("muse_live_msg", None)
+        nxt.pop("gemini_live_msg", None)
         self._sync_latest_project_presets([nxt])
         from models.config_manager import ConfigManager
         from services.extension_sync import _ver_tuple as _vt
@@ -613,7 +646,7 @@ class RunMixin:
             warned_cids = set()
             self._warned_old_flow_ext_cids = warned_cids
         real_cid = str(c.get("client_id") or "")
-        if not is_muse_batch and not is_vids_batch and ext_ver and real_cid and real_cid not in warned_cids:
+        if not is_muse_batch and not is_gemini_batch and not is_vids_batch and ext_ver and real_cid and real_cid not in warned_cids:
             try:
                 if _vt(ext_ver) < (2, 0, 0):
                     warned_cids.add(real_cid)
@@ -634,13 +667,23 @@ class RunMixin:
                 ct["platform"] = "muse"
                 if not ct.get("segment_name"):
                     ct["segment_name"] = Path(dl_p).stem if dl_p else f"seg_{ct.get('segment_index', 1)}"
+            elif is_gemini_batch:
+                dl_p = str(ct.get("target_video_path") or ct.get("download_path") or "").strip()
+                if dl_p:
+                    ct["target_video_path"] = dl_p
+                    ct["download_path"] = dl_p
+                ct["is_talking_head"] = True
+                ct["platform"] = "gemini"
+                ct["video_format"] = "video"
+                if not ct.get("segment_name"):
+                    ct["segment_name"] = Path(dl_p).stem if dl_p else f"seg_{ct.get('segment_index', 1)}"
             elif is_vids_batch:
                 ct["platform"] = "vids"
             elif ConfigManager.is_omni_1_1_model(ct.get("model")):
                 ct["model"] = "omni_1_2_flash"
             clean_tasks.append(ct)
         run_params = {"batch_id": nxt["id"], "tasks": clean_tasks, "clear_existing": True}
-        if getattr(self, "_flow_rolling_mode", False) and not is_muse_batch and not is_vids_batch:
+        if getattr(self, "_flow_rolling_mode", False) and not is_muse_batch and not is_gemini_batch and not is_vids_batch:
             # 单窗并发模式下：检测到 Flow 任何失败提示仅等 5 秒即跳过下一条；未报错正常生成最长等 90 秒
             run_params["fail_fast_sec"] = int(getattr(self, "ROLLING_FAIL_FAST_SEC", 5) or 5)
             run_params["max_wait_sec"] = int(getattr(self, "ROLLING_GEN_MAX_WAIT_SEC", 90) or 90)
@@ -653,7 +696,7 @@ class RunMixin:
                     cleaned_cids.add(entry["cid"])
                     if c.get("client_id"):
                         cleaned_cids.add(c["client_id"])
-        if (is_vids_batch or is_muse_batch) and self.plugin_server and c.get("client_id"):
+        if (is_vids_batch or is_muse_batch or is_gemini_batch) and self.plugin_server and c.get("client_id"):
             try:
                 self.plugin_server.cruise_activate_client(c["client_id"])
             except Exception:
@@ -713,6 +756,7 @@ class RunMixin:
         if not b:
             return
         is_muse_batch = (b.get("engine") == "muse") or (str(msg.get("platform") or "").lower() == "muse")
+        is_gemini_batch = (b.get("engine") == "gemini") or (str(msg.get("platform") or "").lower() in ("gemini", "gemini_music"))
         is_vids_batch = (b.get("engine") == "vids") or (str(msg.get("platform") or "").lower() == "vids")
         if payload.get("type") == "hosted_task_status":
             if getattr(self, "_flow_rolling_mode", False) and hasattr(self, "_touch_rolling_run_watchdog"):
@@ -720,18 +764,18 @@ class RunMixin:
             st = str(msg.get("status") or "").strip().lower()
             phase_l = str(msg.get("phase") or "").strip().lower()
             if (
-                ((st == "uploading" and is_vids_batch) or (st == "running" and is_muse_batch and phase_l in ("uploading", "sending", "downloading")))
+                ((st == "uploading" and is_vids_batch) or (st == "running" and (is_muse_batch or is_gemini_batch) and phase_l in ("uploading", "sending", "downloading")))
                 and self.plugin_server
                 and b.get("cid")
             ):
-                # Vids / Muse 关键交互阶段自动激活对应窗口，确保前端事件与视频解密稳定执行
+                # Vids / Muse / Gemini 关键交互阶段自动激活对应窗口，确保前端事件与视频抓取稳定执行
                 ts_map = getattr(self, "_vids_last_activate_ts", None)
                 if not isinstance(ts_map, dict):
                     ts_map = {}
                     self._vids_last_activate_ts = ts_map
                 cid_k = str(b.get("cid") or "")
                 now_ts = time.time()
-                min_gap = 5.0 if is_muse_batch else 3.0
+                min_gap = 5.0 if (is_muse_batch or is_gemini_batch) else 3.0
                 if now_ts - float(ts_map.get(cid_k) or 0.0) >= min_gap:
                     ts_map[cid_k] = now_ts
                     try:
@@ -741,10 +785,13 @@ class RunMixin:
             if st == "running":
                 live_m = str(msg.get("message") or "").strip()
                 if live_m:
-                    b["muse_live_msg"] = live_m
+                    if is_gemini_batch:
+                        b["gemini_live_msg"] = live_m
+                    else:
+                        b["muse_live_msg"] = live_m
             elif st == "success":
                 dp = str(msg.get("download_path") or msg.get("target_video_path") or msg.get("saved_path") or "").strip()
-                self._record_success(b, dp, direct_saved=bool(msg.get("direct_saved") or is_muse_batch))
+                self._record_success(b, dp, direct_saved=bool(msg.get("direct_saved") or is_muse_batch or is_gemini_batch))
             elif st == "failed" and is_vids_batch and (
                 bool(msg.get("quota_exhausted"))
                 or str(msg.get("error_code") or "").strip().upper() == "VIDS_QUOTA_EXHAUSTED"
@@ -766,6 +813,10 @@ class RunMixin:
 
         if is_muse_batch and hasattr(self, "_handle_muse_hosted_batch_finished"):
             self._handle_muse_hosted_batch_finished(b, msg)
+            return
+
+        if is_gemini_batch and hasattr(self, "_handle_gemini_hosted_batch_finished"):
+            self._handle_gemini_hosted_batch_finished(b, msg)
             return
 
         # hosted_batch_finished —— 以插件最终报告为准
@@ -833,6 +884,8 @@ class RunMixin:
         name = Path(dl_path).name
         if direct_saved or b.get("engine") == "muse":
             self._log(f"   🎬 Muse 视频已直存目标路径（免归位）: {name}")
+        elif b.get("engine") == "gemini":
+            self._log(f"   💎 Gemini 视频已直存目标路径（免归位）: {name}")
         else:
             self._log(f"   🎬 视频已下载: {name}（保留在 Flow 目录，待后续批量检查归位）")
 
@@ -935,6 +988,9 @@ class RunMixin:
     def _on_client_disconnected(self, client_id):
         if hasattr(self, "_is_muse_in_nav_grace") and self._is_muse_in_nav_grace(client_id):
             self._log(f"🔄 Muse 正在自动切换 /thread/new 空白旁聊，等待短瞬重连（{client_id}）...")
+            return
+        if hasattr(self, "_is_gemini_in_nav_grace") and self._is_gemini_in_nav_grace(client_id):
+            self._log(f"🔄 Gemini 正在自动切换新对话，等待短瞬重连（{client_id}）...")
             return
         if getattr(self, "_flow_rolling_mode", False) and getattr(self, "flow_wave_active", False):
             if hasattr(self, "_on_flow_rolling_client_disconnected"):

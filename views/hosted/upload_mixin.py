@@ -26,6 +26,14 @@ class UploadMixin:
                     "请直接点击「🎨 一键开始」启动生成！"
                 )
             return False
+        if hasattr(self, "_is_gemini_engine") and self._is_gemini_engine():
+            if not silent_empty:
+                QMessageBox.information(
+                    self, "提示",
+                    "💎 Gemini 引擎无需先上传图片到页面，图片会在派发每条任务时自动随提示词附上，且视频直接落盘目标路径（免归位）。\n\n"
+                    "请直接点击「💎 一键开始」启动生成！"
+                )
+            return False
         if from_pipeline:
             if self.running or self.upload_group_active or bool(self.upload_queue):
                 return False
@@ -387,6 +395,9 @@ class UploadMixin:
         if hasattr(self, "_is_muse_engine") and self._is_muse_engine():
             self.start_run()
             return
+        if hasattr(self, "_is_gemini_engine") and self._is_gemini_engine():
+            self.start_run()
+            return
         if self._busy():
             QMessageBox.warning(self, "提示", "正在上传或生成中，请稍候。")
             return
@@ -590,6 +601,29 @@ class UploadMixin:
                 err_txt = str(msg.get("error") or "插件拒绝接收任务")
                 err_code = str(msg.get("error_code") or data.get("error_code") or "").strip().upper()
                 is_muse_batch = (b.get("engine") == "muse") or (str(msg.get("platform") or "").lower() == "muse")
+                is_gemini_batch = (b.get("engine") == "gemini") or (str(msg.get("platform") or "").lower() in ("gemini", "gemini_music"))
+                if is_gemini_batch and (
+                    err_code == "NOT_LOGGED_IN"
+                    or msg.get("logged_in") is False
+                    or data.get("logged_in") is False
+                ):
+                    b["run_state"] = "未登录跳过"
+                    b["_rolling_fails_accounted"] = True
+                    if hasattr(self, "_handle_gemini_account_unavailable"):
+                        self._handle_gemini_account_unavailable(
+                            b.get("cid"),
+                            kind="NOT_LOGGED_IN",
+                            reason=err_txt,
+                            failed_batch=b,
+                        )
+                    self._schedule_refresh()
+                    return
+                if is_gemini_batch and ("正在执行" in err_txt) and b.get("run_state") == "已发送":
+                    b["run_state"] = "未开始"
+                    self._log(f"⏳ {b['short']}：Gemini 浏览器正在收尾上一条任务，2.5 秒后自动重试派发...")
+                    QTimer.singleShot(2500, lambda e=self.plan.get(b["cid"]): e and self._dispatch_next(e))
+                    self._schedule_refresh()
+                    return
                 if is_muse_batch and (
                     err_code == "NOT_LOGGED_IN"
                     or msg.get("logged_in") is False
@@ -625,6 +659,10 @@ class UploadMixin:
                         self._recheck_rolling_slots_soon()
                     if is_muse_batch and hasattr(self, "_retire_flow_rolling_client"):
                         self._retire_flow_rolling_client(b.get("cid"), reason=f"Muse 发送任务失败({err_txt})", close_browser=True, allow_requeue=False)
+                        self._schedule_refresh()
+                        return
+                    if is_gemini_batch and hasattr(self, "_retire_flow_rolling_client"):
+                        self._retire_flow_rolling_client(b.get("cid"), reason=f"Gemini 发送任务失败({err_txt})", close_browser=True, allow_requeue=False)
                         self._schedule_refresh()
                         return
                 QTimer.singleShot(500, lambda e=self.plan.get(b["cid"]): e and self._dispatch_next(e))

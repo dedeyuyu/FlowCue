@@ -570,6 +570,175 @@ class SegmentsTableMixin:
         self.project_model.save()
         QMessageBox.information(self, "成功", "已完成西文的表情清理与智能切分！")
 
+    def sync_resegment_spinboxes(self, min_sec: int | None = None, max_sec: int | None = None):
+        """Synchronizes inline re-segment min/max spinboxes with ConfigManager without triggering recursive saves."""
+        cm = self._ensure_config_manager()
+        rmin = int(min_sec if min_sec is not None else (getattr(cm, "resegment_min_sec", 8) if cm else 8))
+        rmax = int(max_sec if max_sec is not None else (getattr(cm, "resegment_max_sec", 10) if cm else 10))
+        rmin = max(3, min(15, rmin))
+        rmax = max(3, min(15, rmax))
+        if rmin > rmax:
+            rmin, rmax = rmax, rmin
+        if hasattr(self, "spin_reseg_min"):
+            self.spin_reseg_min.blockSignals(True)
+            self.spin_reseg_min.setValue(rmin)
+            self.spin_reseg_min.blockSignals(False)
+        if hasattr(self, "spin_reseg_max"):
+            self.spin_reseg_max.blockSignals(True)
+            self.spin_reseg_max.setValue(rmax)
+            self.spin_reseg_max.blockSignals(False)
+
+    def _on_reseg_range_changed(self):
+        if not hasattr(self, "spin_reseg_min") or not hasattr(self, "spin_reseg_max"):
+            return
+        sender = self.sender()
+        rmin = int(self.spin_reseg_min.value())
+        rmax = int(self.spin_reseg_max.value())
+        if rmin > rmax:
+            if sender is self.spin_reseg_min:
+                rmax = rmin
+            else:
+                rmin = rmax
+        self.sync_resegment_spinboxes(rmin, rmax)
+        cm = self._ensure_config_manager()
+        if cm:
+            cm.resegment_min_sec = rmin
+            cm.resegment_max_sec = rmax
+            try:
+                cm.save()
+            except Exception:
+                pass
+        main_win = self.window()
+        if hasattr(main_win, "sync_all_workspace_resegment_ranges"):
+            try:
+                main_win.sync_all_workspace_resegment_ranges(rmin, rmax, exclude_detail=self)
+            except Exception:
+                pass
+
+    @staticmethod
+    def resegment_project_model(
+        project_path,
+        min_sec: int,
+        max_sec: int,
+        config_manager=None,
+    ) -> tuple[bool, int, str]:
+        """Re-segments a single project on disk without requiring it to be open in the UI."""
+        try:
+            pm = ProjectModel(Path(project_path))
+        except Exception as e:
+            return False, 0, f"读取项目失败: {e}"
+        raw_text = str(pm.spanish_text or "").strip()
+        if not raw_text:
+            joined = " ".join(str(s.get("text") or "").strip() for s in (pm.spanish_segments or []) if isinstance(s, dict))
+            raw_text = joined.strip()
+        if not raw_text:
+            return False, 0, "西班牙语文案为空，无法重新分段"
+        old_segments = pm.spanish_segments or []
+        new_segments = TextProcessor.segment_text_by_duration_range(
+            raw_text, min_sec=min_sec, max_sec=max_sec, config_manager=config_manager
+        )
+        if not new_segments:
+            return False, 0, "未生成有效分段"
+        preserve_keys = (
+            "image_name", "end_image_name", "mode", "mode_overridden",
+            "template_id", "motion_id", "resolution", "repeat_count",
+        )
+        # Fallback single image if project uses one image for all rows
+        single_img = ""
+        try:
+            dl_dir = Path(project_path) / "downloads"
+            if dl_dir.is_dir():
+                imgs = [f.name for f in dl_dir.iterdir() if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
+                if len(imgs) == 1:
+                    single_img = imgs[0]
+        except Exception:
+            single_img = ""
+        for idx, new_seg in enumerate(new_segments):
+            if idx < len(old_segments) and isinstance(old_segments[idx], dict):
+                old_seg = old_segments[idx]
+                for k in preserve_keys:
+                    if k in old_seg:
+                        new_seg[k] = old_seg[k]
+            elif single_img and not new_seg.get("image_name"):
+                new_seg["image_name"] = single_img
+        pm.spanish_segments = new_segments
+        if not pm.save():
+            return False, 0, "保存 metadata.json 失败"
+        return True, len(new_segments), ""
+
+    def resegment_current_project(self, min_sec: int | None = None, max_sec: int | None = None, *, silent: bool = False) -> tuple[bool, str]:
+        """Re-segments the currently open project using custom [min_sec, max_sec] duration bounds."""
+        if not self.project_model:
+            return False, "未选中项目"
+        cm = self._ensure_config_manager()
+        if min_sec is None:
+            min_sec = int(self.spin_reseg_min.value()) if hasattr(self, "spin_reseg_min") else int(getattr(cm, "resegment_min_sec", 8) or 8)
+        if max_sec is None:
+            max_sec = int(self.spin_reseg_max.value()) if hasattr(self, "spin_reseg_max") else int(getattr(cm, "resegment_max_sec", 10) or 10)
+        min_sec = max(3, min(15, int(min_sec)))
+        max_sec = max(3, min(15, int(max_sec)))
+        if min_sec > max_sec:
+            min_sec, max_sec = max_sec, min_sec
+
+        if cm:
+            cm.resegment_min_sec = min_sec
+            cm.resegment_max_sec = max_sec
+            try:
+                cm.save()
+            except Exception:
+                pass
+        self.sync_resegment_spinboxes(min_sec, max_sec)
+
+        text = self.txt_spanish.toPlainText().strip() if hasattr(self, "txt_spanish") else ""
+        if not text:
+            text = str(getattr(self.project_model, "spanish_text", "") or "").strip()
+        if not text:
+            text = " ".join(
+                str(s.get("text") or "").strip()
+                for s in (self.project_model.spanish_segments or [])
+                if isinstance(s, dict)
+            ).strip()
+        if not text:
+            if not silent:
+                QMessageBox.warning(self, "提示", "西班牙语文案为空，请先输入或导入文案。")
+            return False, "西班牙语文案为空"
+
+        old_segments = self.project_model.spanish_segments or []
+        segments = TextProcessor.segment_text_by_duration_range(
+            text, min_sec=min_sec, max_sec=max_sec, config_manager=cm
+        )
+        if not segments:
+            if not silent:
+                QMessageBox.warning(self, "提示", "未能生成有效分段。")
+            return False, "未能生成有效分段"
+
+        preserve_keys = (
+            "image_name", "end_image_name", "mode", "mode_overridden",
+            "template_id", "motion_id", "resolution", "repeat_count",
+        )
+        single_img = self.get_project_single_image() if hasattr(self, "get_project_single_image") else ""
+        for idx, new_seg in enumerate(segments):
+            if idx < len(old_segments) and isinstance(old_segments[idx], dict):
+                old_seg = old_segments[idx]
+                for k in preserve_keys:
+                    if k in old_seg:
+                        new_seg[k] = old_seg[k]
+            elif single_img and not new_seg.get("image_name"):
+                new_seg["image_name"] = single_img
+        self.project_model.spanish_segments = segments
+        self.populate_segments_table()
+        self.project_model.save()
+        ws = getattr(self, "_workspace_page", None)
+        if ws is not None and hasattr(ws, "rescan_project_statuses"):
+            try:
+                ws.rescan_project_statuses()
+            except Exception:
+                pass
+        msg = f"已按 {min_sec}~{max_sec} 秒重新分段，共生成 {len(segments)} 段（已保留 /// 强制分段，末段不足未强凑）。"
+        if not silent:
+            QMessageBox.information(self, "重新分段完成", msg)
+        return True, msg
+
     def save_project_data(self):
         """Saves text changes and segments back to metadata.json."""
         if not self.project_model:

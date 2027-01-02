@@ -19,6 +19,7 @@ import { ComposerPage } from './pages/ComposerPage';
 import { BatchGenPage } from './pages/BatchGenPage';
 import { ColabPoolPage } from './pages/ColabPoolPage';
 import { TutorialsPage } from './pages/TutorialsPage';
+import { SkillPackPage } from './pages/SkillPackPage';
 import { UnifiedSettingsModal } from './components/modals/UnifiedSettingsModal';
 import { TemplateConfigModal } from './components/modals/TemplateConfigModal';
 import { MCPConfigModal } from './components/modals/MCPConfigModal';
@@ -39,6 +40,7 @@ const PAGE_COMPONENTS: Record<TabId, React.ComponentType> = {
   batch_gen: BatchGenPage,
   colab: ColabPoolPage,
   tutorials: TutorialsPage,
+  skill_pack: SkillPackPage,
 };
 
 export const App: React.FC = () => {

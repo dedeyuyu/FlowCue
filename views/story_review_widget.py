@@ -26,11 +26,13 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -58,6 +60,27 @@ from views.story_quick_review_cards import (
     _StoryVideoSinkWidget,
 )
 
+from models.story_project_model import (
+    DOLA_DEFAULT_DURATION,
+    DOLA_MAX_DURATION,
+    DOLA_MIN_DURATION,
+    FLOW_OMNI_1_2_MAX_DURATION,
+    MUSE_DEFAULT_DURATION,
+    MUSE_MAX_DURATION,
+    MUSE_MIN_DURATION,
+    PIXVERSE_DEFAULT_DURATION,
+    STORY_PLATFORM_COLAB_H3,
+    STORY_PLATFORM_DOLA,
+    STORY_PLATFORM_FLOW,
+    STORY_PLATFORM_MUSE,
+    STORY_PLATFORM_PIXVERSE,
+    format_r_new_short_badge,
+    insert_story_segment,
+    is_r_new_segment_name,
+    next_r_new_segment_name,
+    normalize_story_platform,
+    sanitize_filename_part,
+)
 from models.story_edit_notes import (
     SEGMENT_TAG_COLOR_MAP,
     SEGMENT_TAG_COLORS,
@@ -183,6 +206,194 @@ def _fmt_clock(sec: float) -> str:
     return f"{mins:02d}:{rem:04.1f}"
 
 
+class _InsertStorySegmentDialog(QDialog):
+    """在任意位置插入 R-新增 片段的轻量弹窗（自动冻结原有片段 video_stem，绝不串位）。"""
+
+    def __init__(
+        self,
+        project_dir: Path,
+        *,
+        anchor_seg_name: str = "",
+        position: str = "after",
+        default_platform: str = STORY_PLATFORM_MUSE,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._project_dir = Path(project_dir)
+        self._anchor_seg_name = str(anchor_seg_name or "").strip()
+        self._position = "before" if position == "before" else "after"
+        self._ref_images: list[str] = []
+
+        pos_txt = "正上方" if self._position == "before" else "正下方"
+        self.setWindowTitle(f"➕ 插入新增片段（R-新增 · 置于目标片段{pos_txt}）")
+        self.resize(520, 480)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(9)
+
+        if self._anchor_seg_name:
+            tip_text = (
+                f"📍 插入位置：<b>{self._anchor_seg_name}</b> 的 <b>{pos_txt}</b><br>"
+                "🛡️ 防串位保护：插入前会自动冻结所有已有片段的视频文件名，<b>绝不改动任何旧片段命名与编号</b>。"
+            )
+        else:
+            tip_text = (
+                "📍 插入位置：<b>当前项目新片段</b><br>"
+                "🛡️ 防串位保护：自动冻结已有片段命名，新片段使用 <b>R-新增</b> 独立命名。"
+            )
+        lbl_tip = QLabel(tip_text)
+        lbl_tip.setWordWrap(True)
+        lbl_tip.setStyleSheet(
+            "font-size: 11px; color: #4C1D95; background: #F5F3FF; "
+            "border: 1px solid #DDD6FE; border-radius: 6px; padding: 7px 9px;"
+        )
+        lay.addWidget(lbl_tip)
+
+        # Short optional label + live naming preview
+        row_name = QHBoxLayout()
+        row_name.addWidget(QLabel("简述标签（选填）:"))
+        self.edit_title = QLineEdit()
+        self.edit_title.setPlaceholderText("例如：开场补拍、专柜豪购（留空直接命名为 R-新增-N）")
+        self.edit_title.textChanged.connect(self._update_name_preview)
+        row_name.addWidget(self.edit_title, 1)
+        lay.addLayout(row_name)
+
+        self.lbl_name_preview = QLabel("")
+        self.lbl_name_preview.setStyleSheet(
+            "font-size: 11px; font-weight: bold; color: #6D28D9; padding: 2px 4px;"
+        )
+        lay.addWidget(self.lbl_name_preview)
+
+        # Engine, duration & input source row
+        row_eng = QHBoxLayout()
+        row_eng.setSpacing(8)
+        row_eng.addWidget(QLabel("引擎:"))
+        self.cmb_platform = QComboBox()
+        for label, val in (
+            ("🎨 Muse（默认主力）", STORY_PLATFORM_MUSE),
+            ("🌊 Flow Omni 1.2", STORY_PLATFORM_FLOW),
+            ("🌟 Dola Seedance 2.0", STORY_PLATFORM_DOLA),
+            ("🎞️ PixVerse 4s", STORY_PLATFORM_PIXVERSE),
+            ("☁️ Colab H3", STORY_PLATFORM_COLAB_H3),
+        ):
+            self.cmb_platform.addItem(label, val)
+        def_plat = normalize_story_platform(default_platform, STORY_PLATFORM_MUSE)
+        idx_p = self.cmb_platform.findData(def_plat)
+        if idx_p >= 0:
+            self.cmb_platform.setCurrentIndex(idx_p)
+        self.cmb_platform.currentIndexChanged.connect(self._sync_platform_controls)
+        row_eng.addWidget(self.cmb_platform, 1)
+
+        row_eng.addWidget(QLabel("时长(秒):"))
+        self.spin_duration = QSpinBox()
+        self.spin_duration.setRange(3, 30)
+        self.spin_duration.setValue(10)
+        row_eng.addWidget(self.spin_duration)
+
+        self.cmb_input_source = QComboBox()
+        self.cmb_input_source.addItem("绿幕资产直出 (assets)", "assets")
+        self.cmb_input_source.addItem("实景关键帧 (keyframes)", "keyframes")
+        row_eng.addWidget(self.cmb_input_source)
+        lay.addLayout(row_eng)
+
+        # Optional reference images
+        row_ref = QHBoxLayout()
+        self.btn_pick_refs = QPushButton("🖼️ 添加参考图（选填）")
+        self.btn_pick_refs.clicked.connect(self._pick_ref_images)
+        row_ref.addWidget(self.btn_pick_refs)
+        self.btn_clear_refs = QPushButton("清空")
+        self.btn_clear_refs.clicked.connect(self._clear_ref_images)
+        row_ref.addWidget(self.btn_clear_refs)
+        self.lbl_refs = QLabel("未选择参考图（可插入后再拖入或补充）")
+        self.lbl_refs.setStyleSheet("font-size: 11px; color: #64748B;")
+        row_ref.addWidget(self.lbl_refs, 1)
+        lay.addLayout(row_ref)
+
+        # Optional prompt text
+        lay.addWidget(QLabel("分镜提示词（选填，留空将写入待补充占位，可插入后再编辑）："))
+        self.txt_prompt = QTextEdit()
+        self.txt_prompt.setMinimumHeight(140)
+        self.txt_prompt.setPlaceholderText("在此填写该新增片段的描述词/对白/运镜，也可留空先占位稍后补齐...")
+        lay.addWidget(self.txt_prompt, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        btn_row.addWidget(btn_cancel)
+        btn_ok = QPushButton("✅ 确认插入（不破坏其他片段）")
+        btn_ok.setStyleSheet(
+            "padding: 6px 14px; background-color: #7C3AED; color: white; "
+            "border-radius: 5px; font-weight: bold;"
+        )
+        btn_ok.clicked.connect(self.accept)
+        btn_row.addWidget(btn_ok)
+        lay.addLayout(btn_row)
+
+        self._sync_platform_controls()
+        self._update_name_preview()
+
+    def _update_name_preview(self):
+        raw = self.edit_title.text().strip()
+        preview = next_r_new_segment_name(self._project_dir, title=raw)
+        self.lbl_name_preview.setText(f"📁 新片段目录与视频文件名：{preview}  /  videos/{preview}.mp4")
+
+    def _sync_platform_controls(self):
+        plat = str(self.cmb_platform.currentData() or STORY_PLATFORM_MUSE)
+        if plat == STORY_PLATFORM_PIXVERSE:
+            self.spin_duration.setRange(PIXVERSE_DEFAULT_DURATION, PIXVERSE_DEFAULT_DURATION)
+            self.spin_duration.setValue(PIXVERSE_DEFAULT_DURATION)
+            self.cmb_input_source.setCurrentIndex(1)
+            self.cmb_input_source.setEnabled(False)
+        elif plat == STORY_PLATFORM_DOLA:
+            self.spin_duration.setRange(DOLA_MIN_DURATION, DOLA_MAX_DURATION)
+            self.spin_duration.setValue(max(DOLA_MIN_DURATION, min(DOLA_MAX_DURATION, DOLA_DEFAULT_DURATION)))
+            self.cmb_input_source.setCurrentIndex(0)
+            self.cmb_input_source.setEnabled(True)
+        elif plat == STORY_PLATFORM_MUSE:
+            self.spin_duration.setRange(MUSE_MIN_DURATION, MUSE_MAX_DURATION)
+            cur = self.spin_duration.value()
+            self.spin_duration.setValue(max(MUSE_MIN_DURATION, min(MUSE_MAX_DURATION, cur if cur >= 10 else MUSE_DEFAULT_DURATION)))
+            self.cmb_input_source.setCurrentIndex(0)
+            self.cmb_input_source.setEnabled(True)
+        elif plat == STORY_PLATFORM_FLOW:
+            self.spin_duration.setRange(3, FLOW_OMNI_1_2_MAX_DURATION)
+            self.spin_duration.setValue(min(FLOW_OMNI_1_2_MAX_DURATION, max(3, self.spin_duration.value())))
+            self.cmb_input_source.setCurrentIndex(1)
+            self.cmb_input_source.setEnabled(False)
+        else:
+            self.spin_duration.setRange(4, 15)
+            self.spin_duration.setValue(min(15, max(4, self.spin_duration.value())))
+            self.cmb_input_source.setCurrentIndex(1)
+            self.cmb_input_source.setEnabled(False)
+
+    def _pick_ref_images(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择参考图片",
+            str(self._project_dir),
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if files:
+            self._ref_images = list(files)
+            self.lbl_refs.setText(f"已选 {len(self._ref_images)} 张参考图")
+
+    def _clear_ref_images(self):
+        self._ref_images = []
+        self.lbl_refs.setText("未选择参考图（可插入后再拖入或补充）")
+
+    def get_values(self) -> dict:
+        return {
+            "title": sanitize_filename_part(self.edit_title.text().strip(), "") if self.edit_title.text().strip() else "",
+            "platform": str(self.cmb_platform.currentData() or STORY_PLATFORM_MUSE),
+            "duration": int(self.spin_duration.value()),
+            "input_source": str(self.cmb_input_source.currentData() or "keyframes"),
+            "prompt": self.txt_prompt.toPlainText().strip(),
+            "ref_images": list(self._ref_images),
+        }
+
+
 class StoryReviewWidget(QWidget):
     """Tab 3 inside StoryVideoTabWidget: segment grid, edit/rework notes, and auto-next player."""
 
@@ -193,6 +404,7 @@ class StoryReviewWidget(QWidget):
     collectMergedRequested = pyqtSignal()
     openBgmLibraryRequested = pyqtSignal()
     batchApplyBgmRequested = pyqtSignal(dict)
+    segmentInserted = pyqtSignal(str, str)  # (project_dir, new_seg_name)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -856,6 +1068,38 @@ class StoryReviewWidget(QWidget):
         self.btn_clear_seg_note.clicked.connect(self._on_clear_current_segment_note)
         mode_row.addWidget(self.btn_clear_seg_note)
         seg_v.addWidget(mode_row_wrap)
+
+        # Non-shifting R-新增 segment insertion strip (works at top, middle, or end without renaming existing clips)
+        ins_row = QHBoxLayout()
+        ins_row.setSpacing(5)
+        self.btn_insert_seg_before = QPushButton("⬆️ 上方加片段 (R-新增)")
+        self.btn_insert_seg_before.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_insert_seg_before.setToolTip(
+            "在当前片段正上方插入新增片段（若选第 1 段则插在最前）。\n"
+            "使用独立的 R-新增 命名并冻结所有原有片段的视频文件名，绝不串位。"
+        )
+        self.btn_insert_seg_before.setStyleSheet(
+            "QPushButton { padding: 3px 7px; font-size: 11px; font-weight: bold; color: #6D28D9; "
+            "background: #F5F3FF; border: 1px solid #C4B5FD; border-radius: 4px; }"
+            "QPushButton:hover { background: #7C3AED; color: white; }"
+        )
+        self.btn_insert_seg_before.clicked.connect(lambda: self._on_insert_segment_requested(self._current_idx, "before"))
+        ins_row.addWidget(self.btn_insert_seg_before, 1)
+
+        self.btn_insert_seg_after = QPushButton("⬇️ 下方加片段 (R-新增)")
+        self.btn_insert_seg_after.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_insert_seg_after.setToolTip(
+            "在当前片段正下方插入新增片段（两段之间或末尾）。\n"
+            "使用独立的 R-新增 命名并冻结所有原有片段的视频文件名，绝不串位。"
+        )
+        self.btn_insert_seg_after.setStyleSheet(
+            "QPushButton { padding: 3px 7px; font-size: 11px; font-weight: bold; color: #6D28D9; "
+            "background: #F5F3FF; border: 1px solid #C4B5FD; border-radius: 4px; }"
+            "QPushButton:hover { background: #7C3AED; color: white; }"
+        )
+        self.btn_insert_seg_after.clicked.connect(lambda: self._on_insert_segment_requested(self._current_idx, "after"))
+        ins_row.addWidget(self.btn_insert_seg_after, 1)
+        seg_v.addLayout(ins_row)
 
         # Custom tile color tag strip (works for both generated and ungenerated clips)
         color_row = QHBoxLayout()
@@ -1699,9 +1943,27 @@ class StoryReviewWidget(QWidget):
         for i, btn in enumerate(self._seg_tile_buttons):
             self.tiles_layout.addWidget(btn, i // new_cols, i % new_cols)
 
+    def _compute_segment_display_badges(self, segs: list[dict]) -> tuple[list[str], list[str]]:
+        """返回 (导航格子短标签, 卡片徽标)：R-新增 显示 R1/R2 且不挤占原有数字序号。"""
+        tile_labels: list[str] = []
+        card_badges: list[str] = []
+        normal_seq = 0
+        for seg in segs or []:
+            sname = str(seg.get("name") or "")
+            if bool(seg.get("is_r_new") or is_r_new_segment_name(sname)):
+                short = format_r_new_short_badge(sname)
+                tile_labels.append(short)
+                card_badges.append(sname if len(sname) <= 12 else short)
+            else:
+                normal_seq += 1
+                tile_labels.append(str(normal_seq))
+                card_badges.append(f"#{normal_seq:02d}")
+        return tile_labels, card_badges
+
     def _rebuild_segment_tiles(self):
         self._clear_tiles_layout()
         segs = (self._proj or {}).get("segments") or []
+        tile_labels, _card_badges = self._compute_segment_display_badges(segs)
         cols = self._compute_tile_cols()
         self._tile_cols = cols
         self.tiles_container.setUpdatesEnabled(False)
@@ -1710,7 +1972,7 @@ class StoryReviewWidget(QWidget):
                 vp = str(seg.get("video_path") or "")
                 has_vid = bool(vp and Path(vp).is_file())
                 self._tile_has_vid_cache.append(has_vid)
-                btn = QPushButton(str(i + 1))
+                btn = QPushButton(tile_labels[i] if i < len(tile_labels) else str(i + 1))
                 btn.setFixedSize(self._tile_w, self._tile_h)
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -1725,8 +1987,59 @@ class StoryReviewWidget(QWidget):
         finally:
             self.tiles_container.setUpdatesEnabled(True)
 
+    def _on_insert_segment_requested(self, anchor_idx: int, position: str = "after"):
+        """弹出防串位新增弹窗并在指定位置插入 R-新增 片段。"""
+        if not self._proj:
+            QMessageBox.information(self, "提示", "请先选择一个故事项目再插入新增片段。")
+            return
+        proj_dir_str = str(self._proj.get("dir") or "").strip()
+        if not proj_dir_str or not Path(proj_dir_str).is_dir():
+            QMessageBox.warning(self, "提示", "项目目录不存在，无法插入片段。")
+            return
+        segs = self._proj.get("segments") or []
+        anchor_name = ""
+        if 0 <= anchor_idx < len(segs):
+            anchor_name = str(segs[anchor_idx].get("name") or "")
+        meta = self._proj.get("meta") if isinstance(self._proj.get("meta"), dict) else {}
+        def_plat = str(meta.get("default_platform") or STORY_PLATFORM_MUSE)
+
+        self.pause_if_playing(lock_hover_for_edit=False)
+        dlg = _InsertStorySegmentDialog(
+            Path(proj_dir_str),
+            anchor_seg_name=anchor_name,
+            position=position,
+            default_platform=def_plat,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        vals = dlg.get_values()
+        self._flush_pending_save()
+        self.aboutToSaveNotes.emit()
+        res = insert_story_segment(
+            proj_dir_str,
+            anchor_seg_name=anchor_name,
+            position=position,
+            title=vals["title"],
+            prompt=vals["prompt"],
+            duration=vals["duration"],
+            platform=vals["platform"],
+            input_source=vals["input_source"],
+            ref_images=vals["ref_images"],
+        )
+        if not res.get("ok"):
+            QMessageBox.warning(self, "插入失败", str(res.get("error") or "未知错误"))
+            return
+        new_seg_name = str(res.get("seg_name") or "")
+        self.lbl_export_status.setText(
+            f"✅ 已插入 {new_seg_name}（videos/{res.get('video_filename')}），"
+            f"已冻结原有 {int(res.get('frozen_count') or 0)} 个片段命名不串位"
+        )
+        self.lbl_export_status.setVisible(True)
+        self.segmentInserted.emit(proj_dir_str, new_seg_name)
+
     def _on_tile_context_menu(self, index: int, global_pos):
-        """右键任意导航格子直接标记通过 / 需返修 / 自定义颜色 / 清除，支持已生成与未生成片段。"""
+        """右键任意导航格子直接标记通过 / 需返修 / 自定义颜色 / 清除 / 上下插入 R-新增 片段。"""
         if not self._proj:
             return
         segs = self._proj.get("segments") or []
@@ -1740,6 +2053,9 @@ class StoryReviewWidget(QWidget):
         act_approve = menu.addAction("⬜ 取消已通过" if st.get("approved") else "✅ 标记为已通过")
         act_rework = menu.addAction("🔁 标记为需返修")
         menu.addSeparator()
+        act_ins_before = menu.addAction("⬆️ 在此片段上方插入新增片段 (R-新增)")
+        act_ins_after = menu.addAction("⬇️ 在此片段下方插入新增片段 (R-新增)")
+        menu.addSeparator()
         color_actions = {}
         for cinfo in SEGMENT_TAG_COLORS:
             mark = " ✓" if st.get("tag_color") == cinfo["key"] else ""
@@ -1751,6 +2067,12 @@ class StoryReviewWidget(QWidget):
 
         chosen = menu.exec(global_pos)
         if chosen is None:
+            return
+        if chosen == act_ins_before:
+            self._on_insert_segment_requested(index, "before")
+            return
+        if chosen == act_ins_after:
+            self._on_insert_segment_requested(index, "after")
             return
         if index == self._current_idx:
             self._flush_pending_save()
@@ -3180,7 +3502,10 @@ class StoryReviewWidget(QWidget):
         vp_str = str(seg.get("video_path") or "")
         vp = Path(vp_str) if vp_str else None
         has_vid = self._tile_has_vid_cache[i] if i < len(self._tile_has_vid_cache) else bool(vp and vp.is_file())
-        card = _StoryReviewCard(i, seg, has_video=has_vid, video_size=vid_size, parent=self.quick_container)
+        segs = (self._proj or {}).get("segments") or []
+        _tile_labels, card_badges = self._compute_segment_display_badges(segs)
+        badge = card_badges[i] if i < len(card_badges) else f"#{i + 1:02d}"
+        card = _StoryReviewCard(i, seg, has_video=has_vid, video_size=vid_size, display_badge=badge, parent=self.quick_container)
         card.clicked.connect(lambda idx=i: self.select_segment_index(idx, autoplay=False))
         card.double_clicked.connect(self._on_card_open_preview_dialog)
         card.video_clicked.connect(self._on_card_video_clicked)
@@ -3188,6 +3513,7 @@ class StoryReviewWidget(QWidget):
         card.quick_approve.connect(self._on_card_quick_approve)
         card.quick_edit.connect(self._on_card_quick_edit)
         card.quick_rework.connect(self._on_card_quick_rework)
+        card.quick_insert.connect(self._on_insert_segment_requested)
         card.quick_color_menu.connect(self._on_tile_context_menu)
         card.open_external.connect(self._on_card_open_external)
 

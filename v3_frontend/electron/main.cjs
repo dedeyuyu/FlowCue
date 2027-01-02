@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
 const { app, BrowserWindow, dialog, ipcMain, screen, shell } = require('electron');
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -13,6 +14,44 @@ const DEV_URL = process.env.FLOWCUE_V3_DEV_URL || '';
 let mainWindow = null;
 let backendProc = null;
 let backendOwned = false;
+let activeCoreToken = '';
+
+function isSafeExternalUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol === 'https:') return true;
+    if (u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedNavigationUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    const allowedOrigins = new Set([
+      `http://127.0.0.1:${CORE_PORT}`,
+      `http://localhost:${CORE_PORT}`,
+    ]);
+    if (DEV_URL) {
+      try {
+        allowedOrigins.add(new URL(DEV_URL).origin);
+      } catch {
+        // ignore invalid DEV_URL
+      }
+    }
+    if (allowedOrigins.has(u.origin)) return true;
+    if (u.protocol === 'file:') {
+      const indexHtml = path.resolve(__dirname, '..', 'dist', 'index.html').toLowerCase().replace(/\\/g, '/');
+      const targetPath = decodeURIComponent(u.pathname).replace(/^\/([a-zA-Z]:)/, '$1').toLowerCase();
+      return targetPath === indexHtml;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 // Enforce single instance so double-clicking Desktop icon brings existing window to front
 const gotLock = app.requestSingleInstanceLock();
@@ -101,12 +140,13 @@ async function ensureBackendRunning() {
     cwd = repoRoot;
   }
 
+  activeCoreToken = crypto.randomBytes(32).toString('hex');
   console.log(`[FlowCue-V3] Spawning FlowCue-Core: ${cmd} ${args.join(' ')}`);
   backendProc = spawn(cmd, args, {
     cwd,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, PYTHONUTF8: '1' },
+    env: { ...process.env, PYTHONUTF8: '1', FLOWCUE_CORE_TOKEN: activeCoreToken },
   });
   backendOwned = true;
 
@@ -139,7 +179,7 @@ function stopOwnedBackend() {
   }
 }
 
-function createWindow() {
+function createWindow(backendReady = false) {
   const iconPath = path.resolve(__dirname, '..', '..', 'logo.ico');
   mainWindow = new BrowserWindow({
     width: 1460,
@@ -154,15 +194,30 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       webSecurity: true,
     },
   });
 
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeExternalUrl(url)) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedNavigationUrl(targetUrl)) {
+      event.preventDefault();
+    }
+  });
+
+  const indexHtml = path.join(__dirname, '..', 'dist', 'index.html');
   if (DEV_URL) {
     mainWindow.loadURL(DEV_URL);
+  } else if (backendReady && fs.existsSync(indexHtml)) {
+    mainWindow.loadURL(BACKEND_URL);
   } else {
-    const indexHtml = path.join(__dirname, '..', 'dist', 'index.html');
     mainWindow.loadFile(indexHtml);
   }
 
@@ -172,6 +227,7 @@ function createWindow() {
 }
 
 ipcMain.handle('flowcue:get-backend-url', () => BACKEND_URL);
+ipcMain.handle('flowcue:get-core-token', () => activeCoreToken);
 
 ipcMain.handle('flowcue:pick-folder', async (_ev, opts = {}) => {
   const res = await dialog.showOpenDialog(mainWindow || undefined, {
@@ -195,12 +251,17 @@ ipcMain.handle('flowcue:pick-files', async (_ev, opts = {}) => {
 });
 
 ipcMain.handle('flowcue:reveal-path', async (_ev, targetPath) => {
-  if (!targetPath) return false;
+  const raw = String(targetPath || '').trim();
+  if (!raw || raw.includes('\0')) return false;
+  if (raw.startsWith('\\\\') || raw.startsWith('//')) return false;
+  if (!path.isAbsolute(raw)) return false;
   try {
-    if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
-      await shell.openPath(targetPath);
+    const resolved = path.resolve(raw);
+    if (!fs.existsSync(resolved)) return false;
+    if (fs.statSync(resolved).isDirectory()) {
+      await shell.openPath(resolved);
     } else {
-      shell.showItemInFolder(targetPath);
+      shell.showItemInFolder(resolved);
     }
     return true;
   } catch {
@@ -220,7 +281,7 @@ ipcMain.handle('flowcue:set-zoom-factor', (_ev, factor) => {
 
 ipcMain.handle('flowcue:open-external', async (_ev, url) => {
   const s = String(url || '').trim();
-  if (!/^https?:\/\//i.test(s)) return false;
+  if (!isSafeExternalUrl(s)) return false;
   try {
     await shell.openExternal(s);
     return true;
@@ -273,11 +334,11 @@ ipcMain.handle('flowcue:save-text-file', async (_ev, opts = {}) => {
 });
 
 app.whenReady().then(async () => {
-  await ensureBackendRunning();
-  createWindow();
+  const backendReady = await ensureBackendRunning();
+  createWindow(backendReady);
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (BrowserWindow.getAllWindows().length === 0) createWindow(backendReady);
   });
 });
 

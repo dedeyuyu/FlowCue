@@ -239,9 +239,9 @@ class TestDuetNoNumpyAndTutorials(unittest.TestCase):
             tab.model.lock()
             tab.reload()
             locked_btns = [b for b in tab.findChildren(QPushButton) if "输入密码后观看" in b.text()]
-            self.assertEqual(len(locked_btns), 6)
+            self.assertEqual(len(locked_btns), 8)
             cards = tab.scroll_body.findChildren(QFrame, "tutorialCard")
-            self.assertEqual(len(cards), 17)
+            self.assertEqual(len(cards), 18)
 
             tab.set_filter("th_secondary")
             cards_th_s = tab.scroll_body.findChildren(QFrame, "tutorialCard")

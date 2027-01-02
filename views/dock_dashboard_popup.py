@@ -182,6 +182,10 @@ class DockDashboardDialog(QDialog):
         ctrl_row.addWidget(self.cmb_zoom)
 
         self.btn_tile_all = QPushButton("🔄 全部重排并校准 50%")
+        self.btn_tile_all.setToolTip(
+            "仅重排与校准已绑定受管任务、已激活插件并停留在生成任务页的浏览器窗口；\n"
+            "自动跳过未安装插件、未激活插件、以及正在看表格/文档的普通浏览器。"
+        )
         self.btn_tile_all.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_tile_all.clicked.connect(self._on_tile_all)
         apply_widget_role(self.btn_tile_all, variant="primary", size="sm")
@@ -567,9 +571,13 @@ class DockDashboardDialog(QDialog):
             self.lbl_feedback.setText("插件服务未就绪")
             return
         try:
-            tiled, overflow = ps.tile_all_online_clients(raise_no_activate=True)
-            extra = f"（超出上限 {overflow} 个）" if overflow else ""
-            self.lbl_feedback.setText(f"已发送重排与校准指令：{tiled} 个在线窗{extra}")
+            tiled, skipped = ps.tile_all_online_clients(raise_no_activate=True)
+            if tiled == 0:
+                extra = f"（已跳过 {skipped} 个非受管/未激活/非生成页窗口）" if skipped else ""
+                self.lbl_feedback.setText(f"当前无受管生成窗口可重排{extra}")
+            else:
+                extra = f"（已跳过 {skipped} 个非受管/未激活/非生成页窗口）" if skipped else ""
+                self.lbl_feedback.setText(f"已校准 {tiled} 个受管生成窗口{extra}")
         except Exception as exc:
             self.lbl_feedback.setText(f"重排异常：{exc}")
         self.refresh_state(force=True)
@@ -591,8 +599,11 @@ class DockDashboardDialog(QDialog):
         if not cid or self.plugin_server is None:
             return
         try:
-            self.plugin_server.snap_and_zoom_client(cid, allow_assign=True, raise_no_activate=True, retries=True)
-            self.lbl_feedback.setText(f"已重新校准工位 {slot_idx + 1}")
+            res = self.plugin_server.snap_and_zoom_client(cid, allow_assign=False, raise_no_activate=True, retries=True)
+            if res.get("docked"):
+                self.lbl_feedback.setText(f"已重新校准工位 {slot_idx + 1}")
+            else:
+                self.lbl_feedback.setText(f"已跳过工位 {slot_idx + 1}（未激活插件或不在生成任务页）")
         except Exception as exc:
             self.lbl_feedback.setText(f"重排失败：{exc}")
         self.refresh_state(force=True)

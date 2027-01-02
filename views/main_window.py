@@ -165,6 +165,7 @@ class MainWindow(QMainWindow):
         "batch_reels": "Reels 成片批处理合成与导出",
         "creative_atlas": "导演运镜 / 服设 / 剧情创意图鉴库",
         "tutorials": "三大板块录屏教学 · 必看 / 口播 / 故事（自动标注最新）",
+        "skill_pack": "团队内部专用 AI 技能包 · 需密码解锁下载（严禁公开传播）",
     }
 
     def is_tab_loaded(self, key: str) -> bool:
@@ -335,6 +336,10 @@ class MainWindow(QMainWindow):
     @property
     def tutorial_tab(self):
         return self._ensure_tab_loaded("tutorials")
+
+    @property
+    def skill_pack_tab(self):
+        return self._ensure_tab_loaded("skill_pack")
 
     def _get_plugin_allowed_file_roots(self) -> dict:
         """汇总 FlowCue 已授权的工作区/故事/GPT 目录，供 PluginServer 限制本地读图与视频直存范围。"""
@@ -1017,6 +1022,19 @@ class MainWindow(QMainWindow):
         apply_widget_role(self.btn_top_edit_project_meta, variant="secondary", size="sm")
         top_row2.addWidget(self.btn_top_edit_project_meta)
 
+        self.btn_top_resegment = QPushButton("重新分段")
+        self.btn_top_resegment.setObjectName("btn_top_resegment")
+        self.btn_top_resegment.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_top_resegment.setToolTip(
+            "按自定义秒数区间（默认 8~10 秒，自动保存不还原）重新分段：\n"
+            "• 优先保留 /// 等强制分段标记\n"
+            "• 最后一段凑不够不强凑\n"
+            "• 支持仅当前项目或全部已勾选项目批量重分"
+        )
+        self.btn_top_resegment.clicked.connect(self.open_current_workspace_resegment_dialog)
+        apply_widget_role(self.btn_top_resegment, variant="secondary", size="sm")
+        top_row2.addWidget(self.btn_top_resegment)
+
         ws_bar_v.addLayout(top_row2)
         top_container_layout.addWidget(self.workspace_action_bar)
         main_layout.addLayout(top_container_layout)
@@ -1133,6 +1151,10 @@ class MainWindow(QMainWindow):
             from views.tutorial_tab import TutorialTabWidget
             return TutorialTabWidget(self.workspace_dir, self)
 
+        def _make_skill_pack():
+            from views.skill_pack_tab import SkillPackTabWidget
+            return SkillPackTabWidget(self.workspace_dir, self)
+
         lazy_defs = [
             ("batch_generate", "🚀 批量生成", _make_batch_generate),
             ("browser_manager", "🌐 浏览器管理", _make_browser_manager),
@@ -1146,6 +1168,7 @@ class MainWindow(QMainWindow):
             ("batch_reels", "🎞️ 批量Reels", _make_batch_reels),
             ("creative_atlas", "📚 创作图鉴", _make_creative_atlas),
             ("tutorials", "📖 使用教程", _make_tutorials),
+            ("skill_pack", "📦 技能包", _make_skill_pack),
         ]
         for tab_key, tab_title, factory_fn in lazy_defs:
             self._lazy_tab_factories[tab_key] = (tab_title, factory_fn)
@@ -1326,6 +1349,7 @@ class MainWindow(QMainWindow):
 
         _add_section_header("帮助与教程")
         _add_nav_btn(self._get_tab_slot_widget("tutorials"), "使用教程", "play_circle", tab_key="tutorials")
+        _add_nav_btn(self._get_tab_slot_widget("skill_pack"), "技能包", "package", tab_key="skill_pack")
 
         lay.addStretch(1)
         self._sync_sidebar_selection()
@@ -2781,6 +2805,148 @@ class MainWindow(QMainWindow):
         if hasattr(self, "main_tab_widget") and self.main_tab_widget.currentWidget() is not ws:
             self.main_tab_widget.setCurrentWidget(ws)
         ws.open_project_metadata_editor()
+
+    def sync_all_workspace_resegment_ranges(self, min_sec: int, max_sec: int, exclude_detail=None):
+        """Keeps inline re-segment spinboxes synchronized across all open workspace pages."""
+        for ws in (self.get_all_workspaces() if hasattr(self, "get_all_workspaces") else []):
+            d = getattr(ws, "detail_widget", None)
+            if d is not None and d is not exclude_detail and hasattr(d, "sync_resegment_spinboxes"):
+                try:
+                    d.sync_resegment_spinboxes(min_sec, max_sec)
+                except Exception:
+                    pass
+
+    def open_current_workspace_resegment_dialog(self):
+        """Opens a dialog to re-segment the active project or all checked projects with persisted [min_sec, max_sec]."""
+        ws = self.active_workspace
+        if not ws:
+            return
+        from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QSpinBox, QRadioButton, QPushButton, QMessageBox
+        from views.project_detail.segments_mixin import SegmentsTableMixin
+
+        cm = getattr(self, "config_manager", None)
+        cur_min = int(getattr(cm, "resegment_min_sec", 8) or 8) if cm else 8
+        cur_max = int(getattr(cm, "resegment_max_sec", 10) or 10) if cm else 10
+        if cur_min > cur_max:
+            cur_min, cur_max = cur_max, cur_min
+
+        checked_items = []
+        if getattr(ws, "list_projects", None) is not None:
+            for i in range(ws.list_projects.count()):
+                it = ws.list_projects.item(i)
+                if it and it.checkState() == Qt.CheckState.Checked and it.data(Qt.ItemDataRole.UserRole):
+                    checked_items.append((it.data(Qt.ItemDataRole.UserRole), it.text().replace("●", "").strip()))
+
+        has_current = bool(ws.detail_widget and ws.detail_widget.project_path)
+        if not has_current and not checked_items:
+            QMessageBox.information(self, "提示", "请先选中一个项目或勾选需要重新分段的任务。")
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("✂️ 重新分段（自定义秒数区间）")
+        dlg.setMinimumWidth(420)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+
+        hint = QLabel(
+            "按设定的目标秒数区间重新分段（不影响原「智能切分」）：\n"
+            "• /// 等强制分段标记始终优先保留，绝不跨界合并\n"
+            "• 最后一段凑不够时保持原样，不强凑、不拆短前段\n"
+            "• 修改后的秒数区间自动永久保存，下次无需重设"
+        )
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        range_row = QHBoxLayout()
+        range_row.addWidget(QLabel("目标时长区间:"))
+        spin_min = QSpinBox()
+        spin_min.setRange(3, 15)
+        spin_min.setValue(max(3, min(15, cur_min)))
+        spin_min.setSuffix(" 秒")
+        range_row.addWidget(spin_min)
+        range_row.addWidget(QLabel("至"))
+        spin_max = QSpinBox()
+        spin_max.setRange(3, 15)
+        spin_max.setValue(max(3, min(15, cur_max)))
+        spin_max.setSuffix(" 秒")
+        range_row.addWidget(spin_max)
+        range_row.addStretch()
+        lay.addLayout(range_row)
+
+        def _clamp_min():
+            if spin_min.value() > spin_max.value():
+                spin_max.setValue(spin_min.value())
+
+        def _clamp_max():
+            if spin_max.value() < spin_min.value():
+                spin_min.setValue(spin_max.value())
+
+        spin_min.valueChanged.connect(_clamp_min)
+        spin_max.valueChanged.connect(_clamp_max)
+
+        rad_cur = QRadioButton("仅重新分段当前打开的项目")
+        rad_cur.setEnabled(has_current)
+        rad_chk = QRadioButton(f"批量重新分段当前工作区已勾选项目（{len(checked_items)} 个）")
+        rad_chk.setEnabled(bool(checked_items))
+        if has_current:
+            rad_cur.setChecked(True)
+        else:
+            rad_chk.setChecked(True)
+        lay.addWidget(rad_cur)
+        lay.addWidget(rad_chk)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_ok = QPushButton("✂️ 开始重新分段")
+        btn_ok.setStyleSheet("background-color: #0891B2; color: white; font-weight: bold; padding: 6px 14px; border-radius: 4px;")
+        btn_ok.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_ok)
+        lay.addLayout(btn_row)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        rmin = int(spin_min.value())
+        rmax = int(spin_max.value())
+        if rmin > rmax:
+            rmin, rmax = rmax, rmin
+        if cm:
+            cm.resegment_min_sec = rmin
+            cm.resegment_max_sec = rmax
+            try:
+                cm.save()
+            except Exception:
+                pass
+        self.sync_all_workspace_resegment_ranges(rmin, rmax)
+
+        if rad_cur.isChecked() and has_current:
+            ws.detail_widget.resegment_current_project(rmin, rmax)
+            return
+
+        ok_cnt = 0
+        fail_msgs = []
+        cur_pp = str(ws.detail_widget.project_path) if (ws.detail_widget and ws.detail_widget.project_path) else ""
+        for p_path, p_lbl in checked_items:
+            if cur_pp and str(p_path) == cur_pp:
+                ok_one, err_or_msg = ws.detail_widget.resegment_current_project(rmin, rmax, silent=True)
+                if ok_one:
+                    ok_cnt += 1
+                else:
+                    fail_msgs.append(f"{p_lbl}: {err_or_msg}")
+            else:
+                ok_one, _cnt, err_one = SegmentsTableMixin.resegment_project_model(p_path, rmin, rmax, cm)
+                if ok_one:
+                    ok_cnt += 1
+                else:
+                    fail_msgs.append(f"{p_lbl}: {err_one}")
+        ws.reload_projects_list()
+        summary = f"已完成 {ok_cnt}/{len(checked_items)} 个项目的重新分段（目标 {rmin}~{rmax} 秒，已保存）。"
+        if fail_msgs:
+            summary += "\n\n跳过/失败:\n" + "\n".join(fail_msgs[:8])
+        QMessageBox.information(self, "批量重新分段完成", summary)
 
     def open_current_project_quick_review(self):
         """Jumps to Visual Review tab for the active workspace's current project."""

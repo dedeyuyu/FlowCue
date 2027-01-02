@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLayout,
     QLayoutItem,
+    QMenu,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -450,6 +451,7 @@ class _StoryReviewCard(QFrame):
     quick_approve = pyqtSignal(int)
     quick_edit = pyqtSignal(int)
     quick_rework = pyqtSignal(int)
+    quick_insert = pyqtSignal(int, str)  # (seg_index, "before" | "after")
     quick_color_menu = pyqtSignal(int, object)
     open_external = pyqtSignal(int)
 
@@ -460,6 +462,7 @@ class _StoryReviewCard(QFrame):
         *,
         has_video: bool,
         video_size: tuple[int, int] = (210, 372),
+        display_badge: str = "",
         parent=None,
     ):
         super().__init__(parent)
@@ -542,10 +545,20 @@ class _StoryReviewCard(QFrame):
         hdr.setContentsMargins(0, 0, 0, 0)
         hdr.setSpacing(6)
 
-        self.lbl_idx = QLabel(f"#{self.seg_index + 1:02d}")
+        self._is_r_new = bool(seg.get("is_r_new") or str(seg.get("name") or "").startswith("R-新增"))
+        badge_txt = str(display_badge or "").strip() or (f"#{self.seg_index + 1:02d}")
+        self._display_badge = badge_txt
+        self.lbl_idx = QLabel(badge_txt)
         self.lbl_idx.setStyleSheet(
-            "font-size: 12px; font-weight: bold; color: #FFFFFF; background: #334155; "
-            "border-radius: 5px; padding: 2px 7px; border: none;"
+            (
+                "font-size: 11px; font-weight: bold; color: #FFFFFF; background: #7C3AED; "
+                "border-radius: 5px; padding: 2px 7px; border: none;"
+            )
+            if self._is_r_new
+            else (
+                "font-size: 12px; font-weight: bold; color: #FFFFFF; background: #334155; "
+                "border-radius: 5px; padding: 2px 7px; border: none;"
+            )
         )
         hdr.addWidget(self.lbl_idx, 0)
 
@@ -633,6 +646,17 @@ class _StoryReviewCard(QFrame):
         self.btn_rework.clicked.connect(lambda: self.quick_rework.emit(self.seg_index))
         act_lay.addWidget(self.btn_rework)
 
+        self.btn_insert = QPushButton("➕ 插片段")
+        self.btn_insert.setFixedHeight(27)
+        self.btn_insert.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_insert.setToolTip("在此片段上方或下方插入新增片段（独立 R-新增 命名，不破坏原有片段编号与视频）")
+        self.btn_insert.setStyleSheet(
+            "QPushButton { background: #F3E8FF; color: #6D28D9; font-size: 11px; font-weight: bold; padding: 0 8px; border-radius: 5px; border: 1px solid #C4B5FD; }"
+            "QPushButton:hover { background: #7C3AED; color: white; }"
+        )
+        self.btn_insert.clicked.connect(self._show_insert_menu)
+        act_lay.addWidget(self.btn_insert)
+
         self.btn_color = QPushButton("🎨 标色")
         self.btn_color.setFixedHeight(27)
         self.btn_color.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -677,6 +701,16 @@ class _StoryReviewCard(QFrame):
 
         self.set_hover_play_state("")
         self._apply_card_frame_style()
+
+    def _show_insert_menu(self):
+        menu = QMenu(self)
+        act_before = menu.addAction("⬆️ 在此片段上方插入新增片段 (R-新增)")
+        act_after = menu.addAction("⬇️ 在此片段下方插入新增片段 (R-新增)")
+        chosen = menu.exec(self.btn_insert.mapToGlobal(QPoint(0, self.btn_insert.height())))
+        if chosen == act_before:
+            self.quick_insert.emit(self.seg_index, "before")
+        elif chosen == act_after:
+            self.quick_insert.emit(self.seg_index, "after")
 
     def _update_meta_label(self):
         parts: list[str] = []
@@ -833,7 +867,10 @@ class _StoryReviewCard(QFrame):
                 "background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1;"
             )
             self.lbl_idx.setStyleSheet(
-                "font-size: 12px; font-weight: bold; color: white; background: #334155; "
+                "font-size: 12px; font-weight: bold; color: white; background: #7C3AED; "
+                "border-radius: 5px; padding: 2px 7px; border: none;"
+                if self._is_r_new
+                else "font-size: 12px; font-weight: bold; color: white; background: #334155; "
                 "border-radius: 5px; padding: 2px 7px; border: none;"
             )
 

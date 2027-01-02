@@ -4405,21 +4405,38 @@
       }
     }
 
-    // 3. 确保切换到“添加动画”/“加入動畫”/“Animate”标签页（或第 2 个 Tab）
+    // 3. 确保切换到“添加动画”/“加入動畫”/“Animate”标签页（或第 2 个 Tab）并校验切换真正生效
     let animateTab = null;
     const animateRe = /(添加动画|加入動畫|新增動畫|加上動畫|動畫|动画|Animate|Add animation|Image)/i;
-    for (let w = 0; w < 8; w++) {
+    const findAnimateTab = () => {
       const tabs = Array.from(document.querySelectorAll('button.collapsiblePromptBoxTabButton[role="tab"], button.collapsiblePromptBoxTabButton, .collapsiblePromptBoxContainerWithTabs button[role="tab"]'));
-      animateTab = tabs.find(b => animateRe.test(b.textContent || "") || animateRe.test(b.getAttribute("aria-label") || "")) ||
-                   (tabs.length >= 2 ? tabs[1] : null);
+      return tabs.find(b => animateRe.test(b.textContent || "") || animateRe.test(b.getAttribute("aria-label") || "")) ||
+             (tabs.length >= 2 ? tabs[1] : null);
+    };
+    for (let w = 0; w < 12; w++) {
+      animateTab = findAnimateTab();
       if (animateTab) break;
       await delay(400);
     }
 
     if (animateTab && animateTab.getAttribute("aria-selected") !== "true") {
-      console.log("[Vids] 正在切换到 [添加动画 / 加入動畫 / Animate] 标签页...");
-      simulateClick(animateTab);
-      await delay(500);
+      for (let t = 0; t < 2; t++) {
+        console.log(`[Vids] 正在切换到 [添加动画 / 加入動畫 / Animate] 标签页 (尝试 ${t + 1}/2)...`);
+        simulateClick(animateTab);
+        let selected = false;
+        for (let w = 0; w < 6; w++) {
+          await delay(350);
+          animateTab = findAnimateTab() || animateTab;
+          if (animateTab.getAttribute("aria-selected") === "true") {
+            selected = true;
+            break;
+          }
+        }
+        if (selected) {
+          console.log("[Vids] ✅ 已确认切换到 [添加动画 / 加入動畫 / Animate] 标签页");
+          break;
+        }
+      }
     }
   }
 
@@ -4465,15 +4482,26 @@
       await delay(500);
     }
 
-    // 3. 保底检查：若仍有残留图片预览，点击“移除图片”/“移除圖片”/“Remove image”按钮
-    const removeImgBtn = document.querySelector(
+    // 3. 保底检查：确认上一任务的残留图片预览已被彻底移除（最多轮询 8 次，必要时再次点击移除按钮）
+    const findRemoveImgBtn = () => document.querySelector(
       'button.removeInputButtonButton, .removeInputButtonContainer button, ' +
       'button[aria-label="移除图片"], button[aria-label="移除圖片"], button[aria-label="移除圖像"], button[aria-label*="Remove" i]'
     );
+    let removeImgBtn = findRemoveImgBtn();
     if (removeImgBtn && removeImgBtn.offsetParent !== null) {
       console.log("[Vids] 点击 [移除图片] 按钮清理残留图片...");
       simulateClick(removeImgBtn);
-      await delay(400);
+      await delay(350);
+    }
+    for (let w = 0; w < 8; w++) {
+      const st = inspectVidsImageUploadState();
+      if (!st.hasElement) break;
+      removeImgBtn = findRemoveImgBtn();
+      if (removeImgBtn && removeImgBtn.offsetParent !== null) {
+        console.log("[Vids] 检测到上一任务图片仍未清空，再次点击 [移除图片]...");
+        simulateClick(removeImgBtn);
+      }
+      await delay(350);
     }
 
     // 4. 保底检查：若输入框仍有残留文字，清空输入框
@@ -4859,17 +4887,153 @@
     await ensureVidsPromptBoxExpanded();
   }
 
+  function isVidsElTrulyVisible(el) {
+    if (!el) return false;
+    try {
+      if (el.offsetParent === null) return false;
+      const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+      if (cs && (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0)) {
+        return false;
+      }
+      if (typeof el.getBoundingClientRect === "function") {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function getVidsActivePromptScope() {
+    return (
+      document.querySelector(
+        ".collapsiblePromptBoxContainerWithTabs, " +
+        ".appsDocsAiGenerativeaiVideoUiSidebarWizVideogencreationviewContainer, " +
+        ".appsDocsAiGenerativeaiVideoUiSidebarWizVideogensidebarSidebarContent"
+      ) || document
+    );
+  }
+
+  function inspectVidsImageUploadState() {
+    const scope = getVidsActivePromptScope();
+    const imgCandidates = Array.from(
+      scope.querySelectorAll("img.inputPreviewItemPreview, .inputPreviewItemPreviewContainer img, .videoGenCreationViewFileInputsContainerV2 img")
+    );
+    let img = null;
+    for (const cand of imgCandidates) {
+      if (!cand || cand.offsetParent === null) continue;
+      if (typeof cand.getBoundingClientRect === "function") {
+        const r = cand.getBoundingClientRect();
+        if (r.width < 16 || r.height < 16) continue;
+      }
+      img = cand;
+      break;
+    }
+
+    const fileBox = scope.querySelector(".videoGenCreationViewFileInputsContainerV2") || scope;
+    const itemContainer = img
+      ? (img.closest(".inputPreviewItemContainer, .inputPreviewItemPreviewContainer, .videoGenCreationViewFileInputsContainerV2") || fileBox)
+      : fileBox;
+
+    const src = img ? String(img.getAttribute("src") || img.src || "").trim() : "";
+    const decoded = !!(img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
+    let opacity = 1;
+    if (img && typeof getComputedStyle === "function") {
+      try {
+        const opVal = parseFloat(getComputedStyle(img).opacity);
+        if (Number.isFinite(opVal)) opacity = opVal;
+      } catch (_) {}
+    }
+
+    const loadingSel =
+      '[role="progressbar"], [aria-busy="true"], mat-spinner, mat-progress-spinner, mat-progress-bar, ' +
+      '[class*="spinner" i], [class*="progress" i], [class*="loading" i], [class*="uploading" i], ' +
+      '[class*="pending" i], [class*="shimmer" i]';
+    const errorSel =
+      '[class*="error" i], [class*="failed" i], .docs-icon-warning-24, ' +
+      '[aria-label*="失败"], [aria-label*="失敗"], [aria-label*="failed" i], ' +
+      '[aria-label*="retry" i], [aria-label*="重试"], [aria-label*="重試"]';
+    const removeSel =
+      'button.removeInputButtonButton, .removeInputButtonContainer button, ' +
+      'button[aria-label="移除图片"], button[aria-label="移除圖片"], button[aria-label="移除圖像"], button[aria-label*="Remove" i]';
+
+    const loading = Array.from(itemContainer.querySelectorAll(loadingSel)).some(isVidsElTrulyVisible);
+    const hasError = Array.from(itemContainer.querySelectorAll(errorSel)).some(isVidsElTrulyVisible);
+    const removeBtn = itemContainer.querySelector(removeSel) || scope.querySelector(removeSel);
+    const hasRemoveBtn = !!(
+      removeBtn &&
+      isVidsElTrulyVisible(removeBtn) &&
+      !removeBtn.disabled &&
+      removeBtn.getAttribute("aria-disabled") !== "true"
+    );
+
+    const hasElement = !!img;
+    const ready = hasElement && src.length > 10 && decoded && !loading && !hasError && opacity >= 0.75;
+    return {
+      hasElement,
+      srcLen: src.length,
+      decoded,
+      naturalWidth: img ? (Number(img.naturalWidth) || 0) : 0,
+      naturalHeight: img ? (Number(img.naturalHeight) || 0) : 0,
+      opacity,
+      loading,
+      hasError,
+      hasRemoveBtn,
+      ready,
+    };
+  }
+
   function hasVidsUploadedImagePreview() {
-    const img = document.querySelector("img.inputPreviewItemPreview, .inputPreviewItemPreviewContainer img");
-    if (!img || img.offsetParent === null) return false;
-    const src = img.getAttribute("src") || img.src || "";
-    return src.length > 10;
+    return inspectVidsImageUploadState().ready;
+  }
+
+  async function waitForVidsImageReady(imgName, { timeoutMs = 25000, stableTicks = 3, tickMs = 500 } = {}) {
+    const startAt = Date.now();
+    let stableCount = 0;
+    let lastLogAt = 0;
+    let lastState = inspectVidsImageUploadState();
+
+    while (Date.now() - startAt < timeoutMs) {
+      if (isStopRequested) return { ok: false, reason: "stopped", state: lastState };
+      lastState = inspectVidsImageUploadState();
+      if (lastState.hasError) {
+        return { ok: false, reason: "upload_error", state: lastState };
+      }
+      if (lastState.ready) {
+        stableCount++;
+        if (stableCount >= stableTicks) {
+          return { ok: true, reason: "ready", state: lastState };
+        }
+      } else {
+        stableCount = 0;
+        const now = Date.now();
+        if (now - lastLogAt >= 3000) {
+          lastLogAt = now;
+          const elapsedS = Math.round((now - startAt) / 1000);
+          console.log(
+            `[Vids] ⏳ 等待图片上传与加载完成 (${elapsedS}s): ${imgName} | ` +
+            `el=${lastState.hasElement} decoded=${lastState.decoded}(${lastState.naturalWidth}x${lastState.naturalHeight}) ` +
+            `loading=${lastState.loading} opacity=${lastState.opacity.toFixed(2)} removeBtn=${lastState.hasRemoveBtn}`
+          );
+        }
+      }
+      await delay(tickMs);
+    }
+
+    lastState = inspectVidsImageUploadState();
+    const reason = lastState.hasError
+      ? "upload_error"
+      : (lastState.loading
+          ? "upload_loading_timeout"
+          : (lastState.hasElement ? "image_not_decoded_timeout" : "no_preview_timeout"));
+    return { ok: false, reason, state: lastState };
   }
 
   function getVidsDropTargetPoint() {
     const candidates = [
-      document.querySelector(".promptTextAreaPromptRichTextInput"),
       document.querySelector(".videoGenCreationViewFileInputsContainerV2"),
+      document.querySelector(".promptTextAreaPromptRichTextInput"),
       document.querySelector(".collapsiblePromptBoxTabPanelContent"),
       document.querySelector(".collapsiblePromptBoxContainerWithTabs")
     ].filter(Boolean);
@@ -4884,6 +5048,32 @@
       }
     }
     return { x: Math.round(window.innerWidth - 200), y: Math.round(window.innerHeight - 220) };
+  }
+
+  async function getStableVidsDropTargetPoint() {
+    let pt1 = getVidsDropTargetPoint();
+    for (let i = 0; i < 4; i++) {
+      await delay(150);
+      const pt2 = getVidsDropTargetPoint();
+      if (Math.abs(pt1.x - pt2.x) <= 4 && Math.abs(pt1.y - pt2.y) <= 4) {
+        return pt2;
+      }
+      pt1 = pt2;
+    }
+    return pt1;
+  }
+
+  async function clearVidsBrokenImagePreview() {
+    const scope = getVidsActivePromptScope();
+    const removeSel =
+      'button.removeInputButtonButton, .removeInputButtonContainer button, ' +
+      'button[aria-label="移除图片"], button[aria-label="移除圖片"], button[aria-label="移除圖像"], button[aria-label*="Remove" i]';
+    const removeBtn = scope.querySelector(removeSel) || document.querySelector(removeSel);
+    if (removeBtn && isVidsElTrulyVisible(removeBtn)) {
+      console.log("[Vids] 清理未完成/失败的图片预览以便重新上传...");
+      simulateClick(removeBtn);
+      await delay(500);
+    }
   }
 
   async function uploadSingleImageToVids(task) {
@@ -4901,29 +5091,46 @@
     await dismissVidsSettingsPopover();
 
     // 策略 1：使用后台 Chrome Debugger 原生文件拖放 (Input.dispatchDragEvent) 把本地路径图片直接拖入 Vids 提示词框
+    // 强制 force: true，避免相邻任务复用同名图片时被 background.js 15 秒去重逻辑静默跳过！
     if (localPath && /^([a-zA-Z]:[\\/]|\/|\\\\)/.test(localPath)) {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt < 3; attempt++) {
         if (isStopRequested) return false;
-        const pt = getVidsDropTargetPoint();
-        console.log(`[Vids] 正在通过原生拖放上传本地图片 (尝试 ${attempt + 1}/2) @(${pt.x}, ${pt.y}): ${localPath}`);
+        if (attempt > 0) {
+          await clearVidsBrokenImagePreview();
+        }
+        const pt = await getStableVidsDropTargetPoint();
+        console.log(`[Vids] 正在通过原生拖放上传本地图片 (尝试 ${attempt + 1}/3) @(${pt.x}, ${pt.y}): ${localPath}`);
         setOverlayHiddenForUpload(true);
         await delay(150);
         let res = null;
         try {
-          res = await sendToExtension("nativeFileDrag", { paths: [localPath], x: pt.x, y: pt.y, force: attempt > 0 });
+          res = await sendToExtension("nativeFileDrag", { paths: [localPath], x: pt.x, y: pt.y, force: true });
         } finally {
           setOverlayHiddenForUpload(false);
         }
 
         if (res && res.ok !== false && !res.error) {
-          for (let w = 0; w < 18; w++) {
-            if (isStopRequested) return false;
+          if (res.dedup === true) {
+            console.warn(`[Vids] ⚠️ nativeFileDrag 返回 dedup=true，未实际拖放，准备重试 (${attempt + 1}/3)...`);
+            continue;
+          }
+          const readyRes = await waitForVidsImageReady(imgName, { timeoutMs: 25000, stableTicks: 3, tickMs: 500 });
+          if (readyRes.ok) {
+            const st = readyRes.state;
+            console.log(
+              `[Vids] ✅ 本地图片上传并加载就绪: ${imgName} (${st.naturalWidth}x${st.naturalHeight}, removeBtn=${st.hasRemoveBtn})`
+            );
             await delay(400);
-            if (hasVidsUploadedImagePreview()) {
-              console.log(`[Vids] ✅ 本地图片上传成功，已检测到预览缩略图: ${imgName}`);
-              await delay(600);
-              return true;
-            }
+            return true;
+          }
+          const st = readyRes.state || {};
+          console.warn(
+            `[Vids] ⚠️ 原生拖放后图片未就绪 (尝试 ${attempt + 1}/3, reason=${readyRes.reason}): ` +
+            `el=${st.hasElement} decoded=${st.decoded}(${st.naturalWidth}x${st.naturalHeight}) loading=${st.loading} error=${st.hasError} opacity=${st.opacity}`
+          );
+          if (readyRes.reason === "stopped") return false;
+          if (readyRes.reason === "upload_error" || readyRes.reason === "upload_loading_timeout") {
+            await clearVidsBrokenImagePreview();
           }
         } else {
           console.warn("[Vids] 原生文件拖放返回异常:", res?.error);
@@ -4934,6 +5141,7 @@
 
     // 策略 2：零 debugger 备用通道（通过任务内嵌 src / 桌面端 WebSocket / 后台 file:// 读取 File 后走文件控件或 Paste/Drop 注入）
     try {
+      await clearVidsBrokenImagePreview();
       let file = await loadLocalImageAsFile(localPath, imgName, imgSrc);
       if (!file && imgSrc && /^https?:\/\//i.test(imgSrc)) {
         const resp = await fetch(imgSrc);
@@ -4958,31 +5166,56 @@
             editor.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
           }
         }
-        for (let w = 0; w < 12; w++) {
+        const fbReady = await waitForVidsImageReady(imgName, { timeoutMs: 25000, stableTicks: 3, tickMs: 500 });
+        if (fbReady.ok) {
+          const st = fbReady.state;
+          console.log(
+            `[Vids] ✅ 备用通道图片上传并加载就绪: ${imgName} (${st.naturalWidth}x${st.naturalHeight}, removeBtn=${st.hasRemoveBtn})`
+          );
           await delay(400);
-          if (hasVidsUploadedImagePreview()) {
-            console.log("[Vids] ✅ 备用通道图片上传成功！");
-            await delay(500);
-            return true;
-          }
+          return true;
         }
+        const st = fbReady.state || {};
+        console.warn(
+          `[Vids] ⚠️ 备用通道图片仍未就绪 (reason=${fbReady.reason}): ` +
+          `el=${st.hasElement} decoded=${st.decoded}(${st.naturalWidth}x${st.naturalHeight}) loading=${st.loading} error=${st.hasError}`
+        );
       }
     } catch (e) {
       console.warn("[Vids] 备用通道注入图片失败:", e);
     }
 
-    return hasVidsUploadedImagePreview();
+    const finalSt = inspectVidsImageUploadState();
+    console.error(
+      `[Vids] ❌ 图片最终未能上传就绪: ${imgName} | ` +
+      `el=${finalSt.hasElement} decoded=${finalSt.decoded} loading=${finalSt.loading} error=${finalSt.hasError} opacity=${finalSt.opacity}`
+    );
+    return finalSt.ready;
   }
 
-  async function fillVidsPromptAndSubmit(finalPrompt) {
+  function makeVidsImageNotReadyError(message) {
+    const err = new Error(message);
+    err.code = "VIDS_IMAGE_NOT_READY";
+    return err;
+  }
+
+  async function fillVidsPromptAndSubmit(finalPrompt, opts = {}) {
+    const requireImage = !!(opts && opts.requireImage);
     finalPrompt = String(finalPrompt || "").replace(/\r\n?/g, "\n");
     await ensureVidsPromptBoxExpanded();
-    // 上传图片前确保生成设置选项面板已通过点击选项卡关闭，避免遮挡上传区域
+    // 提交前确保生成设置选项面板已通过点击选项卡关闭
     await dismissVidsSettingsPopover();
     const editor = document.querySelector("div.promptTextAreaPromptRichTextInputInternal[contenteditable='true']") ||
                    document.querySelector("[jsname='ZeIRi'][role='textbox']");
     if (!editor) {
       throw new Error("未找到 Google Vids 提示词输入框，请确认右侧 [AI 视频片段] 侧边栏已打开");
+    }
+
+    if (requireImage) {
+      const preImgSt = inspectVidsImageUploadState();
+      if (preImgSt.hasError || !preImgSt.hasElement) {
+        throw makeVidsImageNotReadyError("提交前检测到图片已消失或上传失败，已拦截无图生成");
+      }
     }
 
     editor.focus();
@@ -5042,9 +5275,22 @@
       ) || null;
     };
 
+    const maxBtnWaitTicks = requireImage ? 40 : 20;
+    const btnTickMs = requireImage ? 500 : 350;
     let genBtn = null;
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < maxBtnWaitTicks; i++) {
       if (isStopRequested) throw new Error("用户已停止任务");
+      if (requireImage) {
+        const imgSt = inspectVidsImageUploadState();
+        if (imgSt.hasError || !imgSt.hasElement) {
+          throw makeVidsImageNotReadyError("提交前检测到图片已消失或上传失败，已拦截无图生成");
+        }
+        if (imgSt.loading || !imgSt.ready) {
+          genBtn = null;
+          await delay(btnTickMs);
+          continue;
+        }
+      }
       genBtn = findGenBtn();
       if (genBtn && !genBtn.disabled && !genBtn.hasAttribute("disabled") && genBtn.getAttribute("aria-disabled") !== "true") {
         break;
@@ -5053,10 +5299,13 @@
         editor.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertText", data: finalPrompt }));
       }
       genBtn = null;
-      await delay(350);
+      await delay(btnTickMs);
     }
 
     if (!genBtn) {
+      if (requireImage) {
+        throw makeVidsImageNotReadyError("图片上传未完成或生成按钮仍不可用，已拦截无图生成");
+      }
       genBtn = findGenBtn();
       if (!genBtn) throw new Error("未找到 Google Vids [生成] 按钮");
       genBtn.removeAttribute("disabled");
@@ -5064,8 +5313,12 @@
       genBtn.setAttribute("aria-disabled", "false");
     }
 
+    if (requireImage && !inspectVidsImageUploadState().ready) {
+      throw makeVidsImageNotReadyError("点击生成前图片状态未就绪，已拦截无图生成");
+    }
+
     const touchTarget = genBtn.querySelector(".javascriptMaterialdesignGm3WizIconButtonFilled-icon-button__touch") || genBtn;
-    console.log("[Vids] 🚀 点击 [生成] 按钮提交当前任务...", { genBtn, touchTarget });
+    console.log("[Vids] 🚀 点击 [生成] 按钮提交当前任务...", { genBtn, touchTarget, requireImage });
     const rect = touchTarget.getBoundingClientRect();
     const cx = rect.width > 0 ? Math.round(rect.left + rect.width / 2) : 0;
     const cy = rect.height > 0 ? Math.round(rect.top + rect.height / 2) : 0;
@@ -5088,6 +5341,9 @@
     let stillBtn = findGenBtn();
     let stillExpanded = document.querySelector(".collapsiblePromptBoxContainerWithTabsExpanded");
     if (stillBtn && stillExpanded && !stillBtn.disabled && !stillBtn.hasAttribute("disabled") && stillBtn.getAttribute("aria-disabled") !== "true") {
+      if (requireImage && !inspectVidsImageUploadState().ready) {
+        throw makeVidsImageNotReadyError("补发点击前检测到图片状态未就绪，已拦截无图生成");
+      }
       console.log("[Vids] 🔁 检测到 touch 层点击后按钮仍未进入提交态，在 button 本体补发 click...");
       stillBtn.click();
       await delay(450);
@@ -5097,6 +5353,9 @@
     stillBtn = findGenBtn();
     stillExpanded = document.querySelector(".collapsiblePromptBoxContainerWithTabsExpanded");
     if (stillBtn && stillExpanded && !stillBtn.disabled && !stillBtn.hasAttribute("disabled") && stillBtn.getAttribute("aria-disabled") !== "true" && cx > 0 && cy > 0) {
+      if (requireImage && !inspectVidsImageUploadState().ready) {
+        throw makeVidsImageNotReadyError("原生点击前检测到图片状态未就绪，已拦截无图生成");
+      }
       console.log(`[Vids] 🖱️ 启用内核级硬件点击 (nativeClick) 提交 @(${cx}, ${cy})...`);
       try {
         await sendToExtension("nativeClick", { x: cx, y: cy });
@@ -5265,14 +5524,15 @@
         console.warn("[Vids] 同步生成设置提示:", settErr);
       }
 
-      // Step C: 上传当前任务的单张图片
-      if (task.image && (task.image.localImagePath || task.local_image_path || task.image.src)) {
-        updateLineStatus(rIdx, lIdx, "pending", `正在上传图片: ${task.image.displayName || ""}...`);
+      // Step C: 上传当前任务的单张图片（强制校验解码完成且无加载指示器/错误状态）
+      const taskNeedsImage = !!(task.image && (task.image.localImagePath || task.local_image_path || task.image.src));
+      if (taskNeedsImage) {
+        updateLineStatus(rIdx, lIdx, "pending", `正在上传并等待图片加载: ${task.image.displayName || ""}...`);
         showToast(`📤 [Vids ${rIdx + 1}/${state.tasks.length}] 正在上传图片: ${task.image.displayName || ""}`, 3500);
         const upOk = await uploadSingleImageToVids(task);
         if (!upOk) {
-          updateLineStatus(rIdx, lIdx, "failed", "图片上传到 Vids 失败或超时，未检测到图片预览");
-          showToast(`❌ [Vids ${rIdx + 1}/${state.tasks.length}] 图片上传失败，跳过本项`, 5000);
+          updateLineStatus(rIdx, lIdx, "failed", "图片上传到 Vids 失败或加载超时，已拦截无图生成");
+          showToast(`❌ [Vids ${rIdx + 1}/${state.tasks.length}] 图片未加载成功，已跳过本项（不发送无图文字）`, 5000);
           continue;
         }
       }
@@ -5323,12 +5583,30 @@
 
       try {
         updateLineStatus(rIdx, lIdx, "generating", "正在填入提示词并点击生成...");
-        await fillVidsPromptAndSubmit(finalPrompt);
+        try {
+          await fillVidsPromptAndSubmit(finalPrompt, { requireImage: taskNeedsImage });
+        } catch (firstErr) {
+          if (taskNeedsImage && firstErr && firstErr.code === "VIDS_IMAGE_NOT_READY") {
+            console.warn(`[Vids] 🔁 ${firstErr.message}，自动清空并重新上传图片重试 1 次...`);
+            updateLineStatus(rIdx, lIdx, "pending", "图片未就绪，正在清空并重新上传重试...");
+            await expandAndClearVidsPromptBox();
+            const retryUpOk = await uploadSingleImageToVids(task);
+            if (!retryUpOk) {
+              throw makeVidsImageNotReadyError("图片未加载成功，已拦截无图提交，绝不空跑");
+            }
+            await fillVidsPromptAndSubmit(finalPrompt, { requireImage: true });
+          } else {
+            throw firstErr;
+          }
+        }
         updateLineStatus(rIdx, lIdx, "generating", "已提交到 Google Vids，等待视频生成完成...");
         showToast(`🚀 [Vids ${rIdx + 1}/${state.tasks.length}] 已提交生成，正在等待视频渲染完成...`, 4000);
       } catch (subErr) {
         console.error("[Vids] 提交任务失败:", subErr);
-        updateLineStatus(rIdx, lIdx, "failed", `提交失败: ${subErr.message}`);
+        const failMsg = (subErr && subErr.code === "VIDS_IMAGE_NOT_READY")
+          ? "图片未加载成功，已拦截无图提交，绝不空跑"
+          : `提交失败: ${subErr.message}`;
+        updateLineStatus(rIdx, lIdx, "failed", failMsg);
         continue;
       }
 

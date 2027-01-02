@@ -41,8 +41,14 @@ DEFAULT_DOLA_URL = "https://www.dola.com/chat/"
 DEFAULT_MUSE_URL = "https://muse.ai/thread/new"
 DEFAULT_DOLA_COOLDOWN_DAYS = 7
 DEFAULT_MUSE_COOLDOWN_HOURS = 24
+DEFAULT_GEMINI_COOLDOWN_HOURS = 24
 DEFAULT_VIDS_NORMAL_MONTHLY_LIMIT = 25
 DEFAULT_VIDS_PRO_MONTHLY_LIMIT = 150
+
+
+def normalize_muse_name(name: str) -> str:
+    """规范化 Muse 唯一名称：去除首尾空白并折叠连续空格。"""
+    return re.sub(r"\s+", " ", str(name or "").strip())
 
 DEFAULT_GROUP_COLORS = {
     "默认分组": "#64748B",
@@ -53,6 +59,7 @@ DEFAULT_GROUP_COLORS = {
     "Dola分组": "#0EA5E9",
     "PixVerse分组": "#EC4899",
     "Muse分组": "#4F46E5",
+    "Gemini分组": "#0891B2",
     "RunningHub分组": "#7C3AED",
     "ChatGPT分组": "#10A37F",
     "Colab算力分组": "#F59E0B",
@@ -472,6 +479,7 @@ class BrowserManagerModel:
             "Dola分组",
             "PixVerse分组",
             "Muse分组",
+            "Gemini分组",
             "RunningHub分组",
             "ChatGPT分组",
         ]
@@ -484,6 +492,7 @@ class BrowserManagerModel:
         self.daily_pixverse_status: dict[str, dict[str, dict]] = {}
         self.dola_cooldown_map: dict[str, dict] = {}
         self.muse_cooldown_map: dict[str, dict] = {}
+        self.gemini_cooldown_map: dict[str, dict] = {}
         self.vids_monthly_map: dict[str, dict] = {}
         self.daily_gpt_quota: dict[str, dict[str, dict]] = {}
         self.defaults: dict = {
@@ -492,6 +501,7 @@ class BrowserManagerModel:
             "runninghub_url": DEFAULT_RUNNINGHUB_URL,
             "gpt_url": DEFAULT_GPT_URL,
             "gemini_url": DEFAULT_GEMINI_URL,
+            "gemini_cooldown_hours": DEFAULT_GEMINI_COOLDOWN_HOURS,
             "pixverse_url": DEFAULT_PIXVERSE_URL,
             "dola_url": DEFAULT_DOLA_URL,
             "muse_url": DEFAULT_MUSE_URL,
@@ -506,12 +516,14 @@ class BrowserManagerModel:
             "last_custom_url": "",
             "builtin_groups_vids_dola_px_migrated": True,
             "builtin_groups_muse_migrated": True,
+            "builtin_groups_gemini_migrated": True,
         }
         self._idx_by_id: dict[str, dict] = {}
         self._idx_by_iid: dict[str, dict] = {}
         self._idx_by_email: dict[str, list[dict]] = {}
         self._idx_by_ud: dict[str, list[dict]] = {}
         self._idx_by_ud_pdir: dict[tuple[str, str], list[dict]] = {}
+        self._idx_by_muse_name: dict[str, dict] = {}
         self._idx_profile_count: int = -1
         self._save_lock = threading.RLock()
         self._batch_depth: int = 0
@@ -581,6 +593,7 @@ class BrowserManagerModel:
         by_email: dict[str, list[dict]] = {}
         by_ud: dict[str, list[dict]] = {}
         by_ud_pdir: dict[tuple[str, str], list[dict]] = {}
+        by_muse_name: dict[str, dict] = {}
         for p in self.profiles:
             pid = p.get("id")
             if pid:
@@ -591,6 +604,9 @@ class BrowserManagerModel:
             em = str(p.get("email") or "").strip().lower()
             if em:
                 by_email.setdefault(em, []).append(p)
+            mn = normalize_muse_name(p.get("muse_name") or "").lower()
+            if mn and mn not in by_muse_name:
+                by_muse_name[mn] = p
             ud = _norm_path_key(p.get("user_data_dir", ""))
             pdir = str(p.get("profile_dir") or "").lower()
             if ud:
@@ -602,6 +618,7 @@ class BrowserManagerModel:
         self._idx_by_email = by_email
         self._idx_by_ud = by_ud
         self._idx_by_ud_pdir = by_ud_pdir
+        self._idx_by_muse_name = by_muse_name
         self._idx_profile_count = len(self.profiles)
 
     def _ensure_indexes(self) -> None:
@@ -661,6 +678,17 @@ class BrowserManagerModel:
                     anchor = 1 if "默认分组" in self.groups else 0
                 self.groups.insert(anchor, "Muse分组")
             migrated_builtin_groups = True
+        if not loaded_defaults.get("builtin_groups_gemini_migrated"):
+            if "Gemini分组" not in self.groups:
+                anchor = None
+                for ref_g in ("Muse分组", "PixVerse分组", "Dola分组", "Vids分组", "Flow Ultra分组", "Flow分组"):
+                    if ref_g in self.groups:
+                        anchor = self.groups.index(ref_g) + 1
+                        break
+                if anchor is None:
+                    anchor = 1 if "默认分组" in self.groups else 0
+                self.groups.insert(anchor, "Gemini分组")
+            migrated_builtin_groups = True
         self.group_colors = dict(DEFAULT_GROUP_COLORS)
         if isinstance(data.get("group_colors"), dict):
             for gk, gv in data["group_colors"].items():
@@ -673,6 +701,7 @@ class BrowserManagerModel:
             self.defaults.update(loaded_defaults)
         self.defaults["builtin_groups_vids_dola_px_migrated"] = True
         self.defaults["builtin_groups_muse_migrated"] = True
+        self.defaults["builtin_groups_gemini_migrated"] = True
         if not str(self.defaults.get("vids_url") or "").strip():
             self.defaults["vids_url"] = DEFAULT_VIDS_URL
             migrated_builtin_groups = True
@@ -685,6 +714,8 @@ class BrowserManagerModel:
         if not str(self.defaults.get("gemini_url") or "").strip():
             self.defaults["gemini_url"] = DEFAULT_GEMINI_URL
             migrated_builtin_groups = True
+        if not self.defaults.get("gemini_cooldown_hours"):
+            self.defaults["gemini_cooldown_hours"] = DEFAULT_GEMINI_COOLDOWN_HOURS
         if not str(self.defaults.get("pixverse_url") or "").strip():
             self.defaults["pixverse_url"] = DEFAULT_PIXVERSE_URL
         if not str(self.defaults.get("dola_url") or "").strip():
@@ -707,6 +738,8 @@ class BrowserManagerModel:
             self.dola_cooldown_map = dict(data["dola_cooldown_map"])
         if isinstance(data.get("muse_cooldown_map"), dict):
             self.muse_cooldown_map = dict(data["muse_cooldown_map"])
+        if isinstance(data.get("gemini_cooldown_map"), dict):
+            self.gemini_cooldown_map = dict(data["gemini_cooldown_map"])
         if isinstance(data.get("vids_monthly_map"), dict):
             self.vids_monthly_map = dict(data["vids_monthly_map"])
         if isinstance(data.get("daily_gpt_quota"), dict):
@@ -837,6 +870,7 @@ class BrowserManagerModel:
                 "daily_pixverse_status": self.daily_pixverse_status,
                 "dola_cooldown_map": self.dola_cooldown_map,
                 "muse_cooldown_map": self.muse_cooldown_map,
+                "gemini_cooldown_map": self.gemini_cooldown_map,
                 "vids_monthly_map": self.vids_monthly_map,
                 "daily_gpt_quota": self.daily_gpt_quota,
                 "defaults": self.defaults,
@@ -870,6 +904,8 @@ class BrowserManagerModel:
             return "#EC4899"
         if "muse" in low:
             return "#4F46E5"
+        if "gemini" in low:
+            return "#0891B2"
         if "rh" in low or "runninghub" in low:
             return "#7C3AED"
         if "gpt" in low or "chatgpt" in low:
@@ -928,6 +964,7 @@ class BrowserManagerModel:
             "pixverse_url": str(raw.get("pixverse_url") or "").strip(),
             "dola_url": str(raw.get("dola_url") or "").strip(),
             "muse_url": str(raw.get("muse_url") or "").strip(),
+            "muse_name": normalize_muse_name(raw.get("muse_name") or ""),
             "instance_id": str(raw.get("instance_id") or "").strip(),
             "enabled": bool(raw.get("enabled", True)),
             "last_used_at": str(raw.get("last_used_at") or "").strip(),
@@ -967,6 +1004,14 @@ class BrowserManagerModel:
             "muse_not_logged_in_at": str(raw.get("muse_not_logged_in_at") or "").strip(),
             "muse_not_logged_in_reason": str(raw.get("muse_not_logged_in_reason") or "").strip(),
             "muse_last_block_reason": str(raw.get("muse_last_block_reason") or "").strip(),
+            "gemini_last_used_at": str(raw.get("gemini_last_used_at") or "").strip(),
+            "gemini_cooldown_until": float(raw.get("gemini_cooldown_until") or 0.0),
+            "gemini_cooldown_hours": max(1, int(raw.get("gemini_cooldown_hours") or DEFAULT_GEMINI_COOLDOWN_HOURS)),
+            "gemini_cooldown_reason": str(raw.get("gemini_cooldown_reason") or "").strip(),
+            "gemini_not_logged_in": bool(raw.get("gemini_not_logged_in", False)),
+            "gemini_not_logged_in_at": str(raw.get("gemini_not_logged_in_at") or "").strip(),
+            "gemini_not_logged_in_reason": str(raw.get("gemini_not_logged_in_reason") or "").strip(),
+            "gemini_last_block_reason": str(raw.get("gemini_last_block_reason") or "").strip(),
             "vids_tier": (
                 "pro" if str(raw.get("vids_tier") or "").strip().lower() == "pro"
                 else ("normal" if str(raw.get("vids_tier") or "").strip().lower() == "normal" else "")
@@ -1501,6 +1546,15 @@ class BrowserManagerModel:
             prof["dola_url"] = strip_launch_profile_tag(str(prof.get("dola_url") or "").strip())
         if "muse_url" in fields:
             prof["muse_url"] = strip_launch_profile_tag(str(prof.get("muse_url") or "").strip())
+        if "muse_name" in fields:
+            clean_mn = normalize_muse_name(fields.get("muse_name") or "")
+            if clean_mn:
+                dup = self.find_duplicate_muse_name(clean_mn, exclude_profile_id=str(prof.get("id") or ""))
+                if dup is not None:
+                    dup_lbl = dup.get("remark") or dup.get("display_name") or dup.get("profile_dir") or dup.get("id")
+                    raise ValueError(f"Muse 名称「{clean_mn}」已被分身「{dup_lbl}」占用，请使用唯一名称。")
+            prof["muse_name"] = clean_mn
+            self._rebuild_indexes()
         for g in self.get_profile_groups(prof):
             if g not in self.groups:
                 self.groups.append(g)
@@ -2823,6 +2877,28 @@ class BrowserManagerModel:
         recovered.sort(key=lambda item: item[0])
         return (fresh + [item[1] for item in recovered]), skipped
 
+    def filter_and_order_gemini_profiles_for_wave(
+        self,
+        profiles: list[dict],
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[list[dict], list[dict]]:
+        """Gemini 视频波次过滤与排序：跳过冷却中与未登录账号，优先从未用过或最早恢复的可用分身。"""
+        now_epoch = float(now_ts if now_ts is not None else time.time())
+        fresh: list[dict] = []
+        recovered: list[tuple[str, dict]] = []
+        skipped: list[dict] = []
+        for p in profiles or []:
+            st, _rem, last_used = self.get_gemini_status(p, now_ts=now_epoch)
+            if st in ("cooldown", "not_logged_in"):
+                skipped.append(p)
+            elif last_used:
+                recovered.append((last_used, p))
+            else:
+                fresh.append(p)
+        recovered.sort(key=lambda item: item[0])
+        return (fresh + [item[1] for item in recovered]), skipped
+
     # ──────────────────────────────── Muse 视频额度冷却账本（默认 24 小时，可配置、可右键秒清）
     @staticmethod
     def format_muse_cooldown_short(remaining_sec: float) -> str:
@@ -3043,11 +3119,304 @@ class BrowserManagerModel:
                 return "cooldown", until_ts - now_epoch, str(rec.get("used_at") or "")
         return "available", 0.0, ""
 
+    def find_duplicate_muse_name(self, name: str, *, exclude_profile_id: str = "") -> dict | None:
+        """检查 Muse 唯一名称是否已被其他分身占用（不区分大小写）。"""
+        clean = normalize_muse_name(name).lower()
+        if not clean:
+            return None
+        excl = str(exclude_profile_id or "").strip()
+        for p in self.profiles:
+            if excl and str(p.get("id") or "") == excl:
+                continue
+            if normalize_muse_name(p.get("muse_name") or "").lower() == clean:
+                return p
+        return None
+
+    def get_profile_by_muse_name(self, name: str) -> dict | None:
+        """按 Muse 唯一名称（忽略大小写与首尾空白）精确查找分身配置。"""
+        clean = normalize_muse_name(name).lower()
+        if not clean:
+            return None
+        self._ensure_indexes()
+        hit = self._idx_by_muse_name.get(clean)
+        if hit is not None and normalize_muse_name(hit.get("muse_name") or "").lower() == clean:
+            return hit
+        for p in self.profiles:
+            if normalize_muse_name(p.get("muse_name") or "").lower() == clean:
+                self._rebuild_indexes()
+                return p
+        return None
+
+    def set_profile_muse_name(self, profile_id: str, muse_name: str, *, save: bool = True) -> tuple[bool, str]:
+        """为指定分身绑定全局唯一的 Muse 名称（传空串可清除）。"""
+        prof = self.get_profile(profile_id)
+        if prof is None:
+            return False, "未找到对应的浏览器分身。"
+        clean = normalize_muse_name(muse_name)
+        if clean:
+            dup = self.find_duplicate_muse_name(clean, exclude_profile_id=str(profile_id))
+            if dup is not None:
+                dup_lbl = dup.get("remark") or dup.get("display_name") or dup.get("profile_dir") or dup.get("id")
+                return False, f"Muse 名称「{clean}」已被分身「{dup_lbl}」占用，请使用唯一名称。"
+        prof["muse_name"] = clean
+        self._rebuild_indexes()
+        if save:
+            self.save()
+        return True, clean
+
+    def mark_muse_cooldown_by_name(
+        self,
+        muse_name: str,
+        *,
+        until_ts: float = 0.0,
+        hours: int | None = None,
+        reason: str = "",
+    ) -> bool:
+        """按唯一 Muse 名称反向同步冷却状态（表格回执「失败-无额度」时调用）。"""
+        prof = self.get_profile_by_muse_name(muse_name)
+        if prof is None:
+            return False
+        self.mark_muse_cooldown(
+            str(prof.get("id") or "") or prof,
+            until_ts=float(until_ts or 0.0),
+            hours=hours,
+            reason=str(reason or "Muse 表格回执：额度已用完").strip(),
+        )
+        return True
+
+    def clear_muse_cooldown_by_name(self, muse_name: str) -> bool:
+        """按唯一 Muse 名称清除冷却标记（表格回执「已完成」时调用）。"""
+        prof = self.get_profile_by_muse_name(muse_name)
+        if prof is None:
+            return False
+        return bool(self.clear_muse_cooldown([str(prof.get("id") or "")]))
+
     def is_muse_cooling(self, profile_or_client: dict | str, *, now_ts: float | None = None) -> bool:
         return self.get_muse_status(profile_or_client, now_ts=now_ts)[0] == "cooldown"
 
     def is_muse_available(self, profile_or_client: dict | str, *, now_ts: float | None = None) -> bool:
         return self.get_muse_status(profile_or_client, now_ts=now_ts)[0] == "available"
+
+    # ──────────────────────────────── Gemini 视频额度冷却账本（默认 24 小时，可配置、可右键秒清）
+    @staticmethod
+    def format_gemini_cooldown_short(remaining_sec: float) -> str:
+        rem = max(0.0, float(remaining_sec or 0.0))
+        if rem <= 0:
+            return "可用"
+        days = int(rem // 86400)
+        hours = int((rem % 86400) // 3600)
+        if days >= 1:
+            return f"冷却{days}天{hours}h" if hours > 0 else f"冷却{days}天"
+        if hours >= 1:
+            mins = int((rem % 3600) // 60)
+            return f"冷却{hours}h{mins}m" if mins > 0 else f"冷却{hours}h"
+        mins = max(1, int(rem // 60))
+        return f"冷却{mins}m"
+
+    def get_default_gemini_cooldown_hours(self) -> int:
+        try:
+            return max(1, min(168, int(self.defaults.get("gemini_cooldown_hours") or DEFAULT_GEMINI_COOLDOWN_HOURS)))
+        except (TypeError, ValueError):
+            return DEFAULT_GEMINI_COOLDOWN_HOURS
+
+    def set_default_gemini_cooldown_hours(self, hours: int) -> int:
+        val = max(1, min(168, int(hours or DEFAULT_GEMINI_COOLDOWN_HOURS)))
+        if self.defaults.get("gemini_cooldown_hours") != val:
+            self.defaults["gemini_cooldown_hours"] = val
+            self.save()
+        return val
+
+    def mark_gemini_cooldown(
+        self,
+        profile_or_client: dict | str,
+        *,
+        until_ts: float = 0.0,
+        hours: int | None = None,
+        reason: str = "",
+        now_ts: float | None = None,
+        now_str: str | None = None,
+    ) -> float:
+        """当 Gemini 真实耗尽视频额度时写入冷却期（支持指定恢复时间戳或默认 24h，审核拦截严禁调用）。"""
+        ts_epoch = float(now_ts if now_ts is not None else time.time())
+        ts_label = str(now_str or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts_epoch))).strip()
+        cd_hours = max(1, min(168, int(hours if hours is not None else self.get_default_gemini_cooldown_hours())))
+        raw_until = float(until_ts or 0.0)
+        if raw_until > 1e12:
+            raw_until = raw_until / 1000.0
+        target_until = raw_until if raw_until > ts_epoch + 60.0 else (ts_epoch + float(cd_hours) * 3600.0)
+        reason_str = str(reason or "Gemini 视频额度已用完").strip()
+        prof = self._resolve_profile_for_tracking(profile_or_client)
+        keys = list(self._extract_tracking_keys(profile_or_client))
+        if prof is not None:
+            for k in self._extract_tracking_keys(prof):
+                if k not in keys:
+                    keys.append(k)
+            prof["gemini_last_used_at"] = ts_label
+            prof["gemini_cooldown_until"] = target_until
+            prof["gemini_cooldown_hours"] = cd_hours
+            prof["gemini_cooldown_reason"] = reason_str
+            prof["gemini_not_logged_in"] = False
+            prof["gemini_not_logged_in_at"] = ""
+            prof["gemini_not_logged_in_reason"] = ""
+            prof["gemini_last_block_reason"] = ""
+        for k in keys:
+            self.gemini_cooldown_map[k] = {
+                "used_at": ts_label,
+                "until": target_until,
+                "cooldown_hours": cd_hours,
+                "reason": reason_str,
+                "profile_id": str(prof.get("id") or "") if prof is not None else "",
+            }
+        self.save()
+        return target_until
+
+    def record_gemini_moderation_blocked(
+        self,
+        profile_or_client: dict | str,
+        *,
+        reason: str = "",
+    ) -> bool:
+        """记录 Gemini 触发内容审核拦截，严禁写入账号冷却期。"""
+        prof = self._resolve_profile_for_tracking(profile_or_client)
+        reason_str = str(reason or "Gemini 内容审核拦截（未冷却账号）").strip()
+        if prof is not None:
+            prof["gemini_last_block_reason"] = reason_str
+            self.save()
+        return True
+
+    def record_gemini_not_logged_in(
+        self,
+        profile_or_client: dict | str,
+        *,
+        reason: str = "",
+        now_str: str | None = None,
+    ) -> bool:
+        ts = str(now_str or self._now_str()).strip()
+        reason_str = str(reason or "Gemini 页面未登录").strip()
+        prof = self._resolve_profile_for_tracking(profile_or_client)
+        keys = list(self._extract_tracking_keys(profile_or_client))
+        if prof is not None:
+            for k in self._extract_tracking_keys(prof):
+                if k not in keys:
+                    keys.append(k)
+            prof["gemini_not_logged_in"] = True
+            prof["gemini_not_logged_in_at"] = ts
+            prof["gemini_not_logged_in_reason"] = reason_str
+        for k in keys:
+            prev = dict(self.gemini_cooldown_map.get(k) or {}) if isinstance(self.gemini_cooldown_map.get(k), dict) else {}
+            prev["not_logged_in"] = True
+            prev["not_logged_in_at"] = ts
+            prev["not_logged_in_reason"] = reason_str
+            if prof is not None and prof.get("id"):
+                prev["profile_id"] = str(prof.get("id"))
+            self.gemini_cooldown_map[k] = prev
+        self.save()
+        return True
+
+    def clear_gemini_not_logged_in(self, profile_or_client: dict | str) -> bool:
+        prof = self._resolve_profile_for_tracking(profile_or_client)
+        keys = list(self._extract_tracking_keys(profile_or_client))
+        if prof is not None:
+            for k in self._extract_tracking_keys(prof):
+                if k not in keys:
+                    keys.append(k)
+        changed = False
+        if prof is not None and prof.get("gemini_not_logged_in"):
+            prof["gemini_not_logged_in"] = False
+            prof["gemini_not_logged_in_at"] = ""
+            prof["gemini_not_logged_in_reason"] = ""
+            changed = True
+        for k in keys:
+            rec = self.gemini_cooldown_map.get(k)
+            if isinstance(rec, dict) and rec.get("not_logged_in"):
+                rec["not_logged_in"] = False
+                rec.pop("not_logged_in_at", None)
+                rec.pop("not_logged_in_reason", None)
+                changed = True
+        if changed:
+            self.save()
+        return changed
+
+    def clear_gemini_cooldown(self, profile_ids: list[str] | dict | str | None = None) -> int:
+        if isinstance(profile_ids, dict):
+            pid_one = str(profile_ids.get("id") or profile_ids.get("profile_id") or "").strip()
+            id_set = {pid_one} if pid_one else set()
+        elif isinstance(profile_ids, str):
+            id_set = {profile_ids.strip()} if profile_ids.strip() else set()
+        elif profile_ids is not None:
+            id_set = {str(x).strip() for x in profile_ids if str(x).strip()}
+        else:
+            id_set = None
+        changed = 0
+        target_keys: set[str] = set()
+        for p in self.profiles:
+            if id_set is not None and p.get("id") not in id_set:
+                continue
+            target_keys.update(self._extract_tracking_keys(p))
+            if (
+                float(p.get("gemini_cooldown_until") or 0.0) > 0.0
+                or p.get("gemini_last_used_at")
+                or p.get("gemini_not_logged_in")
+                or p.get("gemini_cooldown_reason")
+                or p.get("gemini_last_block_reason")
+            ):
+                p["gemini_last_used_at"] = ""
+                p["gemini_cooldown_until"] = 0.0
+                p["gemini_cooldown_reason"] = ""
+                p["gemini_not_logged_in"] = False
+                p["gemini_not_logged_in_at"] = ""
+                p["gemini_not_logged_in_reason"] = ""
+                p["gemini_last_block_reason"] = ""
+                changed += 1
+        if id_set is None:
+            if self.gemini_cooldown_map:
+                self.gemini_cooldown_map.clear()
+                changed += 1
+        else:
+            for k in list(self.gemini_cooldown_map.keys()):
+                rec = self.gemini_cooldown_map.get(k)
+                rec_pid = str(rec.get("profile_id") or "").strip() if isinstance(rec, dict) else ""
+                if k in target_keys or (rec_pid and rec_pid in id_set):
+                    del self.gemini_cooldown_map[k]
+                    changed += 1
+        if changed:
+            self.save()
+        return changed
+
+    def get_gemini_status(
+        self,
+        profile_or_client: dict | str,
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[str, float, str]:
+        """返回 Gemini 视频状态: ('not_logged_in' | 'cooldown' | 'available', remaining_seconds, last_used_at)。"""
+        now_epoch = float(now_ts if now_ts is not None else time.time())
+        prof = self._resolve_profile_for_tracking(profile_or_client)
+        if prof is not None:
+            if prof.get("gemini_not_logged_in"):
+                return "not_logged_in", 0.0, str(prof.get("gemini_not_logged_in_at") or "")
+            until_ts = float(prof.get("gemini_cooldown_until") or 0.0)
+            last_used = str(prof.get("gemini_last_used_at") or "")
+            if until_ts > now_epoch:
+                return "cooldown", until_ts - now_epoch, last_used
+            return "available", 0.0, last_used
+        keys = list(self._extract_tracking_keys(profile_or_client))
+        for k in keys:
+            rec = self.gemini_cooldown_map.get(k)
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("not_logged_in"):
+                return "not_logged_in", 0.0, str(rec.get("not_logged_in_at") or "")
+            until_ts = float(rec.get("until") or 0.0)
+            if until_ts > now_epoch:
+                return "cooldown", until_ts - now_epoch, str(rec.get("used_at") or "")
+        return "available", 0.0, ""
+
+    def is_gemini_cooling(self, profile_or_client: dict | str, *, now_ts: float | None = None) -> bool:
+        return self.get_gemini_status(profile_or_client, now_ts=now_ts)[0] == "cooldown"
+
+    def is_gemini_available(self, profile_or_client: dict | str, *, now_ts: float | None = None) -> bool:
+        return self.get_gemini_status(profile_or_client, now_ts=now_ts)[0] == "available"
 
     # ──────────────────────────────── Google Vids 月度额度追踪（普通 25/月 · Pro 150/月 · 月末自动解锁）
     @staticmethod
@@ -3279,6 +3648,28 @@ class BrowserManagerModel:
         skipped: list[dict] = []
         for p in profiles or []:
             st, _rem, last_used = self.get_muse_status(p, now_ts=now_epoch)
+            if st in ("cooldown", "not_logged_in"):
+                skipped.append(p)
+            elif last_used:
+                recovered.append((last_used, p))
+            else:
+                fresh.append(p)
+        recovered.sort(key=lambda item: item[0])
+        return (fresh + [item[1] for item in recovered]), skipped
+
+    def filter_and_order_gemini_profiles_for_wave(
+        self,
+        profiles: list[dict],
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[list[dict], list[dict]]:
+        """Gemini 视频波次过滤与排序：跳过冷却中与未登录账号，优先从未用过或最早恢复的可用分身。"""
+        now_epoch = float(now_ts if now_ts is not None else time.time())
+        fresh: list[dict] = []
+        recovered: list[tuple[str, dict]] = []
+        skipped: list[dict] = []
+        for p in profiles or []:
+            st, _rem, last_used = self.get_gemini_status(p, now_ts=now_epoch)
             if st in ("cooldown", "not_logged_in"):
                 skipped.append(p)
             elif last_used:
@@ -3729,6 +4120,11 @@ class BrowserManagerModel:
             (prof_obj.get("muse_not_logged_in_reason") or prof_obj.get("muse_cooldown_reason") or "")
             if isinstance(prof_obj, dict) else ""
         )
+        gm_st, gm_rem, gm_last = self.get_gemini_status(profile_or_client)
+        gm_reason = str(
+            (prof_obj.get("gemini_not_logged_in_reason") or prof_obj.get("gemini_cooldown_reason") or "")
+            if isinstance(prof_obj, dict) else ""
+        )
         vs_st, vs_rem, vs_at, vs_lim = self.get_vids_status(profile_or_client)
         vs_is_pro = self.is_vids_pro(profile_or_client)
         vs_reason = str(prof_obj.get("vids_exhausted_reason") or "") if isinstance(prof_obj, dict) else ""
@@ -3744,6 +4140,7 @@ class BrowserManagerModel:
             "pixverse": {"state": px_st, "points": px_pts, "updated_at": px_ts, "reason": px_reason},
             "dola": {"state": dl_st, "remaining_sec": dl_rem, "last_used_at": dl_last, "reason": dl_reason},
             "muse": {"state": ms_st, "remaining_sec": ms_rem, "last_used_at": ms_last, "reason": ms_reason},
+            "gemini": {"state": gm_st, "remaining_sec": gm_rem, "last_used_at": gm_last, "reason": gm_reason},
             "vids": {
                 "state": vs_st,
                 "remaining_sec": vs_rem,
@@ -3769,6 +4166,7 @@ class BrowserManagerModel:
         clear_px = plat in ("all", "pixverse", "px")
         clear_dola = plat in ("all", "dola", "seedance")
         clear_muse = plat in ("all", "muse")
+        clear_gemini = plat in ("all", "gemini", "gemini_music")
         clear_vids = plat in ("all", "vids")
         clear_gpt = plat in ("all", "gpt", "chatgpt")
         id_set = set(profile_ids) if profile_ids is not None else None
@@ -3849,6 +4247,8 @@ class BrowserManagerModel:
             self.clear_dola_cooldown(list(id_set) if id_set is not None else None)
         if clear_muse:
             self.clear_muse_cooldown(list(id_set) if id_set is not None else None)
+        if clear_gemini:
+            self.clear_gemini_cooldown(list(id_set) if id_set is not None else None)
         if clear_vids:
             self.clear_vids_monthly_exhausted(list(id_set) if id_set is not None else None)
 

@@ -80,12 +80,14 @@ def test_1_browser_manager_delegate_and_300_profile_speed(app):
             tab._on_action_btn_clicked(0, 4)
             tab._on_action_btn_clicked(0, 5)
             tab._on_action_btn_clicked(0, 6)
+            tab._on_action_btn_clicked(0, 7)
             assert calls == [
                 ("launch", pid0, "flow"),
                 ("launch", pid0, "vids"),
                 ("launch", pid0, "dola"),
                 ("launch", pid0, "pixverse"),
                 ("launch", pid0, "muse"),
+                ("launch", pid0, "gemini"),
                 ("launch", pid0, "chatgpt"),
                 ("close", pid0),
             ]

@@ -18,6 +18,7 @@ from backend.headless_browser_ops import (
     close_profile_os_sync,
     focus_client_window_sync,
     launch_profiles_batch,
+    validate_browser_exe_path,
 )
 from models.browser_manager_model import (
     DEFAULT_DOLA_URL,
@@ -322,11 +323,15 @@ async def set_group_color(req: GroupColorReq, request: Request) -> dict[str, Any
 @router.post("/installations/add")
 async def add_installation_or_profile(req: AddInstallationReq, request: Request) -> dict[str, Any]:
     ctx = _ctx(request)
+    try:
+        safe_exe = validate_browser_exe_path(req.exe_path, require_exists=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     def _run():
         inst = ctx.bm_model.register_installation(
             req.name.strip() or "自定义浏览器",
-            req.exe_path.strip(),
+            safe_exe,
             req.user_data_dir.strip(),
             req.browser_kind.strip(),
         )
@@ -334,7 +339,7 @@ async def add_installation_or_profile(req: AddInstallationReq, request: Request)
         if req.profile_dir.strip():
             ctx.bm_model.add_profile({
                 "installation_id": inst["id"],
-                "exe_path": req.exe_path.strip(),
+                "exe_path": safe_exe,
                 "user_data_dir": req.user_data_dir.strip(),
                 "profile_dir": req.profile_dir.strip(),
                 "display_name": req.display_name.strip() or req.profile_dir.strip(),

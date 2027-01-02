@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
@@ -53,6 +54,7 @@ from models.browser_manager_model import (
     BrowserManagerModel,
     DEFAULT_COLAB_URL,
     DEFAULT_FLOW_URL,
+    DEFAULT_GEMINI_URL,
     DEFAULT_GPT_URL,
     DEFAULT_MUSE_URL,
     DEFAULT_RUNNINGHUB_URL,
@@ -443,6 +445,14 @@ class BrowserPageSettingsDialog(QDialog):
         self.spin_muse_cd.setSuffix(" 小时")
         self.spin_muse_cd.setToolTip("Muse 账号触发视频额度耗尽后自动避让冷却的小时数（默认 24 小时，可在分身右键菜单随时一键清除）")
         df.addRow("Muse 冷却时长:", self.spin_muse_cd)
+        self.edt_def_gemini = QLineEdit(str(model.defaults.get("gemini_url") or DEFAULT_GEMINI_URL))
+        df.addRow("默认 Gemini 入口:", self.edt_def_gemini)
+        self.spin_gemini_cd = QSpinBox()
+        self.spin_gemini_cd.setRange(1, 168)
+        self.spin_gemini_cd.setValue(int(model.get_default_gemini_cooldown_hours() if hasattr(model, "get_default_gemini_cooldown_hours") else 24))
+        self.spin_gemini_cd.setSuffix(" 小时")
+        self.spin_gemini_cd.setToolTip("Gemini 账号触发视频额度耗尽后自动避让冷却的小时数（默认 24 小时，可在分身右键菜单随时一键清除）")
+        df.addRow("Gemini 冷却时长:", self.spin_gemini_cd)
         v_norm, v_pro = model.get_vids_monthly_limits() if hasattr(model, "get_vids_monthly_limits") else (25, 150)
         self.spin_vids_normal_limit = QSpinBox()
         self.spin_vids_normal_limit.setRange(1, 10000)
@@ -668,6 +678,10 @@ class BrowserPageSettingsDialog(QDialog):
         self.model.defaults["gpt_url"] = self.edt_def_gpt.text().strip() or DEFAULT_GPT_URL
         self.model.defaults["muse_url"] = self.edt_def_muse.text().strip() or DEFAULT_MUSE_URL
         self.model.defaults["muse_cooldown_hours"] = int(self.spin_muse_cd.value())
+        if hasattr(self, "edt_def_gemini"):
+            self.model.defaults["gemini_url"] = self.edt_def_gemini.text().strip() or DEFAULT_GEMINI_URL
+        if hasattr(self, "spin_gemini_cd"):
+            self.model.defaults["gemini_cooldown_hours"] = int(self.spin_gemini_cd.value())
         if hasattr(self, "spin_vids_normal_limit") and hasattr(self, "spin_vids_pro_limit"):
             self.model.defaults["vids_normal_monthly_limit"] = int(self.spin_vids_normal_limit.value())
             self.model.defaults["vids_pro_monthly_limit"] = int(self.spin_vids_pro_limit.value())
@@ -1177,7 +1191,7 @@ class BrowserManagerTabWidget(QWidget):
     @staticmethod
     def _btn(text: str, color: str, hover: str, compact: bool = True) -> QPushButton:
         b = QPushButton(text)
-        pad = "4px 9px" if compact else "6px 12px"
+        pad = "4px 5px" if compact else "6px 12px"
         fs = "11px" if compact else "12px"
         b.setStyleSheet(
             f"QPushButton {{ background-color: {color}; color: white; font-weight: bold; "
@@ -1216,6 +1230,11 @@ class BrowserManagerTabWidget(QWidget):
         self.btn_remember_online.clicked.connect(self.on_remember_online_clicked)
         top.addWidget(self.btn_remember_online)
 
+        self.btn_remember_muse_id = self._btn("🪪 记Muse身份", "#4F46E5", "#4338CA")
+        self.btn_remember_muse_id.setToolTip("为在线的 Muse 浏览器分身记录全局唯一的 Muse 名称（用于极速快派表格回执、冷却同步与按名一键打开）")
+        self.btn_remember_muse_id.clicked.connect(self.on_remember_muse_identity_clicked)
+        top.addWidget(self.btn_remember_muse_id)
+
         self.btn_page_settings = self._btn("⚙️ 网页设置", "#475569", "#334155")
         self.btn_page_settings.setToolTip("统一配置批量 Flow/Vids/RH/GPT 记忆页面、Flow 自动加 ?hl=zh-CN 及默认入口")
         self.btn_page_settings.clicked.connect(self.on_open_page_settings)
@@ -1234,7 +1253,7 @@ class BrowserManagerTabWidget(QWidget):
         top.addWidget(self.combo_group_filter)
 
         self.edt_search = QLineEdit()
-        self.edt_search.setPlaceholderText("🔍 搜索备注/邮箱/标签")
+        self.edt_search.setPlaceholderText("🔍 搜索备注/Muse名/邮箱/标签")
         self.edt_search.setMinimumWidth(70)
         self.edt_search.setMaximumWidth(170)
         self.edt_search.textChanged.connect(lambda _t: self._search_timer.start())
@@ -1294,6 +1313,8 @@ class BrowserManagerTabWidget(QWidget):
             ("🌊 Flow有积分", "flow_positive"),
             ("✨ Muse 可用", "muse_available"),
             ("❄️ Muse 冷却中/未登录", "muse_unavailable"),
+            ("💎 Gemini 可用", "gemini_available"),
+            ("❄️ Gemini 冷却中/未登录", "gemini_unavailable"),
             ("🎥 Vids 本月可用", "vids_available"),
             ("⛔ Vids 本月已满", "vids_exhausted"),
             ("🎞️ PixVerse可用(含未检)", "pixverse_usable"),
@@ -1346,7 +1367,7 @@ class BrowserManagerTabWidget(QWidget):
         self.tbl_profiles.setColumnWidth(self.COL_QUOTA, 224)
         hdr.setSectionResizeMode(self.COL_STATUS, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(self.COL_ACTIONS, QHeaderView.ResizeMode.Fixed)
-        self.tbl_profiles.setColumnWidth(self.COL_ACTIONS, 292)
+        self.tbl_profiles.setColumnWidth(self.COL_ACTIONS, 334)
         self.tbl_profiles.setMouseTracking(True)
 
         self._tags_delegate = TagPillsDelegate(parent=self.tbl_profiles)
@@ -1361,10 +1382,10 @@ class BrowserManagerTabWidget(QWidget):
         self.tbl_profiles.setItemDelegateForColumn(self.COL_QUOTA, self._quota_delegate)
 
         self._action_delegate = TableButtonDelegate(
-            ["Flow", "Vids", "Dola", "PX", "Muse", "GPT", "关"],
+            ["Flow", "Vids", "Dola", "PX", "Muse", "Gem", "GPT", "关"],
             parent=self.tbl_profiles,
-            colors=["#2563EB", "#EA580C", "#0EA5E9", "#DB2777", "#4F46E5", "#0F766E", "#E11D48"],
-            hover_colors=["#1D4ED8", "#C2410C", "#0284C7", "#BE185D", "#4338CA", "#115E59", "#BE123C"],
+            colors=["#2563EB", "#EA580C", "#0EA5E9", "#DB2777", "#4F46E5", "#0891B2", "#0F766E", "#E11D48"],
+            hover_colors=["#1D4ED8", "#C2410C", "#0284C7", "#BE185D", "#4338CA", "#0E7490", "#115E59", "#BE123C"],
             font_px=11,
             padding=3,
         )
@@ -1379,7 +1400,7 @@ class BrowserManagerTabWidget(QWidget):
 
         # 底部单行紧凑操作栏
         bot = QHBoxLayout()
-        bot.setSpacing(5)
+        bot.setSpacing(3)
 
         self.btn_toggle_all = self._btn("☑️ 全选", "#475569", "#334155")
         self.btn_toggle_all.setToolTip("全选 / 取消全选当前筛选的分身（也可直接拖拽或 Ctrl / Shift 多选）")
@@ -1413,6 +1434,11 @@ class BrowserManagerTabWidget(QWidget):
         self.btn_batch_open_muse.setToolTip("依次打开选中的分身并直达 Muse 新旁聊 (https://muse.ai/thread/new) 页面")
         self.btn_batch_open_muse.clicked.connect(lambda: self.on_batch_launch("muse"))
         bot.addWidget(self.btn_batch_open_muse)
+
+        self.btn_batch_open_gemini = self._btn("💎 开Gem", "#0891B2", "#0E7490")
+        self.btn_batch_open_gemini.setToolTip("依次打开选中的分身并直达 Gemini 页面 (https://gemini.google.com/app)")
+        self.btn_batch_open_gemini.clicked.connect(lambda: self.on_batch_launch("gemini"))
+        bot.addWidget(self.btn_batch_open_gemini)
 
         self.btn_batch_open_rh = self._btn("🎬 开RH", "#0EA5E9", "#0284C7")
         self.btn_batch_open_rh.setToolTip("依次打开选中的分身并直达其 RunningHub 记忆页面")
@@ -1477,8 +1503,10 @@ class BrowserManagerTabWidget(QWidget):
         elif btn_idx == 4:
             self._launch_single(pid, "muse")
         elif btn_idx == 5:
-            self._launch_single(pid, "chatgpt")
+            self._launch_single(pid, "gemini")
         elif btn_idx == 6:
+            self._launch_single(pid, "chatgpt")
+        elif btn_idx == 7:
             self._close_single(pid)
 
     def showEvent(self, event):
@@ -1647,6 +1675,7 @@ class BrowserManagerTabWidget(QWidget):
                 pxs = (qs.get("pixverse") or {}).get("state", "untested")
                 dls = (qs.get("dola") or {}).get("state", "available")
                 mss = (qs.get("muse") or {}).get("state", "available")
+                gms = (qs.get("gemini") or {}).get("state", "available")
                 vss = (qs.get("vids") or {}).get("state", "available")
                 if q_filter == "flow_usable" and fs == "exhausted":
                     continue
@@ -1655,6 +1684,10 @@ class BrowserManagerTabWidget(QWidget):
                 elif q_filter == "muse_available" and mss != "available":
                     continue
                 elif q_filter == "muse_unavailable" and mss == "available":
+                    continue
+                elif q_filter == "gemini_available" and gms != "available":
+                    continue
+                elif q_filter == "gemini_unavailable" and gms == "available":
                     continue
                 elif q_filter == "vids_available" and vss != "available":
                     continue
@@ -1680,11 +1713,13 @@ class BrowserManagerTabWidget(QWidget):
                     fs == "exhausted"
                     or rs in ("used", "not_logged_in")
                     or gs in ("exhausted", "cooldown", "not_logged_in")
+                    or gms in ("cooldown", "not_logged_in")
                 ):
                     continue
             if q:
                 blob = " ".join([
                     str(p.get("remark") or ""),
+                    str(p.get("muse_name") or ""),
                     str(p.get("display_name") or ""),
                     str(p.get("profile_dir") or ""),
                     str(p.get("email") or ""),
@@ -1740,13 +1775,13 @@ class BrowserManagerTabWidget(QWidget):
                 if mpid not in out:
                     entry = dict(c)
                     entry["_platforms"] = [lbl]
-                    entry["_not_logged_plats"] = [lbl] if (raw_plat in ("runninghub", "chatgpt", "gpt", "muse", "dola", "pixverse") and c.get("logged_in") is False) else []
+                    entry["_not_logged_plats"] = [lbl] if (raw_plat in ("runninghub", "chatgpt", "gpt", "muse", "gemini", "gemini_music", "dola", "pixverse") and c.get("logged_in") is False) else []
                     out[mpid] = entry
                 else:
                     plats = out[mpid].setdefault("_platforms", [])
                     if lbl not in plats:
                         plats.append(lbl)
-                    if raw_plat in ("runninghub", "chatgpt", "gpt", "muse", "dola", "pixverse") and c.get("logged_in") is False:
+                    if raw_plat in ("runninghub", "chatgpt", "gpt", "muse", "gemini", "gemini_music", "dola", "pixverse") and c.get("logged_in") is False:
                         nl_plats = out[mpid].setdefault("_not_logged_plats", [])
                         if lbl not in nl_plats:
                             nl_plats.append(lbl)
@@ -1789,11 +1824,18 @@ class BrowserManagerTabWidget(QWidget):
                     self.tbl_profiles.setItem(r, self.COL_KIND, kind_item)
 
                     remark = p.get("remark") or ""
+                    muse_name = str(p.get("muse_name") or "").strip()
                     disp = p.get("display_name") or p.get("profile_dir") or "Default"
                     pdir = p.get("profile_dir") or ""
                     name_txt = f"{remark} ({pdir})" if remark and pdir and remark != pdir else (remark or f"{disp} [{pdir}]" if pdir and disp != pdir else disp)
+                    if muse_name:
+                        name_txt = f"{name_txt} [🪪 {muse_name}]"
                     name_item = QTableWidgetItem(name_txt)
-                    name_item.setToolTip(f"备注: {remark or '-'}\n显示名: {disp}\n分身目录: {pdir}\n实例ID: {p.get('instance_id') or '-'}\nUser Data: {p.get('user_data_dir') or '-'}")
+                    name_item.setToolTip(
+                        f"备注: {remark or '-'}\n"
+                        f"Muse 唯一名称: {muse_name or '-'}\n"
+                        f"显示名: {disp}\n分身目录: {pdir}\n实例ID: {p.get('instance_id') or '-'}\nUser Data: {p.get('user_data_dir') or '-'}"
+                    )
                     self.tbl_profiles.setItem(r, self.COL_NAME, name_item)
 
                     email_item = QTableWidgetItem(p.get("email") or "-")
@@ -1942,6 +1984,17 @@ class BrowserManagerTabWidget(QWidget):
                     else:
                         last_ms = ms_info.get("last_used_at") or "未使用"
                         q_tip_lines.append(f"✨ Muse：当前可用（10~30s 故事/口播直存落盘 · 上次耗尽：{last_ms}）")
+                    gm_info = qsum.get("gemini") or {}
+                    if gm_info.get("state") == "not_logged_in":
+                        q_tip_lines.append("🔒 Gemini：未登录（自动轮换将跳过）")
+                    elif gm_info.get("state") == "cooldown":
+                        rem_gm = float(gm_info.get("remaining_sec") or 0.0)
+                        rem_gm_lbl = self.model.format_gemini_cooldown_short(rem_gm) if hasattr(self.model, "format_gemini_cooldown_short") else f"剩{rem_gm/3600:.1f}h"
+                        gm_why = f" · {gm_info['reason']}" if gm_info.get("reason") else ""
+                        q_tip_lines.append(f"❄️ Gemini：视频额度冷却中（{rem_gm_lbl}{gm_why} · 右键可随时清除冷却）")
+                    else:
+                        last_gm = gm_info.get("last_used_at") or "未使用"
+                        q_tip_lines.append(f"💎 Gemini：当前可用（创作视频 8~10s 直存落盘 · 上次耗尽：{last_gm}）")
                     vs_info = qsum.get("vids") or {}
                     vs_tier_lbl = "Pro" if vs_info.get("is_pro") else "普通"
                     vs_lim = int(vs_info.get("limit") or (150 if vs_info.get("is_pro") else 25))
@@ -1955,7 +2008,7 @@ class BrowserManagerTabWidget(QWidget):
                         q_tip_lines.append(
                             f"🎥 Vids [{vs_tier_lbl} {vs_lim}次/月]：本月可用（开始任务即标记本月已满，月末自动解锁）"
                         )
-                    q_tip_lines.append("（右键该行可解除 Muse/Vids/GPT/Dola 冷却或重置额度记录）")
+                    q_tip_lines.append("（右键该行可解除 Gemini/Muse/Vids/GPT/Dola 冷却或重置额度记录）")
 
                     quota_item = QTableWidgetItem("")
                     quota_item.setData(Qt.ItemDataRole.UserRole, qsum)
@@ -1973,6 +2026,8 @@ class BrowserManagerTabWidget(QWidget):
                             "dola": "Dola",
                             "seedance": "Dola",
                             "muse": "Muse",
+                            "gemini": "Gemini",
+                            "gemini_music": "Gemini",
                             "pixverse": "PX",
                         }
                         plats = online_c.get("_platforms") or [
@@ -1981,7 +2036,7 @@ class BrowserManagerTabWidget(QWidget):
                         plat = "+".join(plats)
                         nl_plats = online_c.get("_not_logged_plats") or (
                             [plat]
-                            if (online_c.get("platform") in ("runninghub", "chatgpt", "gpt", "muse", "dola", "pixverse") and online_c.get("logged_in") is False)
+                            if (online_c.get("platform") in ("runninghub", "chatgpt", "gpt", "muse", "gemini", "gemini_music", "dola", "pixverse") and online_c.get("logged_in") is False)
                             else []
                         )
                         if nl_plats:
@@ -2027,7 +2082,7 @@ class BrowserManagerTabWidget(QWidget):
                     self.tbl_profiles.setItem(r, self.COL_STATUS, st_item)
 
                     act_item = QTableWidgetItem("")
-                    act_item.setToolTip("点击按钮打开 Flow / Vids / Dola / PixVerse / Muse / ChatGPT 页面，或精准关闭该分身（右键可打开 RunningHub 历史页）")
+                    act_item.setToolTip("点击按钮打开 Flow / Vids / Dola / PixVerse / Muse / Gemini / ChatGPT 页面，或精准关闭该分身（右键可打开 RunningHub 历史页）")
                     self.tbl_profiles.setItem(r, self.COL_ACTIONS, act_item)
         finally:
             self.tbl_profiles.blockSignals(False)
@@ -2328,6 +2383,8 @@ class BrowserManagerTabWidget(QWidget):
         act_pixverse = menu.addAction("🎞️ 打开 PixVerse (app.pixverse.ai)")
         act_dola = menu.addAction("🌟 打开 Dola (dola.com)")
         act_muse = menu.addAction("✨ 打开 Muse 新旁聊 (muse.ai/thread/new)")
+        act_set_muse_name = menu.addAction("🪪 设置 Muse 唯一名称...") if len(ids) == 1 else None
+        act_gemini = menu.addAction("💎 打开 Gemini 页面 (gemini.google.com/app)")
         act_gpt = menu.addAction("🎨 打开 GPT 记忆页")
         act_rh = menu.addAction("🎬 打开 RunningHub 记忆页（历史备用）")
         act_custom = menu.addAction("🌐 打开自定义网页...")
@@ -2347,11 +2404,12 @@ class BrowserManagerTabWidget(QWidget):
         menu.addSeparator()
         act_clear_gpt_cd = menu.addAction(f"🔓 解除 GPT 18h 冷却 ({len(ids)} 个 · 同步生效于 GPT 生图)")
         act_clear_muse_cd_top = menu.addAction(f"🔓 清除 Muse 冷却标记 ({len(ids)} 个 · 立即恢复可用)")
+        act_clear_gemini_cd_top = menu.addAction(f"🔓 清除 Gemini 冷却标记 ({len(ids)} 个 · 立即恢复可用)")
         act_clear_vids_cd_top = menu.addAction(f"🔓 清除 Vids 本月已满标记 ({len(ids)} 个 · 恢复本月可用)")
         act_unbind = menu.addAction(f"🔓 解除选中分身的实例绑定 ({len(ids)} 个 · 修复串行错配)")
         act_reset_urls = menu.addAction(f"🧹 重置选中分身的记忆页为默认 ({len(ids)} 个)")
         reset_quota_menu = menu.addMenu(f"🧹 重置额度 / 冷却记录 ({len(ids)} 个)")
-        act_reset_daily_all = reset_quota_menu.addAction("全部重置（Flow + Vids + Muse + PixVerse + Dola + H3 + GPT）")
+        act_reset_daily_all = reset_quota_menu.addAction("全部重置（Flow + Vids + Muse + Gemini + PixVerse + Dola + H3 + GPT）")
         act_reset_daily_flow = reset_quota_menu.addAction("🌊 仅重置 Flow 今日积分")
         act_clear_vids_cd = reset_quota_menu.addAction("🎥 清除 Vids 本月已满（恢复可用）")
         act_mark_vids_full = reset_quota_menu.addAction("⛔ 手动标记 Vids 本月已满（月末解锁）")
@@ -2359,6 +2417,8 @@ class BrowserManagerTabWidget(QWidget):
         act_set_vids_normal = reset_quota_menu.addAction("🎥 设为 Vids 普通 (25次/月)")
         act_clear_muse_cd = reset_quota_menu.addAction("✨ 清除 Muse 冷却（设为可用）")
         act_mark_muse_cd = reset_quota_menu.addAction("❄️ 手动标记 Muse 冷却（默认 24h）")
+        act_clear_gemini_cd = reset_quota_menu.addAction("💎 清除 Gemini 冷却（设为可用）")
+        act_mark_gemini_cd = reset_quota_menu.addAction("❄️ 手动标记 Gemini 冷却（默认 24h）")
         act_reset_daily_px = reset_quota_menu.addAction("🎞️ 仅重置 PixVerse 今日额度状态")
         act_clear_dola_cd = reset_quota_menu.addAction("🌟 清除 Dola 7天冷却（设为可用）")
         act_mark_dola_used = reset_quota_menu.addAction("⏳ 手动标记 Dola 已用（记 7 天冷却）")
@@ -2367,6 +2427,25 @@ class BrowserManagerTabWidget(QWidget):
         act_reset_daily_rh = reset_quota_menu.addAction("⚡ 仅重置 RunningHub H3 状态（历史兼容）")
         chosen = menu.exec(self.tbl_profiles.viewport().mapToGlobal(pos))
         if chosen is None:
+            return
+        if act_set_muse_name is not None and chosen == act_set_muse_name:
+            target_pid = ids[0]
+            prof_cur = self.model.get_profile(target_pid)
+            if prof_cur:
+                cur_mn = str(prof_cur.get("muse_name") or "").strip()
+                val, ok = QInputDialog.getText(
+                    self,
+                    "设置 Muse 唯一名称",
+                    "请输入该浏览器分身的全局唯一 Muse 名称（留空可清除）：\n"
+                    "用于极速快派表格填表署名、额度冷却双向同步及一键打开对应浏览器。",
+                    text=cur_mn,
+                )
+                if ok:
+                    ok_set, msg_or_name = self.model.set_profile_muse_name(target_pid, val)
+                    if not ok_set:
+                        QMessageBox.warning(self, "Muse 名称冲突", msg_or_name)
+                    else:
+                        self.refresh_table()
             return
         if chosen in (act_clear_gpt_cd, act_reset_gpt_cd_only):
             if callable(getattr(self.model, "clear_gpt_cooldown_only", None)):
@@ -2388,6 +2467,33 @@ class BrowserManagerTabWidget(QWidget):
                             self.plugin_server.send_rpc_action(oc["client_id"], "clear_cooldown", {})
                 except Exception:
                     pass
+            self.refresh_table()
+            return
+        if chosen in (act_clear_gemini_cd_top, act_clear_gemini_cd):
+            if callable(getattr(self.model, "clear_gemini_cooldown", None)):
+                self.model.clear_gemini_cooldown(ids)
+            if self.plugin_server:
+                try:
+                    online_g = self.plugin_server.get_online_clients(platform="gemini") or []
+                    id_set = set(ids)
+                    for oc in online_g:
+                        mp = self.model.match_client_to_profile(oc)
+                        if mp and mp.get("id") in id_set and oc.get("client_id"):
+                            self.plugin_server.send_rpc_action(oc["client_id"], "clear_cooldown", {})
+                except Exception:
+                    pass
+            self.refresh_table()
+            return
+        if chosen == act_mark_gemini_cd:
+            if callable(getattr(self.model, "mark_gemini_cooldown", None)):
+                cm_ctx = self.model.batch_save(rebuild_indexes=False) if hasattr(self.model, "batch_save") else None
+                if cm_ctx is not None:
+                    with cm_ctx:
+                        for p_id in ids:
+                            self.model.mark_gemini_cooldown(p_id, reason="手动标记冷却")
+                else:
+                    for p_id in ids:
+                        self.model.mark_gemini_cooldown(p_id, reason="手动标记冷却")
             self.refresh_table()
             return
         if chosen in (act_clear_vids_cd_top, act_clear_vids_cd):
@@ -2476,6 +2582,9 @@ class BrowserManagerTabWidget(QWidget):
         elif chosen == act_muse:
             for p_id in ids:
                 self._launch_single(p_id, "muse")
+        elif chosen == act_gemini:
+            for p_id in ids:
+                self._launch_single(p_id, "gemini")
         elif chosen == act_rh:
             for p_id in ids:
                 self._launch_single(p_id, "runninghub")
@@ -2620,6 +2729,49 @@ class BrowserManagerTabWidget(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.refresh_table()
 
+    def on_remember_muse_identity_clicked(self):
+        if not self.plugin_server:
+            QMessageBox.warning(self, "提示", "尚未初始化浏览器连接服务。")
+            return
+        self._ensure_plugin_server_started()
+        dlg = RememberMuseIdentityDialog(
+            model=self.model,
+            plugin_server=self.plugin_server,
+            recent_launches=self._recent_launches,
+            checked_profile_ids=list(self._checked_ids),
+            selected_profile_ids=self._selected_or_checked_ids(),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_table()
+
+    def launch_muse_by_name(self, muse_name: str, *, target_url: str = "") -> tuple[bool, str]:
+        """按全局唯一的 Muse 名称精准启动对应浏览器分身（优先打开指定对话链接）。"""
+        clean_name = str(muse_name or "").strip()
+        if not clean_name:
+            return False, "任务尚未记录对应的 Muse 名称。"
+        prof = self.model.get_profile_by_muse_name(clean_name) if hasattr(self.model, "get_profile_by_muse_name") else None
+        if not prof:
+            return (
+                False,
+                f"未在浏览器管理中找到 Muse 名称「{clean_name}」对应的分身，请先点击「🪪 记Muse身份」绑定。",
+            )
+        self._ensure_plugin_server_started()
+        clean_url = str(target_url or "").strip()
+        if clean_url.startswith(("https://muse.ai/", "http://muse.ai/")):
+            url = clean_url
+        else:
+            url = self.model.get_effective_url(prof, "muse")
+        ok, msg = launch_browser_profile(prof, url, attach_profile_tag=True)
+        if ok:
+            pid = str(prof.get("id") or "")
+            if pid:
+                self._recent_launches.append((pid, time.time()))
+                if len(self._recent_launches) > 30:
+                    self._recent_launches = self._recent_launches[-30:]
+                self.model.update_profile_fields(pid, last_used_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        return ok, msg
+
     def on_open_page_settings(self):
         dlg = BrowserPageSettingsDialog(
             self.model,
@@ -2689,6 +2841,10 @@ class BrowserManagerTabWidget(QWidget):
             title = "批量设置 Muse 页面"
             default_u = DEFAULT_MUSE_URL
             field = "muse_url"
+        elif plat in ("gemini", "gemini_music"):
+            title = "批量设置 Gemini 页面"
+            default_u = DEFAULT_GEMINI_URL
+            field = "gemini_url"
         elif plat in ("chatgpt", "gpt"):
             title = "批量设置 GPT 记忆页面"
             default_u = DEFAULT_GPT_URL
@@ -3022,6 +3178,34 @@ class BrowserManagerTabWidget(QWidget):
                                     client_info,
                                     until_ts=float(client_info.get("muse_cooldown_until") or 0.0),
                                     reason=str(client_info.get("muse_cooldown_reason") or "Muse 视频额度耗尽"),
+                                )
+                        except Exception:
+                            pass
+        elif plat in ("gemini", "gemini_music"):
+            if client_info.get("logged_in") is False:
+                if callable(getattr(self.model, "record_gemini_not_logged_in", None)):
+                    try:
+                        self.model.record_gemini_not_logged_in(
+                            client_info,
+                            reason=str(client_info.get("login_reason") or "Gemini 页面未登录"),
+                        )
+                    except Exception:
+                        pass
+            else:
+                if client_info.get("logged_in") is True and callable(getattr(self.model, "clear_gemini_not_logged_in", None)):
+                    try:
+                        self.model.clear_gemini_not_logged_in(client_info)
+                    except Exception:
+                        pass
+                if client_info.get("gemini_cooldown") is True:
+                    if callable(getattr(self.model, "mark_gemini_cooldown", None)):
+                        try:
+                            st_cur, _rem_cur, _lu = self.model.get_gemini_status(client_info)
+                            if st_cur != "cooldown":
+                                self.model.mark_gemini_cooldown(
+                                    client_info,
+                                    until_ts=float(client_info.get("gemini_cooldown_until") or 0.0),
+                                    reason=str(client_info.get("gemini_cooldown_reason") or "Gemini 视频额度耗尽"),
                                 )
                         except Exception:
                             pass
@@ -4032,5 +4216,376 @@ class WaveRunConfigDialog(QDialog):
         if self.chk_allow_pro_fallback is not None:
             out["allow_pro_fallback"] = bool(self.chk_allow_pro_fallback.isChecked())
         return out
+
+
+class RememberMuseIdentityDialog(QDialog):
+    """「🪪 记Muse身份」弹窗：实时拉取在线 Muse 浏览器并记录全局唯一的 Muse 名称（强校验不可重名）。"""
+
+    def __init__(
+        self,
+        model: BrowserManagerModel,
+        plugin_server,
+        recent_launches: list[tuple[str, float]] | None = None,
+        checked_profile_ids: list[str] | None = None,
+        selected_profile_ids: list[str] | None = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.model = model
+        self.plugin_server = plugin_server
+        self.recent_launches = list(recent_launches or [])
+        self.checked_profile_ids = list(checked_profile_ids or [])
+        self.selected_profile_ids = list(selected_profile_ids or [])
+        self._row_cids: list[str] = []
+        self._row_keys: list[str] = []
+        self._row_checks: list[QCheckBox] = []
+        self._row_name_edits: list[QLineEdit] = []
+        self._row_combos: list[QComboBox] = []
+        self._row_clients: dict[str, dict] = {}
+        self._row_checked_state: dict[str, bool] = {}
+        self._row_name_draft: dict[str, str] = {}
+        self._row_selected_pid: dict[str, str] = {}
+        self._signals_connected = False
+        self._sorted_profiles = sorted(
+            self.model.profiles,
+            key=lambda p: (
+                str(p.get("browser_kind") or ""),
+                natural_profile_sort_key(p.get("profile_dir") or p.get("display_name") or ""),
+            ),
+        )
+
+        self.setWindowTitle("🪪 记住在线 Muse 浏览器唯一身份名称")
+        self.setMinimumSize(880, 460)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(8)
+
+        hint = QLabel(
+            "使用说明：每个 Muse 浏览器分身必须绑定一个**全局唯一**的 Muse 名称（例如 Muse-01、Videostaff LD）。\n"
+            "保存后，极速快派会自动把此名称写入任务指令与回执表格；软件可通过名称双向同步账号冷却，并支持在分镜表中一键打开对应浏览器！"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            "font-size: 12px; color: #312E81; background: #EEF2FF; padding: 8px; border-radius: 6px; border: 1px solid #C7D2FE;"
+        )
+        lay.addWidget(hint)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.lbl_status = QLabel("⏳ 正在同步在线 Muse 浏览器...")
+        self.lbl_status.setStyleSheet("font-size: 11px; color: #4338CA; font-weight: bold;")
+        bar.addWidget(self.lbl_status, 1)
+        self.btn_poll_now = QPushButton("🔄 刷新在线 Muse")
+        self.btn_poll_now.setStyleSheet(
+            "background: #4F46E5; color: white; font-weight: bold; padding: 5px 12px; border-radius: 4px; border: none;"
+        )
+        self.btn_poll_now.clicked.connect(self.poll_and_refresh)
+        bar.addWidget(self.btn_poll_now)
+        lay.addLayout(bar)
+
+        self.tbl_online = QTableWidget(0, 6)
+        self.tbl_online.setHorizontalHeaderLabels([
+            "选", "浏览器ID / 识别名", "当前页面", "唯一 Muse 名称 (必填不可重名)", "绑定分身 (可搜索)", "定位"
+        ])
+        self.tbl_online.verticalHeader().setVisible(False)
+        self.tbl_online.verticalHeader().setDefaultSectionSize(36)
+        hdr = self.tbl_online.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_online.setColumnWidth(0, 34)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        self.tbl_online.setColumnWidth(1, 155)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.tbl_online.setColumnWidth(3, 195)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        self.tbl_online.setColumnWidth(4, 215)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tbl_online.setColumnWidth(5, 68)
+        lay.addWidget(self.tbl_online, 1)
+
+        bot = QHBoxLayout()
+        bot.addStretch()
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        self.btn_save = QPushButton("✅ 保存 Muse 唯一身份")
+        self.btn_save.setStyleSheet(
+            "background: #4F46E5; color: white; font-weight: bold; padding: 6px 18px; border-radius: 5px; border: none;"
+        )
+        self.btn_save.clicked.connect(self._on_save_clicked)
+        bot.addWidget(b_cancel)
+        bot.addWidget(self.btn_save)
+        lay.addLayout(bot)
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(2000)
+        self._poll_timer.timeout.connect(self.poll_and_refresh)
+        self._sig_refresh_timer = QTimer(self)
+        self._sig_refresh_timer.setSingleShot(True)
+        self._sig_refresh_timer.setInterval(120)
+        self._sig_refresh_timer.timeout.connect(self.refresh_rows)
+
+        if self.plugin_server:
+            for sig_name in ("client_connected_signal", "client_updated_signal", "client_disconnected_signal"):
+                sig = getattr(self.plugin_server, sig_name, None)
+                if sig is not None and hasattr(sig, "connect"):
+                    try:
+                        sig.connect(self._schedule_signal_refresh)
+                        self._signals_connected = True
+                    except Exception:
+                        pass
+        self.poll_and_refresh()
+        self._poll_timer.start()
+
+    def _schedule_signal_refresh(self, *_args):
+        if not self._sig_refresh_timer.isActive():
+            self._sig_refresh_timer.start()
+
+    def _client_key(self, c: dict) -> str:
+        iid = str(c.get("instance_id") or "").strip()
+        return f"{iid}@muse" if iid else str(c.get("client_id") or "")
+
+    def _make_profile_combo(self, selected_pid: str = "__NONE__") -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        combo.addItem("（请选择绑定分身）", "__NONE__")
+        sel_idx = 0
+        for p in self._sorted_profiles:
+            pid = str(p.get("id") or "")
+            remark = str(p.get("remark") or "").strip()
+            disp = str(p.get("display_name") or p.get("profile_dir") or "Default").strip()
+            mn = str(p.get("muse_name") or "").strip()
+            lbl = f"{remark or disp} [{p.get('profile_dir') or 'Default'}]"
+            if mn:
+                lbl += f" · {mn}"
+            combo.addItem(lbl, pid)
+            if pid == selected_pid:
+                sel_idx = combo.count() - 1
+        combo.setCurrentIndex(sel_idx)
+        return combo
+
+    def _suggest_muse_name(self, client: dict, prof: dict | None) -> str:
+        if prof and str(prof.get("muse_name") or "").strip():
+            return str(prof.get("muse_name") or "").strip()
+        det = str(client.get("muse_detected_name") or client.get("email") or client.get("name") or "").strip()
+        if det and det.lower() not in ("muse", "muse ai", "new thread", "新对话", "新旁聊", "chat", "home", "untitled"):
+            return det
+        if prof:
+            for k in ("remark", "display_name", "profile_dir"):
+                v = str(prof.get(k) or "").strip()
+                if v:
+                    return v
+        return ""
+
+    def _guess_profile(self, client: dict, used_pids: set[str], total_online: int) -> str:
+        matched = self.model.match_client_to_profile(client)
+        if matched and matched.get("id"):
+            return str(matched["id"])
+        pending_recent = []
+        seen_r = set()
+        for pid, _ts in self.recent_launches:
+            if pid not in seen_r and pid not in used_pids and self.model.get_profile(pid):
+                seen_r.add(pid)
+                pending_recent.append(pid)
+        if len(pending_recent) == 1:
+            return pending_recent[0]
+        if total_online == 1:
+            sel_pool = []
+            seen_s = set()
+            for pid in list(self.selected_profile_ids) + list(self.checked_profile_ids):
+                if pid not in seen_s and pid not in used_pids and self.model.get_profile(pid):
+                    seen_s.add(pid)
+                    sel_pool.append(pid)
+            if len(sel_pool) == 1:
+                return sel_pool[0]
+        return "__NONE__"
+
+    def _locate_client(self, cid: str):
+        if self.plugin_server and hasattr(self.plugin_server, "send_rpc_action"):
+            try:
+                self.plugin_server.send_rpc_action(cid, "locate_browser", {})
+            except Exception:
+                pass
+
+    def poll_and_refresh(self):
+        if self.plugin_server and hasattr(self.plugin_server, "query_all_clients_points"):
+            try:
+                self.plugin_server.query_all_clients_points(platform="muse")
+            except TypeError:
+                try:
+                    self.plugin_server.query_all_clients_points()
+                except Exception:
+                    pass
+        self.refresh_rows()
+
+    def _capture_drafts(self):
+        for i, skey in enumerate(self._row_keys):
+            if i < len(self._row_checks):
+                self._row_checked_state[skey] = bool(self._row_checks[i].isChecked())
+            if i < len(self._row_name_edits):
+                self._row_name_draft[skey] = self._row_name_edits[i].text().strip()
+            if i < len(self._row_combos):
+                self._row_selected_pid[skey] = RememberOnlinePagesDialog._combo_selected_pid(self._row_combos[i])
+
+    def refresh_rows(self):
+        self._capture_drafts()
+        clients = []
+        if self.plugin_server:
+            try:
+                getter = getattr(self.plugin_server, "get_online_clients", None) or getattr(self.plugin_server, "get_all_clients", None)
+                raw = list((getter(platform="muse") if getter else []) or [])
+            except TypeError:
+                raw = [c for c in (getter() or []) if str(c.get("platform") or "").lower() == "muse"]
+            except Exception:
+                raw = []
+            clients = [c for c in raw if isinstance(c, dict) and not c.get("secondary_tab")]
+        self.lbl_status.setText(
+            f"🟢 当前检测到 {len(clients)} 个在线 Muse 浏览器主页面"
+            if clients
+            else "⚪ 暂无在线 Muse 浏览器（请先在浏览器管理中点击「✨ 开Muse」打开需要登记的窗口）"
+        )
+        new_cids = [str(c.get("client_id") or "") for c in clients]
+        if new_cids == self._row_cids:
+            for r, c in enumerate(clients):
+                cid = str(c.get("client_id") or "")
+                self._row_clients[cid] = c
+                det = str(c.get("muse_detected_name") or c.get("email") or "").strip() or "-"
+                self.tbl_online.item(r, 1).setText(f"{c.get('instance_id') or cid}\n{det}")
+                url_txt = str(c.get("url") or "").strip() or "-"
+                self.tbl_online.item(r, 2).setText(url_txt)
+                self.tbl_online.item(r, 2).setToolTip(url_txt)
+            return
+
+        self.tbl_online.setRowCount(0)
+        self._row_cids = []
+        self._row_keys = []
+        self._row_checks = []
+        self._row_name_edits = []
+        self._row_combos = []
+        self._row_clients = {}
+        used_pids: set[str] = set()
+
+        for r, c in enumerate(clients):
+            cid = str(c.get("client_id") or "")
+            skey = self._client_key(c)
+            self._row_clients[cid] = c
+            self._row_cids.append(cid)
+            self._row_keys.append(skey)
+            self.tbl_online.insertRow(r)
+
+            chk = QCheckBox()
+            chk.setChecked(bool(self._row_checked_state.get(skey, True)))
+            cw = QWidget()
+            cl = QHBoxLayout(cw)
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cl.addWidget(chk)
+            self.tbl_online.setCellWidget(r, 0, cw)
+            self._row_checks.append(chk)
+
+            det = str(c.get("muse_detected_name") or c.get("email") or "").strip() or "-"
+            self.tbl_online.setItem(r, 1, QTableWidgetItem(f"{c.get('instance_id') or cid}\n{det}"))
+
+            url_txt = str(c.get("url") or "").strip() or "-"
+            u_it = QTableWidgetItem(url_txt)
+            u_it.setToolTip(url_txt)
+            self.tbl_online.setItem(r, 2, u_it)
+
+            prev_pid = self._row_selected_pid.get(skey, "")
+            if prev_pid and prev_pid != "__NONE__" and self.model.get_profile(prev_pid):
+                guess_pid = prev_pid
+            else:
+                guess_pid = self._guess_profile(c, used_pids, len(clients))
+            if guess_pid != "__NONE__":
+                used_pids.add(guess_pid)
+            prof_obj = self.model.get_profile(guess_pid) if guess_pid != "__NONE__" else None
+
+            edt_name = QLineEdit()
+            edt_name.setPlaceholderText("如 Muse-01 / Videostaff LD")
+            draft_val = self._row_name_draft.get(skey, "")
+            edt_name.setText(draft_val if draft_val else self._suggest_muse_name(c, prof_obj))
+            self.tbl_online.setCellWidget(r, 3, edt_name)
+            self._row_name_edits.append(edt_name)
+
+            combo = self._make_profile_combo(guess_pid)
+            self.tbl_online.setCellWidget(r, 4, combo)
+            self._row_combos.append(combo)
+
+            b_loc = QPushButton("🔍 定位")
+            b_loc.setStyleSheet("background: #3B82F6; color: white; font-weight: bold; padding: 3px 6px; border-radius: 4px; font-size: 11px; border: none;")
+            b_loc.clicked.connect(lambda _chk=False, target_cid=cid: self._locate_client(target_cid))
+            self.tbl_online.setCellWidget(r, 5, b_loc)
+
+    def save_selected(self) -> tuple[bool, int, str]:
+        """校验唯一性并保存勾选项。返回 (ok, saved_count, message)。"""
+        pending: list[tuple[str, str, str, dict]] = []
+        seen_names_lower: dict[str, str] = {}
+        seen_pids: set[str] = set()
+        for idx, cid in enumerate(self._row_cids):
+            chk = self._row_checks[idx] if idx < len(self._row_checks) else None
+            if chk and not chk.isChecked():
+                continue
+            edt = self._row_name_edits[idx] if idx < len(self._row_name_edits) else None
+            combo = self._row_combos[idx] if idx < len(self._row_combos) else None
+            name_val = re.sub(r"\s+", " ", (edt.text() if edt else "").strip())
+            pid = RememberOnlinePagesDialog._combo_selected_pid(combo)
+            if not pid or pid == "__NONE__":
+                return False, 0, f"第 {idx + 1} 行尚未选择绑定的浏览器分身。"
+            if not name_val:
+                return False, 0, f"第 {idx + 1} 行的 Muse 唯一名称不能为空。"
+            low = name_val.lower()
+            if low in seen_names_lower:
+                return False, 0, f"勾选项中存在重复的 Muse 名称「{name_val}」，请保证每个窗口唯一。"
+            if pid in seen_pids:
+                return False, 0, f"第 {idx + 1} 行重复选择了同一个浏览器分身。"
+            dup = self.model.find_duplicate_muse_name(name_val, exclude_profile_id=pid)
+            if dup is not None:
+                dup_lbl = dup.get("remark") or dup.get("display_name") or dup.get("profile_dir") or dup.get("id")
+                return False, 0, f"Muse 名称「{name_val}」已被其他分身「{dup_lbl}」占用，请更换唯一名称。"
+            seen_names_lower[low] = pid
+            seen_pids.add(pid)
+            pending.append((cid, pid, name_val, self._row_clients.get(cid) or {}))
+
+        if not pending:
+            return False, 0, "请先勾选至少一个在线 Muse 浏览器。"
+
+        saved = 0
+        lines = []
+        with self.model.batch_save():
+            for _cid, pid, name_val, client in pending:
+                if hasattr(self.model, "bind_client_to_profile"):
+                    try:
+                        self.model.bind_client_to_profile(pid, client, remember_url=False)
+                    except Exception:
+                        pass
+                ok_set, res_msg = self.model.set_profile_muse_name(pid, name_val, save=False)
+                if not ok_set:
+                    return False, saved, res_msg
+                prof = self.model.get_profile(pid) or {}
+                lbl = prof.get("remark") or prof.get("display_name") or prof.get("profile_dir") or pid
+                lines.append(f"• {lbl} → 🪪 {name_val}")
+                saved += 1
+        self.model.save()
+        return True, saved, f"已保存 {saved} 个分身的 Muse 唯一身份：\n" + "\n".join(lines[:10])
+
+    def _on_save_clicked(self):
+        ok, saved, msg = self.save_selected()
+        if not ok:
+            QMessageBox.warning(self, "无法保存 Muse 身份", msg)
+            return
+        QMessageBox.information(self, "Muse 身份已保存", msg)
+        self.accept()
+
+    def done(self, result: int):
+        self._poll_timer.stop()
+        self._sig_refresh_timer.stop()
+        if self._signals_connected and self.plugin_server:
+            for sig_name in ("client_connected_signal", "client_updated_signal", "client_disconnected_signal"):
+                sig = getattr(self.plugin_server, sig_name, None)
+                if sig is not None and hasattr(sig, "disconnect"):
+                    try:
+                        sig.disconnect(self._schedule_signal_refresh)
+                    except Exception:
+                        pass
+        super().done(result)
 
 

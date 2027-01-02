@@ -11,6 +11,57 @@ logger = logging.getLogger(__name__)
 import threading as _threading
 _PROFILE_SEM = _threading.Semaphore(4)  # 同时最多 4 个进程信息查询（netstat / PowerShell）
 
+from urllib.parse import urlparse as _urlparse
+
+_TASK_GEN_EXACT_HOSTS = {
+    "flow.google.com",
+    "labs.google",
+    "runninghub.ai",
+    "www.runninghub.ai",
+    "chatgpt.com",
+    "gemini.google.com",
+    "colab.research.google.com",
+    "app.pixverse.ai",
+    "pixverse.ai",
+    "www.dola.com",
+    "dola.com",
+    "muse.ai",
+}
+_TASK_GEN_SUFFIX_HOSTS = (
+    ".flow.google.com",
+    ".labs.google",
+    ".runninghub.ai",
+    ".chatgpt.com",
+    ".gemini.google.com",
+    ".colab.research.google.com",
+    ".pixverse.ai",
+    ".dola.com",
+    ".muse.ai",
+)
+
+
+def is_task_generation_url(raw_url: str) -> bool:
+    """判定 URL 是否明确停留在受支持的生成任务页面（严格排除 Google Sheets / Docs / Slides 等办公网页）。"""
+    s = str(raw_url or "").strip()
+    if not s:
+        return False
+    try:
+        u = _urlparse(s)
+    except Exception:
+        return False
+    if u.scheme.lower() not in ("http", "https"):
+        return False
+    host = (u.hostname or "").strip().lower()
+    path = (u.path or "").strip().lower()
+    if not host:
+        return False
+    if host == "docs.google.com":
+        return path.startswith("/videos")
+    if host in _TASK_GEN_EXACT_HOSTS:
+        return True
+    return any(host.endswith(suf) for suf in _TASK_GEN_SUFFIX_HOSTS)
+
+
 class PluginServer(QObject):
     """
     WebSocket server for managing multi-browser extension connections and real-time task dispatching.
@@ -390,7 +441,11 @@ class PluginServer(QObject):
                 except Exception:
                     pass
                 stripped_head = bytes(rec["head"]).lstrip()
-                min_bytes = 350 * 1024 if rec.get("platform") == "muse" else 10 * 1024
+                rec_plat = rec.get("platform")
+                min_bytes = (
+                    350 * 1024 if rec_plat == "muse"
+                    else (100 * 1024 if rec_plat == "gemini" else 10 * 1024)
+                )
                 if rec["written"] < min_bytes:
                     try:
                         os.remove(rec["tmp_part"])
@@ -547,9 +602,10 @@ class PluginServer(QObject):
                 return False
             host = (u.hostname or "").lower()
             return bool(
-                host in ("flow-content.google", "flow.google.com", "labs.google", "docs.google.com", "storage.googleapis.com")
+                host in ("flow-content.google", "flow.google.com", "labs.google", "docs.google.com", "storage.googleapis.com", "gemini.google.com")
                 or host.endswith(".flow.google.com")
                 or host.endswith(".labs.google")
+                or host.endswith(".gemini.google.com")
                 or host.endswith(".googlevideo.com")
                 or host.endswith(".googleusercontent.com")
                 or host.endswith(".usercontent.google.com")
@@ -1211,6 +1267,24 @@ class PluginServer(QObject):
             if "muse_cooldown_reason" in msg or "muse_cooldown_reason" in data_obj:
                 mcr = msg.get("muse_cooldown_reason") if "muse_cooldown_reason" in msg else data_obj.get("muse_cooldown_reason")
                 info["muse_cooldown_reason"] = str(mcr or "")
+            if "gemini_cooldown" in msg or "gemini_cooldown" in data_obj:
+                gc = msg.get("gemini_cooldown") if "gemini_cooldown" in msg else data_obj.get("gemini_cooldown")
+                info["gemini_cooldown"] = bool(gc)
+            if "gemini_cooldown_until" in msg or "gemini_cooldown_until" in data_obj:
+                gcu = msg.get("gemini_cooldown_until") if "gemini_cooldown_until" in msg else data_obj.get("gemini_cooldown_until")
+                try:
+                    info["gemini_cooldown_until"] = float(gcu or 0.0)
+                except (TypeError, ValueError):
+                    info["gemini_cooldown_until"] = 0.0
+            if "gemini_cooldown_reason" in msg or "gemini_cooldown_reason" in data_obj:
+                gcr = msg.get("gemini_cooldown_reason") if "gemini_cooldown_reason" in msg else data_obj.get("gemini_cooldown_reason")
+                info["gemini_cooldown_reason"] = str(gcr or "")
+            if "music_busy" in msg or "music_busy" in data_obj:
+                mb = msg.get("music_busy") if "music_busy" in msg else data_obj.get("music_busy")
+                info["music_busy"] = bool(mb)
+            if "video_busy" in msg or "video_busy" in data_obj:
+                vb = msg.get("video_busy") if "video_busy" in msg else data_obj.get("video_busy")
+                info["video_busy"] = bool(vb)
             if "quota_verified" in msg or "quota_verified" in data_obj:
                 qv = msg.get("quota_verified") if "quota_verified" in msg else data_obj.get("quota_verified")
                 info["quota_verified"] = bool(qv)
@@ -1223,10 +1297,10 @@ class PluginServer(QObject):
             if "quota_text" in msg or "quota_text" in data_obj:
                 qt = msg.get("quota_text") if "quota_text" in msg else data_obj.get("quota_text")
                 info["quota_text"] = str(qt or "")
-            if info.get("platform") in ("runninghub", "pixverse", "dola", "muse") and info.get("logged_in") is False:
+            if info.get("platform") in ("runninghub", "pixverse", "dola", "muse", "gemini") and info.get("logged_in") is False:
                 info["free_quota_available"] = None
                 if not info.get("quota_text"):
-                    lbl_map = {"runninghub": "RunningHub", "pixverse": "PixVerse", "dola": "Dola", "muse": "Muse"}
+                    lbl_map = {"runninghub": "RunningHub", "pixverse": "PixVerse", "dola": "Dola", "muse": "Muse", "gemini": "Gemini"}
                     info["quota_text"] = f"🔒 未登录 {lbl_map.get(info.get('platform'), '')}".strip()
             if "page_ready" in msg or "page_ready" in data_obj:
                 pr = msg.get("page_ready") if "page_ready" in msg else data_obj.get("page_ready")
@@ -1360,9 +1434,11 @@ class PluginServer(QObject):
             self.client_updated_signal.emit(info)
             if msg_type == "online":
                 try:
+                    # 严格防误伤：仅自动贴合已经由任务调度器显式分配/绑定工位的受管浏览器；
+                    # 普通手动打开或未停留在生成任务页的浏览器，绝不强行抢占工位或缩小窗口！
                     self.snap_and_zoom_client(
                         info["client_id"],
-                        allow_assign=True,
+                        allow_assign=False,
                         raise_no_activate=True,
                         retries=True,
                     )
@@ -1641,10 +1717,10 @@ class PluginServer(QObject):
                 info["platform"] = "gemini"
             elif raw_plat == "vids" or "docs.google.com" in raw_url.lower():
                 info["platform"] = "vids"
-            if info.get("platform") in ("runninghub", "pixverse", "dola", "muse") and info.get("logged_in") is False:
+            if info.get("platform") in ("runninghub", "pixverse", "dola", "muse", "gemini") and info.get("logged_in") is False:
                 info["free_quota_available"] = None
                 if not info.get("quota_text"):
-                    lbl_map = {"runninghub": "RunningHub", "pixverse": "PixVerse", "dola": "Dola", "muse": "Muse"}
+                    lbl_map = {"runninghub": "RunningHub", "pixverse": "PixVerse", "dola": "Dola", "muse": "Muse", "gemini": "Gemini"}
                     info["quota_text"] = f"🔒 未登录 {lbl_map.get(info.get('platform'), '')}".strip()
             self.client_updated_signal.emit(info)
 
@@ -1683,7 +1759,7 @@ class PluginServer(QObject):
                     if dock is not None and dock.enabled:
                         res = self.snap_and_zoom_client(
                             cid_req,
-                            allow_assign=True,
+                            allow_assign=False,
                             raise_no_activate=True,
                             retries=False,
                         )
@@ -1692,7 +1768,18 @@ class PluginServer(QObject):
                 except Exception:
                     handled_dock = False
                 if not handled_dock and not silent_req:
-                    self._focus_client_os_window(info, flash=False)
+                    is_managed_dock = False
+                    try:
+                        from services.browser_dock_manager import get_browser_dock_manager
+
+                        _dk = get_browser_dock_manager()
+                        if _dk is not None:
+                            _sl = _dk.get_slot_for_client(cid_req)
+                            is_managed_dock = bool(_sl and str(_sl.get("owner_id") or "").strip())
+                    except Exception:
+                        is_managed_dock = False
+                    if is_managed_dock:
+                        self._focus_client_os_window(info, flash=False)
 
         elif msg_type == "pong":
             pass
@@ -1796,13 +1883,13 @@ class PluginServer(QObject):
             self._refresh_allowed_roots_cache()
         self._grant_paths_from_payload(tasks_data)
 
-        # Muse 走 CDP nativeFileInputUpload / 二进制 HTTP 直读，彻底跳过 Base64 预编码
+        # Muse / Gemini 视频走 CDP nativeFileInputUpload / 二进制 HTTP 直读，彻底跳过 Base64 预编码
         client_plat = self._platform_group(target_info)
-        all_muse = client_plat == "muse" or (
+        all_zero_b64 = client_plat in ("muse", "gemini") or (
             bool(tasks_data)
-            and all(str((t or {}).get("platform") or "").strip().lower() == "muse" for t in tasks_data)
+            and all(str((t or {}).get("platform") or "").strip().lower() in ("muse", "gemini") for t in tasks_data)
         )
-        if all_muse:
+        if all_zero_b64:
             processed_tasks = [dict(t) for t in (tasks_data or [])]
             payload = {
                 "type": "execute_tasks",
@@ -1814,10 +1901,10 @@ class PluginServer(QObject):
                 target_info["current_batch"] = batch_id
                 target_socket.sendTextMessage(json.dumps(payload, ensure_ascii=False))
                 self.client_updated_signal.emit(target_info)
-                logger.info(f"Sent Muse Batch {batch_id} ({len(processed_tasks)} tasks, zero-base64) to {client_id}")
+                logger.info(f"Sent {client_plat or 'video'} Batch {batch_id} ({len(processed_tasks)} tasks, zero-base64) to {client_id}")
                 return True
             except Exception as e:
-                logger.error(f"Error sending Muse tasks to {client_id}: {e}")
+                logger.error(f"Error sending {client_plat or 'video'} tasks to {client_id}: {e}")
                 target_info["status"] = "idle"
                 return False
 
@@ -2070,8 +2157,14 @@ class PluginServer(QObject):
                 pass
         return ""
 
-    def _find_client_os_hwnd(self, info: dict):
-        """五级定位在线浏览器客户端对应的 OS 窗口句柄（HWND）。"""
+    def _find_client_os_hwnd(self, info: dict, *, strict_tagged_only: bool = False):
+        """
+        定位在线浏览器客户端对应的 OS 窗口句柄（HWND）。
+        - strict_tagged_only=True（工位自动贴合/缩放强制使用）：
+          仅允许匹配窗口标题中明确携带插件唯一实例徽标 `[{instance_id}` 的窗口，
+          证明该窗口确实安装了 FlowCue 插件且当前激活标签页停留在生成任务页；
+          严禁回退按 profile_dir / pid / email 盲猜，彻底杜绝误抓看表格/看文档/未装插件的普通浏览器！
+        """
         try:
             from services import browser_closer as bc
             pid = info.get("browser_pid")
@@ -2083,6 +2176,8 @@ class PluginServer(QObject):
                 tagged = bc.find_windows_by_title_token(f"[{iid}")
                 if tagged:
                     return tagged[0]
+            if strict_tagged_only:
+                return None
             if iname:
                 named = bc.find_windows_by_title_token(f" {iname}]")
                 if len(named) == 1:
@@ -2251,7 +2346,7 @@ class PluginServer(QObject):
                 from services import browser_closer as bc
                 from services.browser_dock_manager import get_browser_dock_manager
 
-                hwnd = self._find_client_os_hwnd(info)
+                hwnd = self._find_client_os_hwnd(info, strict_tagged_only=True)
                 if hwnd is None:
                     return False
                 if slot_idx is not None:
@@ -2291,7 +2386,7 @@ class PluginServer(QObject):
 
             dock = get_browser_dock_manager()
             if dock is not None and dock.enabled and self.get_client(cid) is not None:
-                self.snap_and_zoom_client(cid, allow_assign=True, raise_no_activate=True, retries=False)
+                self.snap_and_zoom_client(cid, allow_assign=False, raise_no_activate=True, retries=False)
         except Exception:
             pass
 
@@ -2303,7 +2398,10 @@ class PluginServer(QObject):
         raise_no_activate: bool = True,
         retries: bool = True,
     ) -> dict:
-        """将在线客户端绑定至全局 4/8 宫格固定工位，执行无置顶窗口贴合并下发独立标签页缩放比例。"""
+        """
+        将已安装并激活插件、停留在生成任务页（或已由任务调度器分配工位）的浏览器贴合至固定工位并缩放。
+        硬性保护：绝不碰未安装插件、未激活插件、或停留在表格/文档等非生成页面的普通浏览器！
+        """
         info = self.get_client(client_id)
         if not info:
             return {"docked": False, "zoomed": False, "slot_index": None, "rect": None, "zoom": None}
@@ -2313,14 +2411,30 @@ class PluginServer(QObject):
         if dock is None or not dock.enabled:
             return {"docked": False, "zoomed": False, "slot_index": None, "rect": None, "zoom": None}
 
-        zoom_factor = dock.zoom_factor
-        if info.get("secondary_tab"):
-            self.send_rpc_action(client_id, "set_tab_zoom", {"zoom": zoom_factor, "docked": True})
-            return {"docked": False, "zoomed": True, "slot_index": None, "rect": None, "zoom": zoom_factor}
-
         pid = self._resolve_profile_id_for_client(info)
         iid = str(info.get("instance_id") or "").strip()
         plat = str(info.get("platform") or "").strip().lower()
+        cur_url = str(info.get("url") or "").strip()
+
+        existing_slot = None
+        if hasattr(dock, "get_slot_for_client"):
+            existing_slot = dock.get_slot_for_client(client_id)
+        if existing_slot is None and pid and hasattr(dock, "get_slot_for_profile"):
+            existing_slot = dock.get_slot_for_profile(pid)
+        has_managed_slot = bool(existing_slot and str(existing_slot.get("owner_id") or "").strip())
+
+        if not iid and not has_managed_slot:
+            return {"docked": False, "zoomed": False, "slot_index": None, "rect": None, "zoom": None, "reason": "no_plugin_instance"}
+        if cur_url and not is_task_generation_url(cur_url) and not has_managed_slot:
+            return {"docked": False, "zoomed": False, "slot_index": None, "rect": None, "zoom": None, "reason": "not_task_page"}
+
+        zoom_factor = dock.zoom_factor
+        if info.get("secondary_tab"):
+            if has_managed_slot or (cur_url and is_task_generation_url(cur_url)):
+                self.send_rpc_action(client_id, "set_tab_zoom", {"zoom": zoom_factor, "docked": True})
+                return {"docked": False, "zoomed": True, "slot_index": None, "rect": None, "zoom": zoom_factor}
+            return {"docked": False, "zoomed": False, "slot_index": None, "rect": None, "zoom": None, "reason": "secondary_unmanaged"}
+
         eff_allow_assign = bool(allow_assign)
         if eff_allow_assign and not pid and hasattr(dock, "has_unbound_wave_slot") and dock.has_unbound_wave_slot(plat):
             # 若存在尚未绑定的同平台波次预留槽，暂不给未解析出 profile_id 的早期 online 事件另开孤儿槽，
@@ -2369,7 +2483,11 @@ class PluginServer(QObject):
         return {"docked": True, "zoomed": True, "snapped": snapped, "slot_index": slot_idx, "rect": rect, "zoom": zoom_factor}
 
     def tile_all_online_clients(self, *, raise_no_activate: bool = True) -> tuple[int, int]:
-        """一键将当前所有在线浏览器整理归位至固定工位并同步网页缩放比例。返回 (成功归位数, 超出工位上限数)。"""
+        """
+        一键整理并校准当前**已绑定受管工位**的在线生成浏览器（allow_assign=False）：
+        严格跳过未安装插件、未激活插件、非受管手动浏览、以及停留在表格/文档等非生成页面的窗口！
+        返回 (成功归位数, 跳过或超出上限数)。
+        """
         online = list(self.get_online_clients() or [])
         try:
             from services.browser_dock_manager import get_browser_dock_manager
@@ -2387,7 +2505,7 @@ class PluginServer(QObject):
             cid = str(info.get("client_id") or "").strip()
             if not cid:
                 continue
-            res = self.snap_and_zoom_client(cid, allow_assign=True, raise_no_activate=raise_no_activate, retries=False)
+            res = self.snap_and_zoom_client(cid, allow_assign=False, raise_no_activate=raise_no_activate, retries=False)
             if info.get("secondary_tab"):
                 continue
             if res.get("docked"):
@@ -2465,7 +2583,7 @@ class PluginServer(QObject):
             if dock_enabled and not info.get("layout_verified"):
                 res = self.snap_and_zoom_client(
                     client_id,
-                    allow_assign=True,
+                    allow_assign=False,
                     raise_no_activate=True,
                     retries=False,
                 )

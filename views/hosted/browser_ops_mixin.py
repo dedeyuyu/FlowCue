@@ -76,7 +76,8 @@ class BrowserOpsMixin:
             act_eng = self._active_hosted_engine() if hasattr(self, "_active_hosted_engine") else ("muse" if (hasattr(self, "_is_muse_engine") and self._is_muse_engine()) else "flow")
             plat_hint = (
                 "Muse 页面 (muse.ai)" if act_eng == "muse"
-                else ("Google Vids 页面 (docs.google.com/videos)" if act_eng == "vids" else "Flow 项目")
+                else ("Gemini 页面 (gemini.google.com)" if act_eng == "gemini"
+                      else ("Google Vids 页面 (docs.google.com/videos)" if act_eng == "vids" else "Flow 项目"))
             )
             QMessageBox.information(self, "提示", f"该浏览器当前未连接（可能已关闭或页面不在 {plat_hint}）。")
             return
@@ -196,7 +197,7 @@ class BrowserOpsMixin:
             return True
         ok = self.plugin_server.start()
         if ok:
-            self._log("🔌 已开启识别：已打开 Flow / Vids / Muse 页面的浏览器插件会在约 5~10 秒内自动连接（注意左上角引擎下拉需切换对应平台）。")
+            self._log("🔌 已开启识别：已打开 Flow / Vids / Muse / Gemini 页面的浏览器插件会在约 5~10 秒内自动连接（注意左上角引擎下拉需切换对应平台）。")
         else:
             QMessageBox.warning(self, "开启失败", "无法开启识别：端口 18188 / 8000 / 8765 均被占用。\n请关闭占用端口的程序或重启 FlowCue 后重试。")
         self._update_recognize_btn()
@@ -255,6 +256,7 @@ class BrowserOpsMixin:
     def _refresh_points_after_connect(self):
         self.btn_refresh.setEnabled(True)
         is_muse = hasattr(self, "_is_muse_engine") and self._is_muse_engine()
+        is_gemini = hasattr(self, "_is_gemini_engine") and self._is_gemini_engine()
         is_vids = (hasattr(self, "_active_hosted_engine") and self._active_hosted_engine() == "vids")
         if is_vids:
             clients = self._clients()
@@ -271,8 +273,19 @@ class BrowserOpsMixin:
         if not self._clients():
             if is_muse:
                 QMessageBox.information(self, "提示", "当前没有已连接的 Muse 浏览器。\n请确认浏览器已打开 https://muse.ai/thread/new，并已刷新最新 FlowCue 插件。")
+            elif is_gemini:
+                QMessageBox.information(self, "提示", "当前没有已连接的 Gemini 浏览器。\n请确认浏览器已打开 https://gemini.google.com/app，并已刷新最新 FlowCue 插件。")
             else:
                 QMessageBox.information(self, "提示", "当前没有已连接的浏览器。\n请确认浏览器已打开 Google Flow 项目页面，并已安装最新插件。")
+            return
+        if is_gemini:
+            try:
+                n = self.plugin_server.query_all_clients_points(platform="gemini")
+            except TypeError:
+                n = self.plugin_server.query_all_clients_points()
+            self._log(f"💎 已向 {n} 个 Gemini 浏览器发送状态自检指令...")
+            self.btn_refresh.setEnabled(False)
+            QTimer.singleShot(2500, lambda: (self.btn_refresh.setEnabled(True), self.refresh_all(), self._log_marks()))
             return
         if is_muse:
             try:
@@ -315,6 +328,19 @@ class BrowserOpsMixin:
                 else:
                     cooling += 1
             self._log(f"🎨 Muse 浏览器状态刷新完成：在线 {len(clients)} 个（可用 {avail} · 冷却中 {cooling} · 未登录 {not_login}）")
+            return
+        if hasattr(self, "_is_gemini_engine") and self._is_gemini_engine():
+            clients = [c for c in self._clients() if not c.get("secondary_tab")]
+            avail, cooling, not_login = 0, 0, 0
+            for c in clients:
+                ok_g, reason_g = self._is_gemini_client_available(c)
+                if ok_g:
+                    avail += 1
+                elif "未登录" in reason_g:
+                    not_login += 1
+                else:
+                    cooling += 1
+            self._log(f"💎 Gemini 浏览器状态刷新完成：在线 {len(clients)} 个（可用 {avail} · 冷却中 {cooling} · 未登录 {not_login}）")
             return
         low = [c for c in self._clients() if self._is_low(c)]
         unk = [c for c in self._clients() if not c.get("points_known")]

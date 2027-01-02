@@ -159,6 +159,11 @@ ICON_PATHS: dict[str, str] = {
         '<rect width="18" height="18" x="3" y="3" rx="2"/>'
         '<path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 9v12"/>'
     ),
+    "package": (
+        '<path d="m7.5 4.27 9 5.15"/>'
+        '<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/>'
+        '<path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>'
+    ),
     "terminal": (
         '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>'
     ),

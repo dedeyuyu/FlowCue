@@ -117,10 +117,13 @@ async def analyze_pack_json(req: AnalyzeJsonReq) -> dict[str, Any]:
 
 
 @router.post("/packs/extract-ipynb")
-async def extract_pack_ipynb(req: ExtractIpynbReq) -> dict[str, Any]:
+async def extract_pack_ipynb(req: ExtractIpynbReq, request: Request) -> dict[str, Any]:
+    ctx = _ctx(request)
     target: Any = req.ipynb_json
     if target is None and req.ipynb_path.strip():
-        p = Path(req.ipynb_path.strip())
+        ok_i, p, err_i = ctx.path_guard.validate_safe_external_path(req.ipynb_path.strip(), allowed_exts={".ipynb"})
+        if not ok_i or p is None:
+            raise HTTPException(status_code=403, detail=err_i or "无效的 .ipynb 路径")
         if not p.is_file():
             raise HTTPException(status_code=404, detail="未找到 .ipynb 文件")
         target = p

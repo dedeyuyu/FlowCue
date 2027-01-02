@@ -13,6 +13,7 @@ import {
   Layers,
   Moon,
   Music,
+  Package,
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
@@ -68,6 +69,7 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
     title: '帮助与教程',
     items: [
       { id: 'tutorials', label: '使用教程', icon: <PlayCircle className="w-4 h-4 shrink-0" />, ready: true },
+      { id: 'skill_pack', label: '技能包', icon: <Package className="w-4 h-4 shrink-0" />, ready: true },
     ],
   },
 ];

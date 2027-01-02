@@ -250,12 +250,59 @@ class PathGuard:
             return True
         return False
 
+    @staticmethod
+    def _is_sensitive_or_system_root(resolved: Path, data_dir: Path) -> bool:
+        norm_res = _norm_path_key(resolved)
+        norm_data = _norm_path_key(data_dir)
+        # Never block FlowCue's own data_dir or subdirs inside it (except .ssh/.aws/.gnupg)
+        parts_lower = [pt.lower() for pt in resolved.parts]
+        if any(seg in parts_lower for seg in (".ssh", ".aws", ".gnupg")):
+            return True
+        if norm_res == norm_data or norm_res.startswith(norm_data + os.sep):
+            return False
+        # Block drive roots / filesystem root (e.g. C:\ or /)
+        if resolved.parent == resolved:
+            return True
+        # Block user home itself (subdirs like ~/Downloads/Flow or ~/Projects are fine)
+        try:
+            home_resolved = Path.home().resolve()
+            if norm_res == _norm_path_key(home_resolved):
+                return True
+        except OSError:
+            pass
+        # Block critical Windows / OS top-level dirs
+        if os.name == "nt":
+            if len(parts_lower) == 2 and parts_lower[1] in (
+                "windows",
+                "program files",
+                "program files (x86)",
+                "programdata",
+                "users",
+                "system volume information",
+                "$recycle.bin",
+            ):
+                return True
+            for env_k in ("APPDATA", "LOCALAPPDATA"):
+                ev = str(os.environ.get(env_k) or "").strip()
+                if ev:
+                    try:
+                        if norm_res == _norm_path_key(Path(ev).resolve()):
+                            return True
+                    except OSError:
+                        pass
+        else:
+            if norm_res in ("/etc", "/usr", "/bin", "/sbin", "/var", "/proc", "/sys", "/dev", "/root", "/home"):
+                return True
+        return False
+
     def register_root(self, root_path: str | Path, *, persist: bool = True, source: str = "user") -> None:
         if self.is_unc_or_unsafe(root_path):
             return
         try:
             resolved = Path(root_path).resolve()
         except OSError:
+            return
+        if self._is_sensitive_or_system_root(resolved, self._data_dir):
             return
         with self._lock:
             self._dynamic_roots.add(_norm_path_key(resolved))
@@ -285,6 +332,34 @@ class PathGuard:
             if p and not self.is_unc_or_unsafe(p):
                 roots.add(_norm_path_key(p))
         return list(roots)
+
+    def validate_safe_external_path(
+        self,
+        target_path: str | Path,
+        *,
+        allowed_exts: set[str] | frozenset[str] | None = None,
+    ) -> tuple[bool, Path | None, str]:
+        """Validates a user-picked local path against UNC, traversal, symlinks, and sensitive/system dirs."""
+        raw = str(target_path or "").strip()
+        if self.is_unc_or_unsafe(raw):
+            return False, None, "安全拦截：禁止访问网络共享 (UNC) 或非法路径"
+        p = Path(raw)
+        if not p.is_absolute():
+            return False, None, "安全拦截：路径必须是绝对路径"
+        if ".." in p.parts:
+            return False, None, "安全拦截：路径包含非法目录穿越 (..)"
+        try:
+            if p.is_symlink():
+                return False, None, "安全拦截：禁止访问符号链接"
+            resolved = p.resolve()
+        except OSError as exc:
+            return False, None, f"无效路径: {exc}"
+        if self._is_sensitive_or_system_root(resolved, self._data_dir):
+            return False, None, "安全拦截：禁止访问系统目录或敏感凭据目录"
+        # Check parent dirs against .ssh/.aws/.gnupg already handled by _is_sensitive_or_system_root
+        if allowed_exts is not None and resolved.suffix.lower() not in allowed_exts:
+            return False, None, f"不支持的文件扩展名: {resolved.suffix}"
+        return True, resolved, ""
 
     def is_allowed_path(self, target_path: str | Path, *, require_media_ext: bool = False) -> tuple[bool, Path | None, str]:
         raw = str(target_path or "").strip()

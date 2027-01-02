@@ -13,7 +13,7 @@
   const host = String((typeof location !== "undefined" && location.hostname) || "").toLowerCase();
   if (!(host === "muse.ai" || host.endsWith(".muse.ai"))) return;
 
-  const MUSE_SCRIPT_VERSION = "2.1.68";
+  const MUSE_SCRIPT_VERSION = "2.1.72";
   const MUSE_NEW_THREAD_URL = "https://muse.ai/thread/new";
   const DEFAULT_VIDEO_WAIT_MS = 15 * 60 * 1000; // 15 min per video watchdog (typical 2~10 min)
   const STORAGE_KEY = "flowcue_muse_state_v1";
@@ -682,7 +682,82 @@
     return Array.from(logEl.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-video"]'));
   }
 
+  const MUSE_UNLINKED_REASON = "Muse已解除关联（需提交工单），按未登录处理";
+  const MUSE_UNLINKED_STRONG_RE = /Muse\s*已解除关联|已解除关联\s*Muse|请提交反馈工单来重新关联|重新关联\s*Muse|为保护你的信息[\s\S]{0,40}解除关联|muse\s*(?:has\s*been\s*)?unlinked|unlinked\s*muse|re-?link\s*muse|submit\s*(?:a\s*)?feedback\s*ticket\s*to\s*re-?link/i;
+  const MUSE_UNLINKED_PAGE_RE = /Muse\s*已解除关联|已解除关联\s*Muse|提交反馈工单|提交工单|重新关联\s*Muse|为保护你的信息[\s\S]{0,40}解除关联|submit\s*(?:a\s*)?(?:feedback\s*)?ticket|re-?link\s*muse|muse\s*(?:has\s*been\s*)?unlinked|unlinked\s*muse/i;
+
+  function readNonPanelPageText(maxLen = 2500) {
+    if (typeof document === "undefined" || !document.body) return "";
+    try {
+      const children = document.body.childNodes;
+      if (children && children.length) {
+        const parts = [];
+        let total = 0;
+        for (const node of children) {
+          if (!node) continue;
+          if (node.nodeType === 1) {
+            if (node.id === "muse-panel-root" || node.closest?.("#muse-panel-root")) continue;
+            const tag = String(node.tagName || "").toUpperCase();
+            if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") continue;
+          } else if (node.nodeType !== 3) {
+            continue;
+          }
+          const txt = String(node.innerText ?? node.textContent ?? "").trim();
+          if (!txt) continue;
+          parts.push(txt);
+          total += txt.length;
+          if (total >= maxLen) break;
+        }
+        return parts.join(" ").slice(0, maxLen);
+      }
+      return String(document.body.innerText || "").slice(0, maxLen);
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function detectMuseDisabledOrUnlinkedState() {
+    if (typeof document === "undefined") return null;
+    try {
+      const disabledSelectors = [
+        "#hatch-disabled-vm-title",
+        '[data-pel-impression="vm_disabled_state_impression"]',
+        '[data-pel-click="vm_disabled_submit_ticket_click"]'
+      ];
+      for (const sel of disabledSelectors) {
+        const nodes = document.querySelectorAll ? document.querySelectorAll(sel) : [];
+        for (const el of nodes) {
+          if (!el || el.closest?.("#muse-panel-root")) continue;
+          return { unlinked: true, reason: MUSE_UNLINKED_REASON };
+        }
+      }
+      const containers = document.querySelectorAll
+        ? document.querySelectorAll('section, [role="dialog"], [role="alertdialog"], [role="alert"], main')
+        : [];
+      for (const el of containers) {
+        if (!el || el.closest?.("#muse-panel-root")) continue;
+        if (el.closest?.('[role="log"], [data-message-role]')) continue;
+        const txt = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 1000);
+        if (!txt) continue;
+        if (MUSE_UNLINKED_STRONG_RE.test(txt)) {
+          return { unlinked: true, reason: MUSE_UNLINKED_REASON };
+        }
+      }
+      if (!getComposerTextarea()) {
+        const pageText = readNonPanelPageText(2500).replace(/\s+/g, " ").trim();
+        if (pageText && MUSE_UNLINKED_PAGE_RE.test(pageText)) {
+          return { unlinked: true, reason: MUSE_UNLINKED_REASON };
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function detectMuseLoginState() {
+    const unlinked = detectMuseDisabledOrUnlinkedState();
+    if (unlinked && unlinked.unlinked) {
+      return { loggedIn: false, reason: unlinked.reason || MUSE_UNLINKED_REASON, unlinked: true };
+    }
     const hasLoggedInNav = !!(
       document.querySelector('[data-testid="hatch-nav-chat"]') ||
       document.querySelector('[data-testid="hatch-dock-more"]') ||
@@ -691,21 +766,57 @@
     if (hasLoggedInNav) {
       return { loggedIn: true, reason: "" };
     }
-    const bodyText = String(document.body?.innerText || "").slice(0, 1200);
+    const bodyText = readNonPanelPageText(1200);
     if (/登录或创建账户|手机号或邮箱|Sign in|Log in|Create account|Continue with/i.test(bodyText)) {
       return { loggedIn: false, reason: "Muse 页面处于登录页，请先登录账号" };
     }
     return { loggedIn: null, reason: "页面加载中" };
   }
 
+  const GENERIC_MUSE_NAMES_RE = /^(?:muse(?:\s*ai)?|new\s*thread|新对话|新旁聊|chat|home|untitled|loading|加载中|对话)$/i;
+
+  function _isMeaningfulMuseName(raw) {
+    const s = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!s || s.length < 2 || s.length > 40) return false;
+    if (GENERIC_MUSE_NAMES_RE.test(s)) return false;
+    return true;
+  }
+
   function readMuseAgentName() {
     try {
+      // 1) 优先探测侧边栏/顶栏/账户区中非通用词的 Muse/智能体名称（严格排除聊天区与悬浮控制台）
+      if (typeof document !== "undefined" && document.querySelectorAll) {
+        const selectors = [
+          '[data-testid*="profile-name"]',
+          '[data-testid*="agent-name"]',
+          '[data-testid*="account-name"]',
+          '[data-testid*="workspace-name"]',
+          'header [aria-label*="账户"], header [aria-label*="账号"], header [aria-label*="profile" i]',
+          'nav [data-testid*="user"] span, aside [data-testid*="user"] span'
+        ];
+        for (const sel of selectors) {
+          const nodes = document.querySelectorAll(sel);
+          for (const el of nodes) {
+            if (!el || el.closest?.("#muse-panel-root") || el.closest?.('[role="log"], [data-message-role]')) continue;
+            const txt = String(el.innerText || el.textContent || el.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+            if (_isMeaningfulMuseName(txt)) return txt;
+          }
+        }
+      }
+      // 2) 回退：解析网页标题（严格过滤 "Muse" / "New Thread" 等通用词）
       const title = String(document.title || "")
         .replace(/^📍+\s*/, "")
         .replace(/^\[[^\]]+\]\s*/, "")
         .trim();
-      const m = title.match(/[—\-|]\s*(.+)$/);
-      if (m && m[1] && m[1].trim().length <= 40) return m[1].trim();
+      const parts = title.split(/\s*[—\-|]\s*/).map((p) => p.trim()).filter(Boolean);
+      if (parts.length >= 2) {
+        const tail = parts[parts.length - 1];
+        if (_isMeaningfulMuseName(tail)) return tail;
+        const head = parts[0];
+        if (_isMeaningfulMuseName(head)) return head;
+        return "";
+      }
+      if (_isMeaningfulMuseName(title)) return title;
     } catch (_) {}
     return "";
   }
@@ -779,6 +890,7 @@
     }
     return {
       account_name: agentName,
+      muse_detected_name: agentName,
       logged_in: login.loggedIn,
       login_reason: login.reason || "",
       muse_cooldown: cooling,
@@ -803,7 +915,9 @@
     while (Date.now() - start < timeoutMs) {
       if (isStopRequested) return { ok: false, stopped: true, hasTextarea: false, hasFileInput: false };
       const login = detectMuseLoginState();
-      if (login.loggedIn === false) return { ok: false, notLoggedIn: true, hasTextarea: false, hasFileInput: false };
+      if (login.loggedIn === false) {
+        return { ok: false, notLoggedIn: true, reason: login.reason || "", hasTextarea: false, hasFileInput: false };
+      }
       const hasTa = !!getComposerTextarea();
       const hasFile = !!getComposerFileInput();
       if (hasTa && (!needFileInput || hasFile)) {
@@ -825,6 +939,10 @@
         try { onProgress?.(hint); } catch (_) {}
       }
       await delay(350);
+    }
+    const finalLogin = detectMuseLoginState();
+    if (finalLogin.loggedIn === false) {
+      return { ok: false, notLoggedIn: true, reason: finalLogin.reason || "", hasTextarea: false, hasFileInput: false };
     }
     const hasTa = !!getComposerTextarea();
     const hasFile = !!getComposerFileInput();
@@ -1357,8 +1475,9 @@
 
     while (Date.now() - waitStart < maxWaitSendReadyMs) {
       if (isStopRequested) return { ok: false, error: "任务已停止" };
-      if (detectMuseLoginState().loggedIn === false) {
-        return { ok: false, error: "Muse 登录已失效" };
+      const loginNow = detectMuseLoginState();
+      if (loginNow.loggedIn === false) {
+        return { ok: false, notLoggedIn: true, error: loginNow.reason || "Muse 登录已失效" };
       }
       const attSt = expectedAttachments > 0 ? inspectAttachmentUploadState() : { count: 0, loadingCount: 0, errorCount: 0 };
       if (attSt.errorCount > 0) {
@@ -2567,7 +2686,267 @@
   // ----------------------------------------------------
   // 8. 单条任务完整执行引擎 + 串行队列执行器
   // ----------------------------------------------------
+  const PERMISSION_ALLOW_BTN_RE = /^(?:允许|同意|继续|确认允许|allow|approve|continue|permit|yes,?\s*allow)$/i;
+
+  function tryClickMusePermissionAllowButton() {
+    if (typeof document === "undefined" || !document.querySelectorAll) return false;
+    try {
+      const containers = Array.from(
+        document.querySelectorAll('[role="dialog"], [role="alertdialog"], [data-message-role="assistant"], main')
+      );
+      const seen = new Set();
+      for (const root of containers) {
+        if (!root || root.closest?.("#muse-panel-root")) continue;
+        const buttons = root.querySelectorAll("button, [role='button']");
+        for (const btn of buttons) {
+          if (!btn || seen.has(btn) || btn.closest?.("#muse-panel-root")) continue;
+          seen.add(btn);
+          if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+          if (!isVisible(btn) && !isDomNotHidden(btn)) continue;
+          const label = String(btn.innerText || btn.textContent || btn.getAttribute?.("aria-label") || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (label && PERMISSION_ALLOW_BTN_RE.test(label)) {
+            try { btn.click(); } catch (_) {}
+            pushLog(`✅ 观察窗内自动点击了权限允许按钮（「${label}」）`);
+            return true;
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function _readCleanThreadUrl() {
+    try {
+      const u = new URL(location.href);
+      if (u.hash && u.hash.includes("fc_pid=")) {
+        u.hash = u.hash.replace(/(^#|&)fc_pid=[^&]+/g, "").replace(/^#&/, "#");
+        if (u.hash === "#") u.hash = "";
+      }
+      return u.toString();
+    } catch (_) {
+      return String(location?.href || "");
+    }
+  }
+
+  async function executeFastAsyncMuseTask(task, { statusHook = null } = {}) {
+    const label = task.segment_name || task.name || getTaskDisplayFilename(task);
+    currentActiveTask = task;
+    persistLastTaskMeta(task);
+    const emit = (st) => {
+      if (st && st.phase) currentTaskPhase = String(st.phase);
+      try { statusHook?.(st); } catch (_) {}
+    };
+
+    const loginCheck = detectMuseLoginState();
+    if (loginCheck.loggedIn === false) {
+      return {
+        status: "failed",
+        fast_async: true,
+        error_code: "NOT_LOGGED_IN",
+        logged_in: false,
+        message: loginCheck.reason || "Muse 页面未登录"
+      };
+    }
+
+    const preQuota = detectMusePageQuotaExhausted();
+    if (preQuota && preQuota.exhausted) {
+      saveCooldownState(preQuota.resetAtMs, preQuota.reason);
+      pushLog(`❄️ [${label}] 快派前已检测到额度上限：${preQuota.reason}`, "warn");
+      return {
+        status: "failed",
+        fast_async: true,
+        error_code: "QUOTA_EXHAUSTED",
+        quota_exhausted: true,
+        reset_at_ts: Math.floor(preQuota.resetAtMs / 1000),
+        message: preQuota.reason
+      };
+    }
+
+    const imagePaths = extractOrderedImagePaths(task);
+    emit({
+      task_id: task.task_id,
+      row: task.row,
+      status: "running",
+      phase: "accepted",
+      message: `快派已接单（${imagePaths.length}图），正在激活窗口并准备发单...`
+    });
+    await activateMuseWindow("极速快派前激活", { force: true });
+
+    const readyInfo = await waitForComposerReady(30000, {
+      needFileInput: imagePaths.length > 0,
+      onProgress: (msg) => emit({ task_id: task.task_id, row: task.row, status: "running", phase: "accepted", message: msg })
+    });
+    if (!readyInfo || !readyInfo.ok) {
+      if (readyInfo?.stopped || isStopRequested) {
+        return { status: "stopped", fast_async: true, error_code: "STOPPED", message: "任务已手动停止" };
+      }
+      const latestLogin = detectMuseLoginState();
+      if (readyInfo?.notLoggedIn || latestLogin.loggedIn === false) {
+        return {
+          status: "failed",
+          fast_async: true,
+          error_code: "NOT_LOGGED_IN",
+          logged_in: false,
+          message: readyInfo?.reason || latestLogin.reason || "Muse 页面未登录"
+        };
+      }
+      return {
+        status: "failed",
+        fast_async: true,
+        error_code: "PAGE_NOT_READY",
+        message: "30 秒内未检测到 Muse 输入框或上传控件"
+      };
+    }
+
+    let uploadedCount = 0;
+    if (imagePaths.length > 0) {
+      liveStatusText = `快派上传 ${imagePaths.length} 张图`;
+      updatePanelToggleBadge();
+      emit({ task_id: task.task_id, row: task.row, status: "running", phase: "uploading", message: `正在上传 ${imagePaths.length} 张参考图...` });
+      const upRes = await uploadMuseImagesInOrder(imagePaths, {
+        onProgress: (msg) => emit({ task_id: task.task_id, row: task.row, status: "running", phase: "uploading", message: msg })
+      });
+      if (!upRes.ok) {
+        return { status: "failed", fast_async: true, error_code: "UPLOAD_FAILED", message: upRes.error || "参考图上传失败" };
+      }
+      uploadedCount = upRes.count;
+    }
+
+    const dispatchPrompt = String(task.fast_dispatch_prompt || "").trim() || buildMuseWrappedPrompt(task, uploadedCount);
+    if (!dispatchPrompt) {
+      return { status: "failed", fast_async: true, error_code: "EMPTY_PROMPT", message: "极速快派提示词为空" };
+    }
+
+    const baselineAssistantCount = getAssistantBubbles().length;
+    const baselineVideoCardCount = getChatVideoCards().length;
+    liveStatusText = `快派发送 (${label})`;
+    updatePanelToggleBadge();
+    emit({ task_id: task.task_id, row: task.row, status: "running", phase: "sending", message: `正在发送快派指令（${uploadedCount}图）...` });
+
+    const sendRes = await fillComposerAndSend(dispatchPrompt, {
+      expectedAttachments: uploadedCount,
+      onProgress: (msg) => emit({ task_id: task.task_id, row: task.row, status: "running", phase: "sending", message: msg })
+    });
+    if (!sendRes.ok) {
+      if (isStopRequested) return { status: "stopped", fast_async: true, error_code: "STOPPED", message: "任务已手动停止" };
+      if (sendRes.notLoggedIn) {
+        return { status: "failed", fast_async: true, error_code: "NOT_LOGGED_IN", logged_in: false, message: sendRes.error || "Muse 未登录" };
+      }
+      return { status: "failed", fast_async: true, error_code: "SEND_FAILED", message: sendRes.error || "快派指令发送失败" };
+    }
+
+    const sentAtMs = Date.now();
+    const observeSec = Math.max(5, Math.min(60, Number(task.observe_sec || 20)));
+    let threadUrl = _readCleanThreadUrl();
+    let clickedAllowOnce = false;
+    liveStatusText = `快派观察 (${observeSec}s)`;
+    updatePanelToggleBadge();
+    emit({
+      task_id: task.task_id,
+      row: task.row,
+      status: "running",
+      phase: "observing",
+      thread_url: threadUrl,
+      message: `已发送指令，进入 ${observeSec} 秒短观察窗（检测额度/允许弹窗）...`
+    });
+
+    const obsDeadline = sentAtMs + observeSec * 1000;
+    while (!isStopRequested && Date.now() < obsDeadline) {
+      const curUrl = _readCleanThreadUrl();
+      if (curUrl && !curUrl.toLowerCase().includes("/thread/new")) {
+        threadUrl = curUrl;
+      }
+      const loginNow = detectMuseLoginState();
+      if (loginNow.loggedIn === false) {
+        return {
+          status: "failed",
+          fast_async: true,
+          error_code: "NOT_LOGGED_IN",
+          logged_in: false,
+          thread_url: threadUrl,
+          message: loginNow.reason || "观察窗内检测到 Muse 退出登录"
+        };
+      }
+      const snap = inspectMuseReplySnapshot(baselineAssistantCount, baselineVideoCardCount, sentAtMs);
+      if (snap.kind === "QUOTA_EXHAUSTED") {
+        const cooldownUntilMs = snap.resetAtMs > Date.now() ? snap.resetAtMs : (Date.now() + 7 * 24 * 3600 * 1000);
+        saveCooldownState(cooldownUntilMs, snap.reason || "Muse 额度已用完");
+        return {
+          status: "failed",
+          fast_async: true,
+          error_code: "QUOTA_EXHAUSTED",
+          quota_exhausted: true,
+          reset_at_ts: Math.floor(cooldownUntilMs / 1000),
+          thread_url: threadUrl,
+          message: snap.reason || "观察窗内检测到额度耗尽"
+        };
+      }
+      if (snap.kind === "MODERATION_BLOCKED") {
+        return {
+          status: "failed",
+          fast_async: true,
+          error_code: "MODERATION_BLOCKED",
+          moderation_blocked: true,
+          thread_url: threadUrl,
+          message: snap.reason || "观察窗内触发内容审核限制"
+        };
+      }
+      if (snap.kind === "ACCOUNT_RESTRICTED") {
+        return {
+          status: "failed",
+          fast_async: true,
+          error_code: snap.errorCode || "ACCOUNT_RESTRICTED",
+          account_restricted: true,
+          thread_url: threadUrl,
+          message: snap.reason || "账号受限"
+        };
+      }
+      if (!clickedAllowOnce && tryClickMusePermissionAllowButton()) {
+        clickedAllowOnce = true;
+      }
+      await delay(1500);
+    }
+
+    // 发完观察期后、关闭窗口前，再补发一句防偷懒催促
+    const nudgeText = String(task.nudge_text || "").trim();
+    if (task.send_nudge !== false && nudgeText && !isStopRequested) {
+      liveStatusText = "补发催促中";
+      updatePanelToggleBadge();
+      emit({
+        task_id: task.task_id,
+        row: task.row,
+        status: "running",
+        phase: "nudging",
+        thread_url: threadUrl,
+        message: "正在补发防偷懒催促指令..."
+      });
+      await fillComposerAndSend(nudgeText, { expectedAttachments: 0 });
+      await delay(2500);
+      const afterNudgeUrl = _readCleanThreadUrl();
+      if (afterNudgeUrl && !afterNudgeUrl.toLowerCase().includes("/thread/new")) {
+        threadUrl = afterNudgeUrl;
+      }
+    }
+
+    const elapsedSec = Math.round((Date.now() - sentAtMs) / 1000);
+    pushLog(`🚀 [${label}] 极速快派已完成（观察 ${observeSec}s + 催促），交由 Muse 云端执行并填表`);
+    return {
+      status: "dispatched",
+      fast_async: true,
+      thread_url: threadUrl,
+      muse_name: String(task.assigned_muse_name || ""),
+      clicked_allow: clickedAllowOnce,
+      elapsed_sec: elapsedSec,
+      message: "已完成发单、观察窗与催促，交由 Muse 云端执行并填表"
+    };
+  }
+
   async function executeSingleMuseTask(task, { statusHook = null, retryAttempt = 0 } = {}) {
+    if (task && String(task.dispatch_mode || "").toLowerCase() === "fast_async") {
+      return executeFastAsyncMuseTask(task, { statusHook });
+    }
     const label = task.segment_name || task.name || getTaskDisplayFilename(task);
     const maxRetries = Math.max(0, Number(settings.retryOnTempError ?? 2));
     currentActiveTask = task;
@@ -2654,8 +3033,14 @@
       if (readyInfo?.stopped || isStopRequested) {
         return { status: "stopped", error_code: "STOPPED", message: "任务已手动停止" };
       }
-      if (readyInfo?.notLoggedIn || detectMuseLoginState().loggedIn === false) {
-        return { status: "failed", error_code: "NOT_LOGGED_IN", logged_in: false, message: "Muse 页面未登录" };
+      const latestLogin = detectMuseLoginState();
+      if (readyInfo?.notLoggedIn || latestLogin.loggedIn === false) {
+        return {
+          status: "failed",
+          error_code: "NOT_LOGGED_IN",
+          logged_in: false,
+          message: readyInfo?.reason || latestLogin.reason || "Muse 页面未登录"
+        };
       }
       const readyReason = (readyInfo?.hasTextarea && !readyInfo?.hasFileInput)
         ? "30 秒内未检测到 Muse 文件上传控件 (input[type=file])，可能页面连接未就绪"
@@ -2694,6 +3079,10 @@
       });
       if (!upRes.ok) {
         if (isStopRequested) return { status: "stopped", error_code: "STOPPED", message: "任务已手动停止" };
+        const loginAfterUp = detectMuseLoginState();
+        if (loginAfterUp.loggedIn === false) {
+          return { status: "failed", error_code: "NOT_LOGGED_IN", logged_in: false, message: loginAfterUp.reason || "Muse 页面未登录" };
+        }
         return retryOrFail("UPLOAD_FAILED", upRes.error || "参考图上传失败", { clearComposer: true, backoffMs: 6000 });
       }
       uploadedCount = upRes.count;
@@ -2728,6 +3117,10 @@
     });
     if (!sendRes.ok) {
       if (isStopRequested) return { status: "stopped", error_code: "STOPPED", message: "任务已手动停止" };
+      const loginAfterSend = detectMuseLoginState();
+      if (sendRes.notLoggedIn || loginAfterSend.loggedIn === false) {
+        return { status: "failed", error_code: "NOT_LOGGED_IN", logged_in: false, message: sendRes.error || loginAfterSend.reason || "Muse 页面未登录" };
+      }
       return retryOrFail("SEND_FAILED", sendRes.error || "发送提示词未生效", { clearComposer: true, backoffMs: 6000 });
     }
 
@@ -2904,12 +3297,13 @@
           if (isStopRequested || isDrainStopRequested) break;
 
           const t = tasks[idx];
-          if (!t || t.status === "success") continue;
+          if (!t || t.status === "success" || t.status === "dispatched") continue;
           if (batchId && !t.batch_id) t.batch_id = batchId;
           persistLastTaskMeta(t);
 
+          const isFastAsyncTask = String(t.dispatch_mode || "").toLowerCase() === "fast_async";
           // 若当前不是空白的 /thread/new，先激活当前窗口再持久化待续状态并跳往干净的新旁聊页面（防止后台切页卡死！）
-          if (settings.autoNewThread && !isCleanNewThreadPage()) {
+          if (settings.autoNewThread && !isCleanNewThreadPage() && !isFastAsyncTask) {
             await activateMuseWindow("切往新旁聊窗口前激活", { force: true });
             pushLog(`🆕 切往全新空白侧边栏 (${MUSE_NEW_THREAD_URL}) 执行下一条...`);
             savePendingResume({
@@ -3002,6 +3396,7 @@
         stopped: isStopRequested,
         drain_stopped: drainStoppedFlag,
         quota_exhausted: quotaExhausted,
+        fast_async: results.some((r) => r && r.fast_async === true),
         ...(quotaMeta ? {
           error_code: "QUOTA_EXHAUSTED",
           reset_at_raw: quotaMeta.reset_at_raw || "",
@@ -3370,6 +3765,8 @@
     let _applyingTitle = false;
     let _titleObserver = null;
     let _readinessTimer = null;
+    let _unlinkedWatchTimer = null;
+    let _lastReportedLoggedIn = undefined;
 
     let launchProfileId = readPersistedLaunchPid();
     try {
@@ -3441,6 +3838,21 @@
           sendOnline();
         }
       }, 1000);
+    }
+
+    function startUnlinkedWatcher() {
+      if (_unlinkedWatchTimer) return;
+      _unlinkedWatchTimer = setInterval(() => {
+        if (socket == null || socket.readyState !== 1) {
+          clearInterval(_unlinkedWatchTimer);
+          _unlinkedWatchTimer = null;
+          return;
+        }
+        const li = detectMuseLoginState();
+        if (li.loggedIn === false && _lastReportedLoggedIn !== false) {
+          sendOnline();
+        }
+      }, 2000);
     }
 
     class RelayWebSocket {
@@ -3535,6 +3947,7 @@
     function sendOnline() {
       applyTitleBadge();
       const acct = readMuseAccountInfo();
+      _lastReportedLoggedIn = acct.logged_in;
       send({
         type: "online",
         platform: "muse",
@@ -3542,6 +3955,7 @@
         client_id: clientId,
         email: acct.account_name || "",
         name: acct.account_name || "",
+        muse_detected_name: acct.muse_detected_name || acct.account_name || "",
         url: cleanCurrentUrl(),
         ext_version: MUSE_SCRIPT_VERSION,
         status: runningPromise ? "busy" : "idle",
@@ -3582,7 +3996,7 @@
       }
       if (firstConn) {
         pushLog(`✅ 已连接 FlowCue 桌面软件 (${wsUrl})`);
-        if (!getComposerTextarea()) {
+        if (!getComposerTextarea() && detectMuseLoginState().loggedIn !== false) {
           // 刚打开的 Muse 标签页可能停在加载转圈，轻唤醒一次以完成 SPA 水合
           sendToExtension("focusMyTab", { silent: true, forceFocus: true }).catch(() => {});
         }
@@ -3633,8 +4047,8 @@
         ...(outcome || {})
       });
 
-      // 单任务正常跑完且未耗尽额度：先激活当前窗口，再自动回到空白 /thread/new，防止后台跳转被限流卡死！
-      if (!outcome?.quota_exhausted && !outcome?.stopped && !outcome?.drain_stopped && !notLoggedItem && settings.autoNewThread) {
+      // 单任务正常跑完且未耗尽额度（且非 fast_async 模式）：先激活当前窗口，再自动回到空白 /thread/new
+      if (!outcome?.fast_async && !outcome?.quota_exhausted && !outcome?.stopped && !outcome?.drain_stopped && !notLoggedItem && settings.autoNewThread) {
         setTimeout(async () => {
           if (!runningPromise && !isCleanNewThreadPage()) {
             await activateMuseWindow("上条完成，切往新旁聊前激活", { force: true });
@@ -3684,6 +4098,7 @@
           email: acct.account_name || "",
           url: curUrl,
           platform: "muse",
+          muse_detected_name: acct.muse_detected_name || acct.account_name || "",
           logged_in: acct.logged_in,
           login_reason: acct.login_reason || "",
           free_quota_available: acct.free_quota_available,
@@ -3694,6 +4109,7 @@
           data: {
             remaining_points: acct.logged_in === false ? 0 : (acct.muse_cooldown ? 0 : 100),
             email: acct.account_name || "",
+            muse_detected_name: acct.muse_detected_name || acct.account_name || "",
             url: curUrl,
             client_id: clientId,
             instance_id: bridgeIdentity.instance_id || "",
@@ -3891,6 +4307,7 @@
         if (socket !== ws || ws.readyState !== 1) return;
         sendOnline();
         startReadinessWatcher();
+        startUnlinkedWatcher();
         send({ type: "ping", client_id: clientId });
         if (!bridgeIdentity.instance_id) {
           setTimeout(async () => {
@@ -3917,6 +4334,8 @@
         desktopMediaToken = "";
         desktopDocked = false;
         if (_readinessTimer) { clearInterval(_readinessTimer); _readinessTimer = null; }
+        if (_unlinkedWatchTimer) { clearInterval(_unlinkedWatchTimer); _unlinkedWatchTimer = null; }
+        _lastReportedLoggedIn = undefined;
         if (!runningPromise) setKeepAwake(false);
         updatePanelToggleBadge();
         if (fastReconnectRequested) {
@@ -3946,12 +4365,16 @@
   window.__museAutomation = {
     version: MUSE_SCRIPT_VERSION,
     MUSE_NEW_THREAD_URL,
+    detectMuseDisabledOrUnlinkedState,
     detectMuseLoginState,
     readMuseAccountInfo,
+    readMuseAgentName,
+    tryClickMusePermissionAllowButton,
     buildMuseWrappedPrompt,
     parseSentinelFromText,
     parseResetAtToEpochMs,
     uploadMuseImagesInOrder,
+    executeFastAsyncMuseTask,
     executeSingleMuseTask,
     runQueue,
     requestMuseStop,

@@ -119,3 +119,93 @@ class MuseSheetDownloadThread(QThread):
             "failed": failed,
             "cancelled": cancelled,
         })
+
+
+class MuseFastSheetFetchThread(QThread):
+    """Fetches Mode B2 minimal 10-col Muse fast-dispatch receipt rows (0 AI quota)."""
+
+    finished_signal = pyqtSignal(dict)
+
+    def __init__(self, sheet_url: str, tab_name: str, *, proxy: str = "", parent=None):
+        super().__init__(parent)
+        self._sheet_url = str(sheet_url or "").strip()
+        self._tab_name = str(tab_name or "Muse快派").strip() or "Muse快派"
+        self._proxy = str(proxy or "").strip()
+
+    def run(self):
+        try:
+            from services.muse_async_dispatch_service import fetch_muse_fast_sheet_rows
+            res = fetch_muse_fast_sheet_rows(self._sheet_url, self._tab_name, proxy=self._proxy)
+        except Exception as e:
+            res = {
+                "ok": False,
+                "sheet_id": "",
+                "tab_name": self._tab_name,
+                "rows": [],
+                "fetched_at": "",
+                "error": f"刷新快派表格异常：{e}",
+            }
+        self.finished_signal.emit(res)
+
+
+class MuseFastSkeletonDirectThread(QThread):
+    """Runs the pre-generated skeleton .ps1 directly via local gsheets CLI (0 AI quota)."""
+
+    finished_signal = pyqtSignal(dict)
+
+    def __init__(self, script_path: str, result_path: str, *, parent=None):
+        super().__init__(parent)
+        self._script_path = str(script_path or "").strip()
+        self._result_path = str(result_path or "").strip()
+
+    def run(self):
+        import json
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", self._script_path],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=90,
+                creationflags=flags,
+            )
+            rp = Path(self._result_path)
+            if rp.is_file():
+                data = json.loads(rp.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    data.setdefault("returncode", proc.returncode)
+                    self.finished_signal.emit(data)
+                    return
+            self.finished_signal.emit({
+                "ok": False,
+                "error": (proc.stderr or proc.stdout or f"脚本退出码 {proc.returncode}").strip()[:400],
+                "row_map": {},
+            })
+        except Exception as e:
+            self.finished_signal.emit({"ok": False, "error": f"执行骨架预写入脚本失败：{e}", "row_map": {}})
+
+
+class MuseR2TestThread(QThread):
+    """Non-blocking connectivity & HMAC auth probe for the Cloudflare R2 relay Worker."""
+
+    finished_signal = pyqtSignal(dict)
+
+    def __init__(self, worker_url: str, signing_key: str, *, proxy: str = "", parent=None):
+        super().__init__(parent)
+        self._worker_url = str(worker_url or "").strip()
+        self._signing_key = str(signing_key or "").strip()
+        self._proxy = str(proxy or "").strip()
+
+    def run(self):
+        try:
+            from services.muse_async_dispatch_service import test_r2_relay_connection
+            res = test_r2_relay_connection(self._worker_url, self._signing_key, proxy=self._proxy)
+        except Exception as e:
+            res = {"ok": False, "health_ok": False, "auth_ok": False, "error": str(e), "detail": ""}
+        self.finished_signal.emit(res)

@@ -57,6 +57,8 @@ class ProjectDetailWidget(SegmentsTableMixin, PropertyPanelMixin, BulkEditMixin,
             self.refresh_resolution_combobox()
         if hasattr(self, "refresh_prop_template_motion_combos"):
             self.refresh_prop_template_motion_combos()
+        if hasattr(self, "sync_resegment_spinboxes"):
+            self.sync_resegment_spinboxes()
         if self.project_model and hasattr(self, "refresh_project_points_summary"):
             for r in range(len(self.project_model.spanish_segments)):
                 if hasattr(self, "refresh_table_row_resolution"):
@@ -692,6 +694,44 @@ class ProjectDetailWidget(SegmentsTableMixin, PropertyPanelMixin, BulkEditMixin,
         self.btn_ai_fix_segment_text.setStyleSheet("background-color: #EA580C; color: white; font-weight: bold;")
         self.btn_ai_fix_segment_text.clicked.connect(lambda _checked=False: self.open_ai_fix_segment_text_dialog())
         table_buttons_layout.addWidget(self.btn_ai_fix_segment_text)
+
+        cm_reseg = getattr(self, "config_manager", None)
+        init_rmin = int(getattr(cm_reseg, "resegment_min_sec", 8) or 8) if cm_reseg else 8
+        init_rmax = int(getattr(cm_reseg, "resegment_max_sec", 10) or 10) if cm_reseg else 10
+        if init_rmin > init_rmax:
+            init_rmin, init_rmax = init_rmax, init_rmin
+        self.spin_reseg_min = NoWheelSpinBox()
+        self.spin_reseg_min.setRange(3, 15)
+        self.spin_reseg_min.setValue(max(3, min(15, init_rmin)))
+        self.spin_reseg_min.setSuffix("s")
+        self.spin_reseg_min.setFixedWidth(52)
+        self.spin_reseg_min.setToolTip("重新分段的最小目标秒数（自动保存，默认 8s）")
+        self.spin_reseg_min.valueChanged.connect(self._on_reseg_range_changed)
+        table_buttons_layout.addWidget(self.spin_reseg_min)
+
+        lbl_reseg_sep = QLabel("~")
+        lbl_reseg_sep.setStyleSheet("font-weight: bold; color: #5D4037;")
+        table_buttons_layout.addWidget(lbl_reseg_sep)
+
+        self.spin_reseg_max = NoWheelSpinBox()
+        self.spin_reseg_max.setRange(3, 15)
+        self.spin_reseg_max.setValue(max(3, min(15, init_rmax)))
+        self.spin_reseg_max.setSuffix("s")
+        self.spin_reseg_max.setFixedWidth(52)
+        self.spin_reseg_max.setToolTip("重新分段的最大目标秒数（自动保存，默认 10s）")
+        self.spin_reseg_max.valueChanged.connect(self._on_reseg_range_changed)
+        table_buttons_layout.addWidget(self.spin_reseg_max)
+
+        self.btn_resegment = QPushButton("✂️ 重新分段")
+        self.btn_resegment.setToolTip(
+            "按左侧设定的目标秒数区间重新分段（不影响原「智能切分」）：\n"
+            "• 优先尊重 /// 等强制分段标记，绝不跨界合并\n"
+            "• 最后一段凑不够时保持原样，不强行拆短前面的段落\n"
+            "• 秒数区间自动永久保存（默认 8~10s）"
+        )
+        self.btn_resegment.setStyleSheet("background-color: #0891B2; color: white; font-weight: bold;")
+        self.btn_resegment.clicked.connect(lambda _checked=False: self.resegment_current_project())
+        table_buttons_layout.addWidget(self.btn_resegment)
         
         table_buttons_layout.addStretch()
         

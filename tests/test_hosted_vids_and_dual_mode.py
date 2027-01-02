@@ -256,9 +256,9 @@ class TestHostedVidsAndDualMode(unittest.TestCase):
         self.assertEqual(_norm_platform_name("vids"), "vids")
         self.assertEqual(_norm_platform_name("VIDS"), "vids")
         vals = [self.widget.combo_hosted_engine.itemData(i) for i in range(self.widget.combo_hosted_engine.count())]
-        self.assertEqual(vals, ["flow", "vids", "flow_then_vids", "muse"])
+        self.assertEqual(vals, ["flow", "vids", "flow_then_vids", "muse", "gemini"])
 
-        for eng in ("flow", "vids", "flow_then_vids"):
+        for eng in ("flow", "vids", "gemini", "flow_then_vids"):
             idx = self.widget.combo_hosted_engine.findData(eng)
             self.widget.combo_hosted_engine.setCurrentIndex(idx)
             self.app.processEvents()

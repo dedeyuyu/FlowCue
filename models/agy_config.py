@@ -61,6 +61,7 @@ STAGE_ORDER: tuple[str, ...] = (
     "rework_keyframes",
     "plan_story_videos",
     "muse_sheet_submit",
+    "muse_fast_skeleton",
     "rework_story_videos",
     "muse_compliance_rework",
     "plan_story_bgm",
@@ -95,6 +96,7 @@ STAGE_ROUTING_DEFAULTS: dict[str, dict[str, str]] = {
     "duet_person_prompts": {"tier": "balanced", "model": MODEL_TOKEN_MAIN, "effort": "medium"},
 
     "muse_sheet_submit": {"tier": "light", "model": MODEL_TOKEN_LIGHT, "effort": "medium"},
+    "muse_fast_skeleton": {"tier": "light", "model": MODEL_TOKEN_LIGHT, "effort": "medium"},
     "muse_compliance_rework": {"tier": "light", "model": MODEL_TOKEN_LIGHT, "effort": "medium"},
     "project_select_presets": {"tier": "light", "model": MODEL_TOKEN_LIGHT, "effort": "medium"},
     "project_fix_segment_text": {"tier": "light", "model": MODEL_TOKEN_LIGHT, "effort": "medium"},
@@ -127,6 +129,7 @@ DEFAULT_STAGE_SKILLS: dict[str, list[str]] = {
         "StoryFlow-4-双引擎视频编排",
     ],
     "muse_sheet_submit": [],
+    "muse_fast_skeleton": [],
     "rework_story_videos": [
         "StoryFlow-5-审片诊断与内置生图快修",
         "StoryFlow-4-双引擎视频编排",
@@ -826,10 +829,34 @@ def save_agy_config(data_dir: str | Path, config: dict) -> dict:
     return normalized
 
 
+_ALLOWED_AGY_BIN_NAMES = frozenset({
+    "agy",
+    "agy.exe",
+    "agy.cmd",
+    "antigravity",
+    "antigravity.exe",
+    "antigravity.cmd",
+})
+
+
+def _is_safe_agy_configured_path(cand: str) -> bool:
+    if not cand:
+        return False
+    if any(ord(ch) < 32 for ch in cand):
+        return False
+    if cand.startswith(("\\\\", "//")):
+        return False
+    if not os.path.isabs(cand):
+        return False
+    if os.path.basename(cand).lower() not in _ALLOWED_AGY_BIN_NAMES:
+        return False
+    return os.path.isfile(cand)
+
+
 def resolve_agy_binary(configured_path: str = "") -> str:
     """Locates the Antigravity CLI (`agy`) binary from user setting, PATH, or standard install locations."""
     cand_configured = str(configured_path or "").strip().strip('"')
-    if cand_configured and os.path.isfile(cand_configured):
+    if cand_configured and _is_safe_agy_configured_path(cand_configured):
         return cand_configured
 
     # 1. Check PATH

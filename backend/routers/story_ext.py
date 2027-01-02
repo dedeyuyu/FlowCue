@@ -166,7 +166,12 @@ async def import_song_asset(req: SongImportReq, request: Request) -> dict[str, A
     ok_p, pdir, err_p = ctx.path_guard.is_allowed_path(req.project_dir)
     if not ok_p or pdir is None or not pdir.is_dir():
         raise HTTPException(status_code=403, detail=err_p or "无效故事项目路径")
-    src = Path(req.audio_path.strip())
+    ok_a, src, err_a = ctx.path_guard.validate_safe_external_path(
+        req.audio_path.strip(),
+        allowed_exts={".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"},
+    )
+    if not ok_a or src is None:
+        raise HTTPException(status_code=403, detail=err_a or "无效音频路径")
     if not src.is_file():
         raise HTTPException(status_code=400, detail="音频文件不存在")
 
@@ -283,7 +288,14 @@ async def ref_images_add(req: RefAddReq, request: Request) -> dict[str, Any]:
     ok_p, sdir, err_p = ctx.path_guard.is_allowed_path(req.segment_dir)
     if not ok_p or sdir is None or not sdir.is_dir():
         raise HTTPException(status_code=403, detail=err_p or "无效分镜目录")
-    valid_srcs = [p for p in req.source_paths if p and os.path.isfile(p)]
+    valid_srcs: list[str] = []
+    for p in req.source_paths:
+        ok_s, s_res, _ = ctx.path_guard.validate_safe_external_path(
+            p,
+            allowed_exts={".png", ".jpg", ".jpeg", ".webp", ".bmp"},
+        )
+        if ok_s and s_res is not None and s_res.is_file():
+            valid_srcs.append(str(s_res))
     if not valid_srcs:
         raise HTTPException(status_code=400, detail="请选择有效的本地图片文件")
     res = await asyncio.to_thread(spm.add_segment_ref_images, sdir, valid_srcs)
@@ -296,10 +308,19 @@ async def ref_images_replace(req: RefReplaceReq, request: Request) -> dict[str, 
     ok_p, sdir, err_p = ctx.path_guard.is_allowed_path(req.segment_dir)
     if not ok_p or sdir is None or not sdir.is_dir():
         raise HTTPException(status_code=403, detail=err_p or "无效分镜目录")
-    if not os.path.isfile(req.new_source_path):
+    ok_ns, ns_res, err_ns = ctx.path_guard.validate_safe_external_path(
+        req.new_source_path,
+        allowed_exts={".png", ".jpg", ".jpeg", ".webp", ".bmp"},
+    )
+    if not ok_ns or ns_res is None:
+        raise HTTPException(status_code=403, detail=err_ns or "无效新图片路径")
+    if not ns_res.is_file():
         raise HTTPException(status_code=400, detail="新图片文件不存在")
-    new_p = await asyncio.to_thread(spm.replace_segment_ref_image, sdir, req.old_image_path, req.new_source_path)
-    ctx.media_engine.invalidate(Path(req.old_image_path))
+    ok_old, old_res, err_old = ctx.path_guard.is_allowed_path(req.old_image_path, require_media_ext=True)
+    if not ok_old or old_res is None:
+        raise HTTPException(status_code=403, detail=err_old or "无效旧图片路径")
+    new_p = await asyncio.to_thread(spm.replace_segment_ref_image, sdir, str(old_res), str(ns_res))
+    ctx.media_engine.invalidate(old_res)
     ctx.path_guard.grant_file(new_p)
     return {"ok": True, "new_path": str(new_p)}
 
@@ -331,11 +352,15 @@ async def segment_delete_rerun(req: SegDeleteRerunReq, request: Request) -> dict
     if not ok_p or pdir is None or not pdir.is_dir():
         raise HTTPException(status_code=403, detail=err_p or "无效故事项目路径")
     archived_to = ""
-    if req.video_path and os.path.isfile(req.video_path):
-        ok_mv, dest, _ = await asyncio.to_thread(move_file_to_rework_folder, pdir, Path(req.video_path))
-        if ok_mv:
-            archived_to = dest
-            ctx.media_engine.invalidate(Path(req.video_path))
+    if req.video_path:
+        ok_v, v_res, err_v = ctx.path_guard.is_allowed_path(req.video_path, require_media_ext=True)
+        if not ok_v or v_res is None:
+            raise HTTPException(status_code=403, detail=err_v or "无效视频路径")
+        if v_res.is_file():
+            ok_mv, dest, _ = await asyncio.to_thread(move_file_to_rework_folder, pdir, v_res)
+            if ok_mv:
+                archived_to = dest
+                ctx.media_engine.invalidate(v_res)
     if req.rerun_platform:
         await asyncio.to_thread(
             ctx.story_hosted.start_rolling_pool,
@@ -352,8 +377,12 @@ async def segment_clear_blocked(req: SegClearBlockedReq, request: Request) -> di
     ok_p, pdir, err_p = ctx.path_guard.is_allowed_path(req.project_dir)
     if not ok_p or pdir is None or not pdir.is_dir():
         raise HTTPException(status_code=403, detail=err_p or "无效故事项目路径")
-    if req.prompt is not None and req.segment_dir and os.path.isdir(req.segment_dir):
-        await asyncio.to_thread(spm.save_segment_prompt, Path(req.segment_dir), req.prompt)
+    if req.prompt is not None and req.segment_dir:
+        ok_sd, sd_res, err_sd = ctx.path_guard.is_allowed_path(req.segment_dir)
+        if not ok_sd or sd_res is None:
+            raise HTTPException(status_code=403, detail=err_sd or "无效分镜目录")
+        if sd_res.is_dir():
+            await asyncio.to_thread(spm.save_segment_prompt, sd_res, req.prompt)
     ok = await asyncio.to_thread(clear_platform_block, pdir, req.segment_name)
     return {"ok": ok}
 
@@ -477,9 +506,15 @@ async def save_story_asset_note(req: AssetNoteReq, request: Request) -> dict[str
 @router.post("/assets/export-brief")
 async def export_asset_brief(req: ExportBriefReq, request: Request) -> dict[str, Any]:
     ctx = _ctx(request)
-    valid = [Path(p) for p in req.project_dirs if p and os.path.isdir(p)]
+    valid: list[Path] = []
+    for p in req.project_dirs:
+        if not p:
+            continue
+        ok_d, d_res, _ = ctx.path_guard.is_allowed_path(p)
+        if ok_d and d_res is not None and d_res.is_dir():
+            valid.append(d_res)
     if not valid:
-        raise HTTPException(status_code=400, detail="请选择至少一个故事项目")
+        raise HTTPException(status_code=400, detail="请选择至少一个有效的已授权故事项目")
 
     def _run():
         if len(valid) == 1:
@@ -500,9 +535,15 @@ async def export_asset_brief(req: ExportBriefReq, request: Request) -> dict[str,
 @router.post("/export-brief")
 async def export_edit_brief(req: ExportBriefReq, request: Request) -> dict[str, Any]:
     ctx = _ctx(request)
-    valid = [Path(p) for p in req.project_dirs if p and os.path.isdir(p)]
+    valid: list[Path] = []
+    for p in req.project_dirs:
+        if not p:
+            continue
+        ok_d, d_res, _ = ctx.path_guard.is_allowed_path(p)
+        if ok_d and d_res is not None and d_res.is_dir():
+            valid.append(d_res)
     if not valid:
-        raise HTTPException(status_code=400, detail="请选择至少一个故事项目")
+        raise HTTPException(status_code=400, detail="请选择至少一个有效的已授权故事项目")
 
     def _run():
         from models import story_edit_rules as ser
@@ -547,12 +588,23 @@ async def collect_by_date(req: ProjectDirsReq, request: Request) -> dict[str, An
     export_root = req.export_root_dir.strip() or str(getattr(ctx.config_manager, "story_export_root_dir", "") or "").strip()
     if not export_root:
         raise HTTPException(status_code=400, detail="请先在「统一设置 -> 目录路径」配置故事成片归位上传目录")
+    ok_er, er_res, err_er = ctx.path_guard.validate_safe_external_path(export_root)
+    if not ok_er or er_res is None:
+        raise HTTPException(status_code=403, detail=err_er or "无效归位目录")
+
+    valid_dirs: list[Path] = []
+    for d in req.project_dirs:
+        if not d:
+            continue
+        ok_d, d_res, _ = ctx.path_guard.is_allowed_path(d)
+        if ok_d and d_res is not None and d_res.is_dir():
+            valid_dirs.append(d_res)
 
     def _run():
-        projs = [spm.scan_story_project(Path(d)) for d in req.project_dirs if d and os.path.isdir(d)]
+        projs = [spm.scan_story_project(d) for d in valid_dirs]
         if not projs:
             raise ValueError("未找到有效故事项目")
-        return spm.collect_story_merged_videos_by_date(projs, export_root, date_str=req.date_str.strip())
+        return spm.collect_story_merged_videos_by_date(projs, str(er_res), date_str=req.date_str.strip())
 
     try:
         res = await asyncio.to_thread(_run)
@@ -574,8 +626,8 @@ async def archive_completed(req: ProjectDirsReq, request: Request) -> dict[str, 
         moved: list[str] = []
         errors: list[str] = []
         for raw_d in req.project_dirs:
-            src = Path(raw_d)
-            if not src.is_dir():
+            ok_d, src, _ = ctx.path_guard.is_allowed_path(raw_d)
+            if not ok_d or src is None or not src.is_dir():
                 continue
             dest = archive_dir / src.name
             i = 2
@@ -599,8 +651,16 @@ async def adopt_downloads(req: ProjectDirsReq, request: Request) -> dict[str, An
     ctx.config_manager.load()
     adopt_root = str(getattr(ctx.config_manager, "story_adopt_root_dir", "") or "").strip()
 
+    valid_dirs: list[Path] = []
+    for d in req.project_dirs:
+        if not d:
+            continue
+        ok_d, d_res, _ = ctx.path_guard.is_allowed_path(d)
+        if ok_d and d_res is not None and d_res.is_dir():
+            valid_dirs.append(d_res)
+
     def _run():
-        projs = [spm.scan_story_project(Path(d)) for d in req.project_dirs if d and os.path.isdir(d)]
+        projs = [spm.scan_story_project(d) for d in valid_dirs]
         extra = [adopt_root] if adopt_root and os.path.isdir(adopt_root) else None
         return svs.adopt_downloaded_videos_for_projects(projs, extra_dirs=extra)
 
@@ -697,9 +757,15 @@ async def story_hosted_status(request: Request) -> dict[str, Any]:
 @router.post("/hosted/start-pool")
 async def story_hosted_start_pool(req: RollingPoolStartReq, request: Request) -> dict[str, Any]:
     ctx = _ctx(request)
-    valid = [p for p in req.project_dirs if p and os.path.isdir(p)]
+    valid: list[str] = []
+    for p in req.project_dirs:
+        if not p:
+            continue
+        ok_d, d_res, _ = ctx.path_guard.is_allowed_path(p)
+        if ok_d and d_res is not None and d_res.is_dir():
+            valid.append(str(d_res))
     if not valid:
-        raise HTTPException(status_code=400, detail="请先勾选至少一个故事项目")
+        raise HTTPException(status_code=400, detail="请先勾选至少一个有效的已授权故事项目")
     return await asyncio.to_thread(
         ctx.story_hosted.start_rolling_pool,
         req.platform,
@@ -725,9 +791,16 @@ async def story_rh_cruise(req: RhCruiseReq, request: Request) -> dict[str, Any]:
 @router.post("/colab/dispatch")
 async def story_colab_dispatch(req: ColabDispatchReq, request: Request) -> dict[str, Any]:
     ctx = _ctx(request)
-    valid = [spm.scan_story_project(Path(d)) for d in req.project_dirs if d and os.path.isdir(d)]
+    valid_dirs: list[Path] = []
+    for d in req.project_dirs:
+        if not d:
+            continue
+        ok_d, d_res, _ = ctx.path_guard.is_allowed_path(d)
+        if ok_d and d_res is not None and d_res.is_dir():
+            valid_dirs.append(d_res)
+    valid = [spm.scan_story_project(d) for d in valid_dirs]
     if not valid:
-        raise HTTPException(status_code=400, detail="请至少选择一个故事项目")
+        raise HTTPException(status_code=400, detail="请至少选择一个有效的已授权故事项目")
     payload = await asyncio.to_thread(spm.build_colab_h3_tasks_payload, valid, only_incomplete=req.only_incomplete)
     tasks = list((payload or {}).get("tasks") or [])
     clients = ctx.gateway.get_online_clients(platform="colab")

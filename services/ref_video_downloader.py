@@ -89,8 +89,22 @@ def classify_ref_url(ref_url: str) -> str:
 
 
 def extract_gdrive_file_id(url: str) -> str:
-    """Extracts Google Drive file ID from common URL variants."""
+    """Extracts Google Drive file ID from common Google URL variants only."""
     text = str(url or "").strip()
+    if not text:
+        return ""
+    host = ""
+    try:
+        from urllib.parse import urlsplit
+        host = (urlsplit(text).hostname or "").lower()
+    except Exception:
+        host = ""
+    if host and not (
+        host.endswith("google.com")
+        or host.endswith("googleusercontent.com")
+        or host.endswith("googleapis.com")
+    ):
+        return ""
     for pat in (
         r"/file/d/([a-zA-Z0-9_-]+)",
         r"/d/([a-zA-Z0-9_-]+)",

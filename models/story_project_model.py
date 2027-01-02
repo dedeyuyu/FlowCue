@@ -470,19 +470,40 @@ _CLEAN_META_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
+_R_NEW_PREFIX_RE = re.compile(r"^R-新增(?:[-_]?(\d+))?(?:$|[-_\s])", re.IGNORECASE)
+_R_NEW_NUM_RE = re.compile(r"R-新增[-_]?(\d+)", re.IGNORECASE)
+
+
+def is_r_new_segment_name(seg_name: str) -> bool:
+    """Returns True for non-shifting inserted segments named `R-新增` / `R-新增-1` / `R-新增-1_xxx`."""
+    return bool(_R_NEW_PREFIX_RE.match(str(seg_name or "").strip()))
+
+
+def format_r_new_short_badge(seg_name: str) -> str:
+    """Returns compact badge label like `R1` for `R-新增-1_开场补拍`."""
+    m = _R_NEW_PREFIX_RE.match(str(seg_name or "").strip())
+    if not m:
+        return "R"
+    num = m.group(1)
+    return f"R{int(num)}" if num else "R"
+
 
 def build_clean_video_stem(seg_name: str, seg_index: int = 1) -> str:
     """
     将分镜文件夹名简化为序号前置的清晰视频文件名（不含扩展名）：
     例如 `EP01_SC01_SEG01_0-12s_12s_男孩入教堂被驱赶神父安抚` -> `01_男孩入教堂被驱赶神父安抚`。
+    对于 `R-新增` 系列防串位插入片段，保持稳定独立命名（不加动态序号前缀），永不打破其他片段编号。
     """
+    raw = str(seg_name or "").strip()
+    if is_r_new_segment_name(raw):
+        return sanitize_filename_part(raw, "R-新增")
+
     try:
         idx = max(1, int(seg_index))
     except (TypeError, ValueError):
         idx = 1
     prefix = f"{idx:02d}"
 
-    raw = str(seg_name or "").strip()
     rest = raw
     while rest:
         m = _CLEAN_META_TOKEN_RE.match(rest)
@@ -1417,25 +1438,32 @@ def _find_segment_video(
     seg_dir: Path,
     seg_index: int = 1,
     *,
+    locked_stem: str = "",
     videos_by_lower: dict[str, Path] | None = None,
     seg_mp4s: list[Path] | None = None,
 ) -> Path | None:
-    """Checks `<project_dir>/videos/<clean_stem>.mp4`, legacy `<seg_name>.mp4`, then direct `<seg_dir>/*.mp4`."""
+    """Checks `<project_dir>/videos/<locked_stem|clean_stem>.mp4`, legacy `<seg_name>.mp4`, then direct `<seg_dir>/*.mp4`."""
     clean_stem = build_clean_video_stem(seg_dir.name, seg_index)
+    stems: list[str] = []
+    for raw_st in (locked_stem, clean_stem, seg_dir.name):
+        s = str(raw_st or "").strip()
+        if s and s not in stems:
+            stems.append(s)
+
     if videos_by_lower is not None:
-        for stem in (clean_stem, seg_dir.name):
+        for stem in stems:
             hit = videos_by_lower.get(stem.lower())
             if hit is not None:
                 return hit.resolve()
     else:
         videos_dir = project_dir / "videos"
-        for stem in (clean_stem, seg_dir.name):
+        for stem in stems:
             expected = videos_dir / f"{stem}.mp4"
             if _is_valid_video(expected):
                 return expected.resolve()
 
         if videos_dir.is_dir():
-            acceptable = {clean_stem.lower(), seg_dir.name.lower()}
+            acceptable = {s.lower() for s in stems}
             for f in sorted(videos_dir.iterdir()):
                 if _is_valid_video(f) and f.stem.lower() in acceptable:
                     return f.resolve()
@@ -1939,7 +1967,25 @@ def scan_story_project(project_dir: Path, *, default_flow_model: str = "") -> di
                 cand_dirs = [Path(e.path) for e in it if e.is_dir()]
         except OSError:
             cand_dirs = []
-        for d in sorted(cand_dirs, key=_segment_sort_key):
+        seg_order_raw = meta.get("segment_order") if isinstance(meta.get("segment_order"), list) else []
+        order_rank: dict[str, int] = {}
+        for o_idx, o_name in enumerate(seg_order_raw):
+            on = str(o_name or "").strip()
+            if on and on not in order_rank:
+                order_rank[on] = o_idx
+        if order_rank:
+            cand_dirs_sorted = sorted(
+                cand_dirs,
+                key=lambda d: (
+                    0 if d.name in order_rank else 1,
+                    order_rank.get(d.name, 10**6),
+                    _segment_sort_key(d),
+                ),
+            )
+        else:
+            cand_dirs_sorted = sorted(cand_dirs, key=_segment_sort_key)
+
+        for d in cand_dirs_sorted:
             is_seg, txt_files, image_files, mp4_files, has_readme = _scan_segment_dir_once(d)
             if is_seg:
                 seg_records.append((d, txt_files, image_files, mp4_files, has_readme))
@@ -2091,11 +2137,14 @@ def scan_story_project(project_dir: Path, *, default_flow_model: str = "") -> di
             available_count = len(images)
             missing_refs = [n for n in referenced_slots if n > available_count]
 
-        clean_stem = build_clean_video_stem(sd.name, idx)
+        ov_stem = str(ov.get("video_stem") or "").strip()
+        is_inserted_seg = bool(ov.get("is_inserted") or is_r_new_segment_name(sd.name))
+        clean_stem = ov_stem or build_clean_video_stem(sd.name, idx)
         video_path = _find_segment_video(
             project_dir,
             sd,
             seg_index=idx,
+            locked_stem=ov_stem,
             videos_by_lower=videos_by_lower,
             seg_mp4s=seg_mp4s,
         )
@@ -2108,6 +2157,9 @@ def scan_story_project(project_dir: Path, *, default_flow_model: str = "") -> di
             "index": idx,
             "name": sd.name,
             "clean_stem": clean_stem,
+            "video_stem_locked": bool(ov_stem),
+            "is_inserted": is_inserted_seg,
+            "is_r_new": is_r_new_segment_name(sd.name),
             "video_filename": f"{clean_stem}.mp4",
             "dir": str(sd.resolve()),
             "prompt_file": str(prompt_path.resolve()) if prompt_path else "",
@@ -3009,3 +3061,208 @@ def scan_project_assets(project_dir: Path | str, segments: list[dict] | None = N
         _natural_name_key(r["display_name"]),
     ))
     return results
+
+
+def _invalidate_story_project_cache(project_dir: Path) -> None:
+    try:
+        norm = os.path.normcase(str(Path(project_dir).resolve())) if Path(project_dir).exists() else os.path.normcase(str(project_dir))
+    except OSError:
+        norm = os.path.normcase(str(project_dir))
+    for k in [k for k in list(_STORY_PROJECT_SCAN_CACHE.keys()) if k[0] == norm]:
+        _STORY_PROJECT_SCAN_CACHE.pop(k, None)
+
+
+def next_r_new_segment_name(project_dir: Path, title: str = "") -> str:
+    """
+    计算不冲突的新增插入片段名（`R-新增-1`、`R-新增-2`... 或带简述 `R-新增-1_开场补拍`），
+    保证绝不与已有分镜目录、元数据记录或 `videos/*.mp4` 冲突。
+    """
+    pdir = Path(project_dir)
+    used_nums: set[int] = set()
+    used_names_low: set[str] = set()
+
+    if pdir.is_dir():
+        for d in pdir.iterdir():
+            if not d.is_dir():
+                continue
+            used_names_low.add(d.name.lower())
+            m = _R_NEW_NUM_RE.search(d.name)
+            if m:
+                used_nums.add(int(m.group(1)))
+            elif d.name.lower() == "r-新增":
+                used_nums.add(1)
+        vdir = pdir / "videos"
+        if vdir.is_dir():
+            for f in vdir.iterdir():
+                if f.is_file() and f.suffix.lower() == ".mp4":
+                    used_names_low.add(f.stem.lower())
+                    m = _R_NEW_NUM_RE.search(f.stem)
+                    if m:
+                        used_nums.add(int(m.group(1)))
+
+    meta = load_project_meta(pdir)
+    for nm in list((meta.get("segment_overrides") or {}).keys()) + list(meta.get("segment_order") or []):
+        s = str(nm or "").strip()
+        if not s:
+            continue
+        used_names_low.add(s.lower())
+        m = _R_NEW_NUM_RE.search(s)
+        if m:
+            used_nums.add(int(m.group(1)))
+
+    seq = (max(used_nums) + 1) if used_nums else 1
+    clean_title = sanitize_filename_part(str(title or "").strip(), "")
+    clean_title = re.sub(r"^R-新增(?:[-_]?\d+)?[-_\s]*", "", clean_title, flags=re.IGNORECASE).strip("_- ")
+    if clean_title:
+        clean_title = clean_title[:28].rstrip("_- ")
+
+    while True:
+        cand = f"R-新增-{seq}_{clean_title}" if clean_title else f"R-新增-{seq}"
+        if cand.lower() not in used_names_low:
+            return cand
+        seq += 1
+
+
+def insert_story_segment(
+    project_dir: Path | str,
+    *,
+    anchor_seg_name: str = "",
+    position: str = "after",
+    title: str = "",
+    prompt: str = "",
+    duration: int | None = None,
+    platform: str = "",
+    input_source: str = "",
+    ref_images: list[Path | str] | None = None,
+) -> dict:
+    """
+    在故事项目指定位置（任意片段上方或下方，含第 1 段上方与任意两段之间）插入 `R-新增` 独立片段：
+    1. **插入前自动冻结所有已有片段当前的 `clean_stem` 到 `meta['segment_overrides'][name]['video_stem']`**，
+       保证插入后原有全部片段的文件夹名、视频文件名及绑定关系一个字符都不改变、绝对零串位；
+    2. 新片段命名统一使用 `R-新增-N`（可选追加 `_简述`），不占用原有数字编号；
+    3. 精确写入 `meta['segment_order']` 控制审核/播放/导出/合成顺序。
+    """
+    pdir = Path(project_dir)
+    if not pdir.is_dir():
+        return {"ok": False, "error": f"项目目录不存在: {pdir}"}
+
+    pos = "before" if str(position or "").strip().lower() == "before" else "after"
+    _invalidate_story_project_cache(pdir)
+    current = scan_story_project(pdir)
+    cur_segs = list(current.get("segments") or [])
+
+    meta = load_project_meta(pdir)
+    default_plat = normalize_story_platform(meta.get("default_platform"), STORY_PLATFORM_RUNNINGHUB)
+    target_plat = normalize_story_platform(platform, default_plat) if str(platform or "").strip() else default_plat
+
+    if target_plat == STORY_PLATFORM_PIXVERSE:
+        eff_dur = PIXVERSE_DEFAULT_DURATION
+    elif target_plat == STORY_PLATFORM_DOLA:
+        eff_dur = clamp_duration(
+            duration if duration is not None else DOLA_DEFAULT_DURATION,
+            lo=DOLA_MIN_DURATION,
+            hi=DOLA_MAX_DURATION,
+            default=DOLA_DEFAULT_DURATION,
+        )
+    elif target_plat == STORY_PLATFORM_MUSE:
+        eff_dur = clamp_duration(
+            duration if duration is not None else MUSE_DEFAULT_DURATION,
+            lo=MUSE_MIN_DURATION,
+            hi=MUSE_MAX_DURATION,
+            default=MUSE_DEFAULT_DURATION,
+        )
+    elif target_plat == STORY_PLATFORM_FLOW:
+        eff_dur = clamp_duration(
+            duration if duration is not None else 10,
+            lo=3,
+            hi=FLOW_OMNI_1_2_MAX_DURATION,
+            default=10,
+        )
+    else:
+        eff_dur = clamp_duration(duration if duration is not None else 10, lo=4, hi=15, default=10)
+
+    eff_input = str(input_source or "").strip().lower()
+    if eff_input not in ("assets", "keyframes"):
+        if target_plat == STORY_PLATFORM_DOLA:
+            eff_input = str(meta.get("dola_input_source") or DOLA_DEFAULT_INPUT_SOURCE).strip().lower()
+        elif target_plat == STORY_PLATFORM_MUSE:
+            eff_input = str(meta.get("muse_input_source") or MUSE_DEFAULT_INPUT_SOURCE).strip().lower()
+        else:
+            eff_input = "keyframes"
+    if eff_input not in ("assets", "keyframes"):
+        eff_input = "keyframes"
+
+    # 1) Freeze EVERY existing segment's current video_stem BEFORE inserting the new segment!
+    overrides = meta.setdefault("segment_overrides", {})
+    if not isinstance(overrides, dict):
+        overrides = {}
+        meta["segment_overrides"] = overrides
+    frozen_count = 0
+    existing_order: list[str] = []
+    for s in cur_segs:
+        sname = str(s.get("name") or "").strip()
+        if not sname:
+            continue
+        existing_order.append(sname)
+        entry = overrides.setdefault(sname, {})
+        if not isinstance(entry, dict):
+            entry = {}
+            overrides[sname] = entry
+        if not str(entry.get("video_stem") or "").strip():
+            entry["video_stem"] = str(s.get("clean_stem") or build_clean_video_stem(sname, int(s.get("index") or 1)))
+            frozen_count += 1
+
+    # 2) Compute non-conflicting R-新增 name & create segment folder
+    new_name = next_r_new_segment_name(pdir, title=title)
+    seg_dir = pdir / new_name
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    prompt_file = seg_dir / f"{new_name}_{eff_dur}s.txt"
+    clean_prompt = str(prompt or "").strip()
+    if not clean_prompt:
+        clean_prompt = f"【{new_name} · 待补充提示词】\n"
+    prompt_file.write_text(clean_prompt + ("\n" if not clean_prompt.endswith("\n") else ""), encoding="utf-8")
+
+    # 3) Copy optional reference images
+    copied_images: list[dict] = []
+    valid_refs = [Path(rp) for rp in (ref_images or []) if rp and Path(rp).is_file()]
+    if valid_refs:
+        copied_images = add_segment_ref_images(seg_dir, valid_refs)
+
+    # 4) Insert strictly into segment_order without touching any other segment's folder name or video_stem
+    anchor = str(anchor_seg_name or "").strip()
+    if anchor and anchor in existing_order:
+        a_idx = existing_order.index(anchor)
+        insert_idx = a_idx if pos == "before" else (a_idx + 1)
+    elif pos == "before":
+        insert_idx = 0
+    else:
+        insert_idx = len(existing_order)
+    new_order = list(existing_order)
+    new_order.insert(insert_idx, new_name)
+
+    meta["segment_order"] = new_order
+    overrides[new_name] = {
+        "platform": target_plat,
+        "input_source": eff_input,
+        "duration": eff_dur,
+        "video_stem": new_name,
+        "is_inserted": True,
+        "insert_anchor": anchor,
+        "insert_position": pos,
+        "inserted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_project_meta(pdir, meta)
+    _invalidate_story_project_cache(pdir)
+
+    return {
+        "ok": True,
+        "project_dir": str(pdir.resolve()),
+        "seg_name": new_name,
+        "video_filename": f"{new_name}.mp4",
+        "seg_dir": str(seg_dir.resolve()),
+        "prompt_file": str(prompt_file.resolve()),
+        "insert_index": insert_idx,
+        "segment_order": new_order,
+        "frozen_count": frozen_count,
+        "copied_images": len(copied_images),
+    }

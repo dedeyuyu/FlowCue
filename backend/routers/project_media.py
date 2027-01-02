@@ -99,8 +99,8 @@ async def upload_local_images(req: MediaUploadReq, request: Request) -> dict[str
         dl_dir.mkdir(parents=True, exist_ok=True)
         copied = []
         for raw_fp in req.file_paths or []:
-            src = Path(raw_fp.strip())
-            if not src.is_file() or src.suffix.lower() not in IMAGE_EXTENSIONS:
+            ok_s, src, _err_s = ctx.path_guard.validate_safe_external_path(raw_fp.strip(), allowed_exts=IMAGE_EXTENSIONS)
+            if not ok_s or src is None or not src.is_file():
                 continue
             dest = dl_dir / src.name
             if dest.exists() and os.path.normcase(str(dest.resolve())) != os.path.normcase(str(src.resolve())):
@@ -402,8 +402,11 @@ async def save_gdrive_cookies(req: GDriveCookiesReq, request: Request) -> dict[s
         out = cookies_dir / "gdrive_cookies.txt"
         out.write_text(req.content, encoding="utf-8")
         target = str(out.resolve())
-    elif req.file_path.strip() and os.path.isfile(req.file_path.strip()):
-        target = str(Path(req.file_path.strip()).resolve())
+    elif req.file_path.strip():
+        ok_c, ck_p, err_c = ctx.path_guard.validate_safe_external_path(req.file_path.strip(), allowed_exts={".txt"})
+        if not ok_c or ck_p is None or not ck_p.is_file():
+            raise HTTPException(status_code=403, detail=err_c or "无效的 cookies.txt 文件路径")
+        target = str(ck_p)
     else:
         raise HTTPException(status_code=400, detail="请提供有效的 cookies.txt 文件路径或粘贴内容")
     ctx.config_manager.load()

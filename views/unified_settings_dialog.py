@@ -797,6 +797,87 @@ class UnifiedSettingsDialog(QDialog):
         poll_row.addWidget(btn_muse_prompts)
         poll_row.addStretch(1)
         g_ms.addLayout(poll_row, 3, 2, 1, 2)
+
+        # --- Mode B2：极速快派（二选一云端交片：Cloudflare R2 推荐默认 vs Google Drive） ---
+        g_ms.addWidget(QLabel("极速快派分页名:"), 4, 0)
+        self.edt_muse_fast_sheet_tab = QLineEdit()
+        self.edt_muse_fast_sheet_tab.setPlaceholderText("默认：Muse快派（极简 10 列，首次派单自动创建）")
+        g_ms.addWidget(self.edt_muse_fast_sheet_tab, 4, 1)
+
+        obs_row = QHBoxLayout()
+        obs_row.setSpacing(6)
+        obs_row.addWidget(QLabel("发后观察:"))
+        self.spn_muse_fast_observe_sec = QSpinBox()
+        self.spn_muse_fast_observe_sec.setRange(5, 60)
+        self.spn_muse_fast_observe_sec.setValue(20)
+        self.spn_muse_fast_observe_sec.setSuffix(" 秒")
+        obs_row.addWidget(self.spn_muse_fast_observe_sec)
+        obs_row.addWidget(QLabel("超时预警:"))
+        self.spn_muse_fast_timeout_min = QSpinBox()
+        self.spn_muse_fast_timeout_min.setRange(10, 180)
+        self.spn_muse_fast_timeout_min.setValue(30)
+        self.spn_muse_fast_timeout_min.setSuffix(" 分钟")
+        obs_row.addWidget(self.spn_muse_fast_timeout_min)
+        obs_row.addStretch(1)
+        g_ms.addLayout(obs_row, 4, 2, 1, 2)
+
+        from PyQt6.QtWidgets import QButtonGroup as _QBG, QRadioButton as _QRB
+        cloud_row = QHBoxLayout()
+        cloud_row.setSpacing(12)
+        cloud_row.addWidget(QLabel("云端交片通道 (二选一):"))
+        self.rad_muse_cloud_r2 = _QRB("☁️ Cloudflare R2 独立中转桶（推荐 · 12h 签名 · 24h 自动清空）")
+        self.rad_muse_cloud_drive = _QRB("📁 Google Drive 成品目录（需各 Muse 授权 Drive）")
+        self._muse_cloud_grp = _QBG(self)
+        self._muse_cloud_grp.addButton(self.rad_muse_cloud_r2)
+        self._muse_cloud_grp.addButton(self.rad_muse_cloud_drive)
+        cloud_row.addWidget(self.rad_muse_cloud_r2)
+        cloud_row.addWidget(self.rad_muse_cloud_drive)
+        cloud_row.addStretch(1)
+        g_ms.addLayout(cloud_row, 5, 0, 1, 4)
+
+        g_ms.addWidget(QLabel("R2 Worker 地址:"), 6, 0)
+        self.edt_muse_r2_worker_url = QLineEdit()
+        self.edt_muse_r2_worker_url.setPlaceholderText("https://flowcue-muse-relay.dedeyu.workers.dev")
+        g_ms.addWidget(self.edt_muse_r2_worker_url, 6, 1, 1, 2)
+        self.btn_test_muse_r2 = QPushButton("🧪 测试 R2 连通性")
+        self.btn_test_muse_r2.clicked.connect(self._on_test_muse_r2_clicked)
+        g_ms.addWidget(self.btn_test_muse_r2, 6, 3)
+
+        g_ms.addWidget(QLabel("R2 签名密钥:"), 7, 0)
+        key_row = QHBoxLayout()
+        key_row.setSpacing(4)
+        self.edt_muse_r2_signing_key = QLineEdit()
+        self.edt_muse_r2_signing_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edt_muse_r2_signing_key.setPlaceholderText("留空自动读取本地 .env 中的 FLOWCUE_MUSE_R2_SIGNING_KEY")
+        key_row.addWidget(self.edt_muse_r2_signing_key, 1)
+        self.btn_toggle_r2_key = QPushButton("👁")
+        self.btn_toggle_r2_key.setFixedWidth(30)
+        self.btn_toggle_r2_key.setCheckable(True)
+        self.btn_toggle_r2_key.toggled.connect(
+            lambda ch: self.edt_muse_r2_signing_key.setEchoMode(
+                QLineEdit.EchoMode.Normal if ch else QLineEdit.EchoMode.Password
+            )
+        )
+        key_row.addWidget(self.btn_toggle_r2_key)
+        g_ms.addLayout(key_row, 7, 1, 1, 2)
+        self.lbl_r2_key_hint = QLabel("")
+        self.lbl_r2_key_hint.setStyleSheet("font-size: 11px; color: #0F766E;")
+        g_ms.addWidget(self.lbl_r2_key_hint, 7, 3)
+
+        g_ms.addWidget(QLabel("Drive 成品上传目录:"), 8, 0)
+        self.edt_muse_drive_output_url = QLineEdit()
+        self.edt_muse_drive_output_url.setPlaceholderText("仅选择 Google Drive 通道时必填（Muse 生成后上传此目录）")
+        g_ms.addWidget(self.edt_muse_drive_output_url, 8, 1, 1, 3)
+
+        self.chk_muse_fast_send_nudge = QCheckBox("观察窗结束后自动补发一句防偷懒催促:")
+        g_ms.addWidget(self.chk_muse_fast_send_nudge, 9, 0, 1, 2)
+        self.edt_muse_fast_nudge_text = QLineEdit()
+        self.edt_muse_fast_nudge_text.setPlaceholderText("关闭窗口前补发给 Muse 的催促指令...")
+        g_ms.addWidget(self.edt_muse_fast_nudge_text, 9, 2, 1, 2)
+
+        self.rad_muse_cloud_r2.toggled.connect(self._sync_muse_cloud_provider_enabled)
+        self.rad_muse_cloud_drive.toggled.connect(self._sync_muse_cloud_provider_enabled)
+        self._r2_test_thread = None
         lay.addWidget(grp_muse)
 
         grp_dp = QGroupBox("2.5 Dola / PixVerse 与混剪分辨率策略")
@@ -1038,6 +1119,23 @@ class UnifiedSettingsDialog(QDialog):
             self.edt_muse_default_model.setText(str(getattr(self.cm, "muse_default_model", "") or ""))
             self.chk_muse_auto_poll.setChecked(bool(getattr(self.cm, "muse_sheet_auto_poll", False)))
             self.spn_muse_poll_min.setValue(max(1, min(120, int(getattr(self.cm, "muse_sheet_poll_minutes", 5) or 5))))
+            self.edt_muse_fast_sheet_tab.setText(str(getattr(self.cm, "muse_fast_sheet_tab", "Muse快派") or "Muse快派"))
+            cloud_p = str(getattr(self.cm, "muse_cloud_provider", "cloudflare_r2") or "cloudflare_r2").strip().lower()
+            if cloud_p == "google_drive":
+                self.rad_muse_cloud_drive.setChecked(True)
+            else:
+                self.rad_muse_cloud_r2.setChecked(True)
+            self.edt_muse_r2_worker_url.setText(
+                str(getattr(self.cm, "muse_r2_worker_url", "https://flowcue-muse-relay.dedeyu.workers.dev") or "")
+            )
+            self.edt_muse_r2_signing_key.setText(str(getattr(self.cm, "muse_r2_signing_key", "") or ""))
+            self.edt_muse_drive_output_url.setText(str(getattr(self.cm, "muse_drive_output_url", "") or ""))
+            self.spn_muse_fast_observe_sec.setValue(max(5, min(60, int(getattr(self.cm, "muse_fast_observe_sec", 20) or 20))))
+            self.spn_muse_fast_timeout_min.setValue(max(10, min(180, int(getattr(self.cm, "muse_fast_timeout_min", 30) or 30))))
+            self.chk_muse_fast_send_nudge.setChecked(bool(getattr(self.cm, "muse_fast_send_nudge", True)))
+            self.edt_muse_fast_nudge_text.setText(str(getattr(self.cm, "muse_fast_nudge_text", "") or ""))
+            self._sync_muse_cloud_provider_enabled()
+            self._refresh_r2_key_hint()
         if self.story_tab and hasattr(self.story_tab, "spin_rh_per_browser"):
             self.spn_rh_per_browser.setValue(int(self.story_tab.spin_rh_per_browser.value() or 1))
         self._refresh_edit_rules_summary()
@@ -1048,6 +1146,55 @@ class UnifiedSettingsDialog(QDialog):
             self._orig_ui_scale = round(float(getattr(self.cm, "ui_scale", 1.0) or 1.0), 2)
             if self.rules_panel is not None:
                 self.rules_panel.load_data()
+
+    def _sync_muse_cloud_provider_enabled(self):
+        is_r2 = bool(self.rad_muse_cloud_r2.isChecked())
+        self.edt_muse_r2_worker_url.setEnabled(is_r2)
+        self.edt_muse_r2_signing_key.setEnabled(is_r2)
+        self.btn_toggle_r2_key.setEnabled(is_r2)
+        self.btn_test_muse_r2.setEnabled(is_r2)
+        self.edt_muse_drive_output_url.setEnabled(not is_r2)
+
+    def _refresh_r2_key_hint(self):
+        typed = self.edt_muse_r2_signing_key.text().strip()
+        if typed:
+            self.lbl_r2_key_hint.setText("✅ 已填写密钥")
+            self.lbl_r2_key_hint.setStyleSheet("font-size: 11px; color: #0F766E;")
+            return
+        eff = ""
+        if self.cm and hasattr(self.cm, "get_effective_muse_r2_signing_key"):
+            eff = self.cm.get_effective_muse_r2_signing_key()
+        if eff:
+            self.lbl_r2_key_hint.setText("🔐 已从 .env 读取")
+            self.lbl_r2_key_hint.setStyleSheet("font-size: 11px; color: #059669;")
+        else:
+            self.lbl_r2_key_hint.setText("⚠️ 未配置密钥")
+            self.lbl_r2_key_hint.setStyleSheet("font-size: 11px; color: #B45309;")
+
+    def _on_test_muse_r2_clicked(self):
+        if self._r2_test_thread is not None and self._r2_test_thread.isRunning():
+            return
+        worker_url = self.edt_muse_r2_worker_url.text().strip()
+        key = self.edt_muse_r2_signing_key.text().strip()
+        if not key and self.cm and hasattr(self.cm, "get_effective_muse_r2_signing_key"):
+            key = self.cm.get_effective_muse_r2_signing_key()
+        proxy = str(getattr(self.cm, "proxy_url", "") or "").strip() if self.cm else ""
+        self.btn_test_muse_r2.setEnabled(False)
+        self.btn_test_muse_r2.setText("⏳ 检测中...")
+        from views.muse_sheet_workers import MuseR2TestThread
+        th = MuseR2TestThread(worker_url, key, proxy=proxy, parent=self)
+        th.finished_signal.connect(self._on_test_muse_r2_done)
+        self._r2_test_thread = th
+        th.start()
+
+    def _on_test_muse_r2_done(self, res: dict):
+        self._r2_test_thread = None
+        self.btn_test_muse_r2.setEnabled(self.rad_muse_cloud_r2.isChecked())
+        self.btn_test_muse_r2.setText("🧪 测试 R2 连通性")
+        if res.get("ok"):
+            QMessageBox.information(self, "R2 连通性测试成功", str(res.get("detail") or "Cloudflare R2 中转 Worker 连接正常且签名有效！"))
+        else:
+            QMessageBox.warning(self, "R2 连通性测试未通过", str(res.get("error") or "未知错误"))
 
     @staticmethod
     def _set_combo_text(combo: QComboBox, val: str):
@@ -1458,6 +1605,16 @@ class UnifiedSettingsDialog(QDialog):
             self.cm.muse_default_model = self.edt_muse_default_model.text().strip()
             self.cm.muse_sheet_auto_poll = bool(self.chk_muse_auto_poll.isChecked())
             self.cm.muse_sheet_poll_minutes = int(self.spn_muse_poll_min.value())
+            self.cm.muse_fast_sheet_tab = self.edt_muse_fast_sheet_tab.text().strip() or "Muse快派"
+            self.cm.muse_cloud_provider = "google_drive" if self.rad_muse_cloud_drive.isChecked() else "cloudflare_r2"
+            self.cm.muse_r2_worker_url = self.edt_muse_r2_worker_url.text().strip() or "https://flowcue-muse-relay.dedeyu.workers.dev"
+            self.cm.muse_r2_signing_key = self.edt_muse_r2_signing_key.text().strip()
+            self.cm.muse_drive_output_url = self.edt_muse_drive_output_url.text().strip()
+            self.cm.muse_fast_observe_sec = int(self.spn_muse_fast_observe_sec.value())
+            self.cm.muse_fast_timeout_min = int(self.spn_muse_fast_timeout_min.value())
+            self.cm.muse_fast_send_nudge = bool(self.chk_muse_fast_send_nudge.isChecked())
+            if self.edt_muse_fast_nudge_text.text().strip():
+                self.cm.muse_fast_nudge_text = self.edt_muse_fast_nudge_text.text().strip()
 
             # 5) Appearance, scale & embedded speech rules persistence
             new_theme = str(self.cmb_theme_mode.currentData() or "light")
@@ -1509,6 +1666,8 @@ class UnifiedSettingsDialog(QDialog):
                 self.story_tab._load_config_into_ui()
             if hasattr(self.story_tab, "_sync_muse_sheet_poll_timer"):
                 self.story_tab._sync_muse_sheet_poll_timer()
+            if hasattr(self.story_tab, "_apply_muse_exec_mode_ui"):
+                self.story_tab._apply_muse_exec_mode_ui()
             if story_root_changed and self.story_tab.get_story_root_dir():
                 self.story_tab.reload_story_projects()
 

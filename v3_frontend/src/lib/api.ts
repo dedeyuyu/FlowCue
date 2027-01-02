@@ -30,12 +30,14 @@ import type {
   StoryOverview,
   TutorialCatalogResponse,
   TutorialItem,
+  SkillPackCatalogResponse,
   VideoCheckProjectReport,
   VideoCompareState,
   WorkspaceProjectEntry,
 } from './types';
 
 let _baseUrl = 'http://127.0.0.1:18190';
+let _coreToken = '';
 
 export async function initApiBaseUrl(): Promise<string> {
   if (window.flowcueNative?.getBackendUrl) {
@@ -46,6 +48,14 @@ export async function initApiBaseUrl(): Promise<string> {
       // fallback to default
     }
   }
+  if (window.flowcueNative?.getCoreToken) {
+    try {
+      const t = await window.flowcueNative.getCoreToken();
+      if (typeof t === 'string') _coreToken = t.trim();
+    } catch {
+      // fallback to empty
+    }
+  }
   return _baseUrl;
 }
 
@@ -53,23 +63,31 @@ export function getApiBaseUrl(): string {
   return _baseUrl;
 }
 
+export function getCoreToken(): string {
+  return _coreToken;
+}
+
 export function mediaStreamUrl(filePath: string, version?: number | string): string {
   const qs = new URLSearchParams({ path: filePath });
   if (version !== undefined && version !== '') qs.set('v', String(version));
+  if (_coreToken) qs.set('token', _coreToken);
   return `${_baseUrl}/api/media/stream?${qs.toString()}`;
 }
 
 export function mediaThumbUrl(filePath: string, version?: number | string, maxDim = 560): string {
   const qs = new URLSearchParams({ path: filePath, max_dim: String(maxDim) });
   if (version !== undefined && version !== '') qs.set('v', String(version));
+  if (_coreToken) qs.set('token', _coreToken);
   return `${_baseUrl}/api/media/thumb?${qs.toString()}`;
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const authHeaders: Record<string, string> = _coreToken ? { 'X-FlowCue-Core-Token': _coreToken } : {};
   const res = await fetch(`${_baseUrl}${path}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...authHeaders,
       ...(init?.headers || {}),
     },
   });
@@ -1495,4 +1513,28 @@ export const api = {
     req<{ ok: boolean; unlocked: boolean }>('/api/tutorials/refresh', { method: 'POST' }),
   tutorialsLock: () =>
     req<{ ok: boolean; unlocked: boolean }>('/api/tutorials/lock', { method: 'POST' }),
+
+  // ── Skill Pack ────────────────────────────────────────────────────────────
+  skillPackCatalog: (params?: { category?: string; query?: string; install_dir?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set('category', params.category);
+    if (params?.query) qs.set('query', params.query);
+    if (params?.install_dir) qs.set('install_dir', params.install_dir);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return req<SkillPackCatalogResponse>(`/api/skills-pack/catalog${suffix}`);
+  },
+  skillPackUnlock: (password: string) =>
+    req<{ ok: boolean; unlocked: boolean }>('/api/skills-pack/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  skillPackRefresh: () =>
+    req<{ ok: boolean; unlocked: boolean }>('/api/skills-pack/refresh', { method: 'POST' }),
+  skillPackLock: () =>
+    req<{ ok: boolean; unlocked: boolean }>('/api/skills-pack/lock', { method: 'POST' }),
+  skillPackInstall: (body: { skill_id?: string; all?: boolean; target_dir?: string }) =>
+    req<{ ok: boolean; target_dir: string; folders: string[]; file_count: number }>('/api/skills-pack/install', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };

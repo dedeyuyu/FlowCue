@@ -836,6 +836,17 @@ async def sync_extension_now(request: Request) -> dict[str, Any]:
     except Exception:
         pass
     target_dir = str((body or {}).get("target_dir") or "").strip()
+    if target_dir:
+        ok_t, t_resolved, err_t = ctx.path_guard.validate_safe_external_path(target_dir)
+        if not ok_t or t_resolved is None:
+            raise HTTPException(status_code=403, detail=err_t or "无效的目标插件目录")
+        if t_resolved.exists():
+            if not t_resolved.is_dir():
+                raise HTTPException(status_code=400, detail="目标路径不是文件夹")
+            entries = list(t_resolved.iterdir())
+            if entries and not (t_resolved / "manifest.json").is_file():
+                raise HTTPException(status_code=403, detail="安全拦截：目标目录非空且不包含 manifest.json")
+        target_dir = str(t_resolved)
 
     def _sync():
         bundled = extension_sync.get_bundled_extension_dir()

@@ -170,14 +170,22 @@ async def atlas_add_category(req: AtlasAddCategoryReq, request: Request) -> dict
 
 @router.post("/api/atlas/export-zip")
 async def atlas_export_zip(req: AtlasZipExportReq, request: Request) -> dict[str, Any]:
-    dest = await asyncio.to_thread(_ctx(request).atlas_model.export_cards_zip, req.card_ids, req.dest_path)
+    ctx = _ctx(request)
+    ok_d, dest_p, err_d = ctx.path_guard.validate_safe_external_path(req.dest_path, allowed_exts={".zip"})
+    if not ok_d or dest_p is None:
+        raise HTTPException(status_code=403, detail=err_d or "无效导出路径")
+    dest = await asyncio.to_thread(ctx.atlas_model.export_cards_zip, req.card_ids, dest_p)
     return {"ok": True, "zip_path": str(dest)}
 
 
 @router.post("/api/atlas/import-zip")
 async def atlas_import_zip(req: AtlasZipImportReq, request: Request) -> dict[str, Any]:
+    ctx = _ctx(request)
+    ok_z, zip_p, err_z = ctx.path_guard.validate_safe_external_path(req.zip_path, allowed_exts={".zip"})
+    if not ok_z or zip_p is None:
+        raise HTTPException(status_code=403, detail=err_z or "无效压缩包路径")
     try:
-        count = await asyncio.to_thread(_ctx(request).atlas_model.import_cards_zip, req.zip_path)
+        count = await asyncio.to_thread(ctx.atlas_model.import_cards_zip, zip_p)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     return {"ok": True, "imported_count": count}
@@ -512,8 +520,28 @@ async def composer_merge(req: ComposerMergeReq, request: Request) -> dict[str, A
     if len(valid_clips) < 1:
         raise HTTPException(status_code=400, detail="请至少添加 1 条有效视频片段")
 
+    out_override: Path | None = None
+    if req.output_path.strip():
+        ok_o, out_override, err_o = ctx.path_guard.validate_safe_external_path(
+            req.output_path.strip(),
+            allowed_exts={".mp4", ".mkv", ".mov", ".webm"},
+        )
+        if not ok_o or out_override is None:
+            raise HTTPException(status_code=403, detail=err_o or "无效输出路径")
+
+    bgm_resolved: Path | None = None
+    if req.bgm_path.strip():
+        ok_b, bgm_cand, err_b = ctx.path_guard.validate_safe_external_path(
+            req.bgm_path.strip(),
+            allowed_exts={".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"},
+        )
+        if not ok_b or bgm_cand is None:
+            raise HTTPException(status_code=403, detail=err_b or "无效背景音乐路径")
+        if bgm_cand.is_file():
+            bgm_resolved = bgm_cand
+
     def _run():
-        out_p = Path(req.output_path.strip()) if req.output_path.strip() else (valid_clips[0].parent / f"merged_{uuid.uuid4().hex[:6]}.mp4")
+        out_p = out_override if out_override is not None else (valid_clips[0].parent / f"merged_{uuid.uuid4().hex[:6]}.mp4")
         out_p.parent.mkdir(parents=True, exist_ok=True)
         list_txt = out_p.parent / f".fc_concat_{uuid.uuid4().hex[:8]}.txt"
         try:
@@ -521,7 +549,8 @@ async def composer_merge(req: ComposerMergeReq, request: Request) -> dict[str, A
                 "\n".join(f"file '{str(c).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for c in valid_clips),
                 encoding="utf-8",
             )
-            has_bgm = bool(req.bgm_path.strip() and os.path.isfile(req.bgm_path.strip()))
+            has_bgm = bgm_resolved is not None
+            bgm_str = str(bgm_resolved) if bgm_resolved is not None else ""
             if not req.reencode and not has_bgm:
                 cmd = [ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(list_txt), "-c", "copy", "-movflags", "+faststart", str(out_p)]
                 r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, creationflags=_SUBPROCESS_FLAGS)
@@ -559,13 +588,13 @@ async def composer_merge(req: ComposerMergeReq, request: Request) -> dict[str, A
                 vol = max(0.02, min(1.0, float(req.bgm_volume or 0.18)))
                 if has_audio:
                     cmd.extend([
-                        "-stream_loop", "-1", "-i", req.bgm_path.strip(),
+                        "-stream_loop", "-1", "-i", bgm_str,
                         "-filter_complex", f"[1:a]volume={vol:.2f}[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]",
                         "-map", "0:v", "-map", "[aout]",
                     ])
                 else:
                     cmd.extend([
-                        "-stream_loop", "-1", "-i", req.bgm_path.strip(),
+                        "-stream_loop", "-1", "-i", bgm_str,
                         "-filter_complex", f"[1:a]volume={vol:.2f}[aout]",
                         "-map", "0:v", "-map", "[aout]", "-shortest",
                     ])
@@ -841,3 +870,107 @@ async def tutorials_save(request: Request) -> dict[str, Any]:
 @router.delete("/api/tutorials/{item_id}")
 async def tutorials_delete(item_id: str, request: Request) -> dict[str, Any]:
     raise HTTPException(status_code=403, detail="使用教程目录为只读官方配置，仅由开发者统一维护")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 7. 📦 Skill Pack (/api/skills-pack/*)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _skill_pack_model():
+    from models.skill_pack_model import SkillPackModel
+    return SkillPackModel()
+
+
+class SkillPackInstallReq(BaseModel):
+    skill_id: str = ""
+    all: bool = False
+    target_dir: str = ""
+
+
+@router.get("/api/skills-pack/catalog")
+async def skill_pack_catalog(
+    request: Request,
+    category: str = "",
+    query: str = "",
+    install_dir: str = "",
+) -> dict[str, Any]:
+    def _build():
+        model = _skill_pack_model()
+        if model.is_unlocked and not model.is_catalog_loaded:
+            model.ensure_catalog_loaded()
+        return model.get_catalog_snapshot(
+            category=category,
+            query=query,
+            install_dir=install_dir.strip() or None,
+        )
+
+    return await asyncio.to_thread(_build)
+
+
+@router.post("/api/skills-pack/unlock")
+async def skill_pack_unlock(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    pwd = str((body or {}).get("password") or "") if isinstance(body, dict) else ""
+
+    def _do_unlock():
+        model = _skill_pack_model()
+        ok = model.unlock(pwd)
+        return ok, model.last_status_code, model.last_error
+
+    ok, status_code, err = await asyncio.to_thread(_do_unlock)
+    pwd = ""
+    if not ok:
+        http_code = status_code if status_code in (400, 401, 403, 429, 503) else 502
+        raise HTTPException(status_code=http_code, detail=err or "访问密码不正确")
+    return {"ok": True, "unlocked": True}
+
+
+@router.post("/api/skills-pack/refresh")
+async def skill_pack_refresh(request: Request) -> dict[str, Any]:
+    def _do_refresh():
+        model = _skill_pack_model()
+        ok = model.refresh_catalog()
+        return ok, model.last_status_code, model.last_error
+
+    ok, status_code, err = await asyncio.to_thread(_do_refresh)
+    if not ok:
+        http_code = status_code if status_code in (401, 403, 429, 503) else 502
+        raise HTTPException(status_code=http_code, detail=err or "刷新技能包目录失败")
+    return {"ok": True, "unlocked": True}
+
+
+@router.post("/api/skills-pack/lock")
+async def skill_pack_lock(request: Request) -> dict[str, Any]:
+    await asyncio.to_thread(_skill_pack_model().lock)
+    return {"ok": True, "unlocked": False}
+
+
+@router.post("/api/skills-pack/install")
+async def skill_pack_install(req: SkillPackInstallReq, request: Request) -> dict[str, Any]:
+    from models.skill_pack_model import get_default_install_dir
+
+    def _do_install():
+        model = _skill_pack_model()
+        if not model.is_unlocked:
+            raise HTTPException(status_code=401, detail="请先输入密码解锁技能包")
+        model.ensure_catalog_loaded()
+        if req.all:
+            url = model.get_bundle_info().get("download_url") or ""
+        else:
+            item = model.find_item(req.skill_id)
+            if not item:
+                raise HTTPException(status_code=404, detail="未找到指定技能包")
+            url = str(item.get("download_url") or "")
+        if not url:
+            raise HTTPException(status_code=404, detail="下载链接不可用，请刷新列表重试")
+        target = Path(req.target_dir.strip()) if req.target_dir.strip() else get_default_install_dir()
+        try:
+            return model.download_and_extract(url, target)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
+    return await asyncio.to_thread(_do_install)

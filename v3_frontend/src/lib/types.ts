@@ -11,7 +11,8 @@ export type TabId =
   | 'hosted'
   | 'browser_manager'
   | 'batch_reels'
-  | 'tutorials';
+  | 'tutorials'
+  | 'skill_pack';
 
 export type ReviewStatus = 'unreviewed' | 'approved' | 'rework' | 'deferred' | 'rejected';
 
@@ -980,9 +981,48 @@ export interface TutorialCatalogResponse {
   };
 }
 
+export interface SkillPackCategory {
+  id: string;
+  label: string;
+}
+
+export interface SkillPackItem {
+  id: string;
+  order: number;
+  category: string;
+  folder_name: string;
+  title: string;
+  description: string;
+  file_count: number;
+  raw_size_bytes: number;
+  zip_size_bytes: number;
+  zip_filename: string;
+  download_url: string;
+  updated_at: string;
+  installed?: boolean;
+}
+
+export interface SkillPackCatalogResponse {
+  ok: boolean;
+  unlocked: boolean;
+  password_hint: string;
+  warning_title: string;
+  warning_text: string;
+  default_install_dir: string;
+  updated_at: string;
+  total_count: number;
+  bundle_filename: string;
+  bundle_size_bytes: number;
+  bundle_download_url: string;
+  link_ttl_sec: number;
+  categories: SkillPackCategory[];
+  items: SkillPackItem[];
+}
+
 export interface FlowCueNativeBridge {
   isElectron: boolean;
   getBackendUrl: () => Promise<string>;
+  getCoreToken?: () => Promise<string>;
   pickFolder: (opts?: { title?: string; defaultPath?: string; multi?: boolean }) => Promise<string[]>;
   pickFiles: (opts?: { title?: string; defaultPath?: string; multi?: boolean; filters?: { name: string; extensions: string[] }[] }) => Promise<string[]>;
   revealPath: (targetPath: string) => Promise<boolean>;

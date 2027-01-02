@@ -31,8 +31,44 @@ DEFAULT_LINK_TTL_SEC = 2 * 3600
 TUTORIAL_WORKER_URL = "https://flowcue-tutorials.dedeyu.workers.dev"
 TUTORIAL_PASSWORD_HINT = "合订书全拼+2年"
 
-# 进程内会话状态（只保存在内存中，关闭软件即失效，绝不落盘）
+# 进程内会话状态（只保存在内存中，关闭软件即失效，绝不落盘；使用教程与技能包共享同一密码会话）
 _SESSIONS: dict[str, dict[str, Any]] = {}
+
+
+def get_shared_session(worker_url: str) -> dict[str, Any] | None:
+    """获取指定 Worker 地址当前进程内有效的共享会话（过期自动清理）。"""
+    key = (worker_url or TUTORIAL_WORKER_URL).strip().rstrip("/")
+    ent = _SESSIONS.get(key)
+    if not ent:
+        return None
+    if time.time() >= float(ent.get("expires_at") or 0):
+        _SESSIONS.pop(key, None)
+        return None
+    return ent
+
+
+def set_shared_session(
+    worker_url: str,
+    token: str,
+    expires_in: int,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """写入或更新当前进程内的共享会话（仅存内存）。"""
+    key = (worker_url or TUTORIAL_WORKER_URL).strip().rstrip("/")
+    existing = _SESSIONS.get(key)
+    ent: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    ent["token"] = str(token or "").strip()
+    ent["expires_at"] = time.time() + max(60, int(expires_in or 12 * 3600))
+    if isinstance(extra, dict):
+        ent.update(extra)
+    _SESSIONS[key] = ent
+    return ent
+
+
+def clear_shared_session(worker_url: str) -> None:
+    """清空指定 Worker 地址的共享会话。"""
+    key = (worker_url or TUTORIAL_WORKER_URL).strip().rstrip("/")
+    _SESSIONS.pop(key, None)
 
 SECTION_DEFS: list[dict[str, Any]] = [
     {
@@ -74,18 +110,19 @@ BUILTIN_SKELETON_ITEMS: list[dict[str, Any]] = [
     {"id": "mw_03_path_settings", "section": "must_watch", "priority": "required", "order": 3, "title": "【FlowCue说明】路径设置", "description": "讲解工作区根目录、成片输出目录、下载归档目录及各项目文件夹的路径设置规范。", "published_at": "2026-12-30", "new_days": 7, "duration": "11:31", "tags": ["必看录屏"], "has_video": True},
     {"id": "mw_04_ai_settings", "section": "must_watch", "priority": "required", "order": 4, "title": "【FlowCue说明】AI设置", "description": "演示 AI 模型与思考深度配置、分环节路由、技能绑定及并发执行策略设置方法。", "published_at": "2026-12-30", "new_days": 7, "duration": "07:33", "tags": ["必看录屏"], "has_video": True},
     {"id": "mw_05_browser_manager", "section": "must_watch", "priority": "required", "order": 5, "title": "【FlowCue说明】浏览器管理", "description": "讲解浏览器多开分身创建、账号分组管理、分屏停靠布局、连接识别与额度监控。", "published_at": "2026-12-30", "new_days": 7, "duration": "20:04", "tags": ["必看录屏"], "has_video": True},
-    {"id": "th_01_project_management", "section": "talking_head", "priority": "primary", "order": 6, "title": "项目管理：文案导入、断句与素材配图", "description": "完整演示口播项目的创建、表格/文案导入、智能断句拆分以及首帧素材配图流程。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
-    {"id": "th_02_global_hosted", "section": "talking_head", "priority": "primary", "order": 7, "title": "全局托管：全自动多浏览器批量生视频", "description": "掌握单窗口滚动并行池、手动开窗识别、任务自动分发、异常重试与完成后自动关窗。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
-    {"id": "th_03_batch_reels", "section": "talking_head", "priority": "primary", "order": 8, "title": "批量 Reels：字幕对齐、标题卡与成片导出", "description": "演示口播素材批量合成 Reels、自动字幕样式配置、片头标题卡叠加及一键导出。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
-    {"id": "th_04_quick_review", "section": "talking_head", "priority": "secondary", "order": 9, "title": "快速审核：高速预览筛选与一键返修", "description": "使用快捷键批量浏览生成结果，快速标记通过/返修/待定并联动项目回炉重做。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
-    {"id": "th_05_duet_composer", "section": "talking_head", "priority": "secondary", "order": 10, "title": "制作合成：爆款原视频防重与人物合拍成片", "description": "使用原视频库首帧指纹查重、人物反应视频匹配与 AI 智能合拍合成完整成片。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
-    {"id": "th_06_batch_generate", "section": "talking_head", "priority": "secondary", "order": 11, "title": "批量生成：单图/批处理快速生视频", "description": "适合轻量批处理任务，演示快速导入提示词与预设并批量派发到 Flow 生成。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
-    {"id": "st_01_story_pipeline", "section": "story_video", "priority": "primary", "order": 12, "title": "故事视频全流程：参考拆解与分镜编排", "description": "演示从参考视频拆解、爆款剧本改编到分镜提示词编排与任务初始化的完整主线。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
-    {"id": "st_02_auto_image", "section": "story_video", "priority": "primary", "order": 13, "title": "全自动生图：角色与场景资产图批量生成", "description": "使用 ChatGPT + Flow 多账号波次出图，快速完成角色、场景与关键帧资产图与审图精修。", "published_at": "2026-12-31", "new_days": 7, "duration": "47:21", "tags": ["最新录屏"], "has_video": True},
-    {"id": "st_03_story_engines", "section": "story_video", "priority": "primary", "order": 14, "title": "故事多引擎视频生成与审核剪辑成片", "description": "讲解故事分段双引擎视频生成调度、审片返修以及最终配乐剪辑合成导出。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
-    {"id": "st_04_colab_compute", "section": "story_video", "priority": "secondary", "order": 15, "title": "Colab 算力池：GPU 节点部署与任务调度", "description": "配置 Google Colab 多节点 GPU 桥接、查看健康探针状态并向算力池自动派发渲染任务。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
-    {"id": "st_05_music_library", "section": "story_video", "priority": "secondary", "order": 16, "title": "音乐与配乐库：Gemini 网页纯音乐生成与配乐", "description": "介绍配乐库标签分类管理，以及使用 Gemini 网页版全局托管批量生成纯音乐并自动入库。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
-    {"id": "st_06_creative_atlas", "section": "story_video", "priority": "secondary", "order": 17, "title": "创作图鉴：沉淀运镜、服设与爆款配方", "description": "将优秀运镜、光影服设与剧情结构提炼为可复用的图鉴卡片，供故事项目一键套用。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
+    {"id": "th_00_settings_must_watch", "section": "talking_head", "priority": "primary", "order": 6, "title": "【口播】设置必看", "description": "口播视频制作前的必看基础设置，涵盖口播规则、提示词模板、运镜预设与工作区参数配置。", "published_at": "2027-01-02", "new_days": 7, "duration": "27:28", "tags": ["必看录屏"], "has_video": True},
+    {"id": "th_01_project_management", "section": "talking_head", "priority": "primary", "order": 7, "title": "【口播】01任务片段", "description": "完整演示口播项目的创建、表格/文案导入、智能断句拆分、任务片段配置与素材配图流程。", "published_at": "2027-01-02", "new_days": 7, "duration": "36:19", "tags": ["最新录屏"], "has_video": True},
+    {"id": "th_02_global_hosted", "section": "talking_head", "priority": "primary", "order": 8, "title": "全局托管：全自动多浏览器批量生视频", "description": "掌握单窗口滚动并行池、手动开窗识别、任务自动分发、异常重试与完成后自动关窗。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
+    {"id": "th_03_batch_reels", "section": "talking_head", "priority": "primary", "order": 9, "title": "批量 Reels：字幕对齐、标题卡与成片导出", "description": "演示口播素材批量合成 Reels、自动字幕样式配置、片头标题卡叠加及一键导出。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
+    {"id": "th_04_quick_review", "section": "talking_head", "priority": "secondary", "order": 10, "title": "快速审核：高速预览筛选与一键返修", "description": "使用快捷键批量浏览生成结果，快速标记通过/返修/待定并联动项目回炉重做。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
+    {"id": "th_05_duet_composer", "section": "talking_head", "priority": "secondary", "order": 11, "title": "制作合成：爆款原视频防重与人物合拍成片", "description": "使用原视频库首帧指纹查重、人物反应视频匹配与 AI 智能合拍合成完整成片。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
+    {"id": "th_06_batch_generate", "section": "talking_head", "priority": "secondary", "order": 12, "title": "批量生成：单图/批处理快速生视频", "description": "适合轻量批处理任务，演示快速导入提示词与预设并批量派发到 Flow 生成。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
+    {"id": "st_01_story_pipeline", "section": "story_video", "priority": "primary", "order": 13, "title": "故事视频全流程：参考拆解与分镜编排", "description": "演示从参考视频拆解、爆款剧本改编到分镜提示词编排与任务初始化的完整主线。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
+    {"id": "st_02_auto_image", "section": "story_video", "priority": "primary", "order": 14, "title": "全自动生图：角色与场景资产图批量生成", "description": "使用 ChatGPT + Flow 多账号波次出图，快速完成角色、场景与关键帧资产图与审图精修。", "published_at": "2026-12-31", "new_days": 7, "duration": "47:21", "tags": ["最新录屏"], "has_video": True},
+    {"id": "st_03_story_engines", "section": "story_video", "priority": "primary", "order": 15, "title": "故事多引擎视频生成与审核剪辑成片", "description": "讲解故事分段双引擎视频生成调度、审片返修以及最终配乐剪辑合成导出。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
+    {"id": "st_04_colab_compute", "section": "story_video", "priority": "secondary", "order": 16, "title": "Colab 算力池：GPU 节点部署与任务调度", "description": "配置 Google Colab 多节点 GPU 桥接、查看健康探针状态并向算力池自动派发渲染任务。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
+    {"id": "st_05_music_library", "section": "story_video", "priority": "secondary", "order": 17, "title": "音乐与配乐库：Gemini 网页纯音乐生成与配乐", "description": "介绍配乐库标签分类管理，以及使用 Gemini 网页版全局托管批量生成纯音乐并自动入库。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
+    {"id": "st_06_creative_atlas", "section": "story_video", "priority": "secondary", "order": 18, "title": "创作图鉴：沉淀运镜、服设与爆款配方", "description": "将优秀运镜、光影服设与剧情结构提炼为可复用的图鉴卡片，供故事项目一键套用。", "published_at": "", "new_days": 7, "duration": "", "tags": [], "has_video": False},
 ]
 
 _DRIVE_FILE_D_RE = re.compile(r"/file/d/([A-Za-z0-9_-]{10,})")
@@ -328,13 +365,7 @@ class TutorialCatalogModel:
         return data if isinstance(data, dict) else {}
 
     def _session_entry(self) -> dict[str, Any] | None:
-        ent = _SESSIONS.get(self.worker_url)
-        if not ent:
-            return None
-        if time.time() >= float(ent.get("expires_at") or 0):
-            _SESSIONS.pop(self.worker_url, None)
-            return None
-        return ent
+        return get_shared_session(self.worker_url)
 
     @property
     def is_unlocked(self) -> bool:
@@ -418,13 +449,16 @@ class TutorialCatalogModel:
             return False
 
         items = [r for r in (cat_data.get("items") or []) if isinstance(r, dict) and str(r.get("id") or "").strip()]
-        _SESSIONS[self.worker_url] = {
-            "token": token,
-            "expires_at": time.time() + expires_in,
-            "link_ttl_sec": int(cat_data.get("link_ttl_sec") or DEFAULT_LINK_TTL_SEC),
-            "fetched_at": time.time(),
-            "items_by_id": {str(r["id"]).strip(): r for r in items},
-        }
+        set_shared_session(
+            self.worker_url,
+            token,
+            expires_in,
+            extra={
+                "link_ttl_sec": int(cat_data.get("link_ttl_sec") or DEFAULT_LINK_TTL_SEC),
+                "fetched_at": time.time(),
+                "items_by_id": {str(r["id"]).strip(): r for r in items},
+            },
+        )
         return True
 
     def refresh_catalog(self) -> bool:
@@ -446,7 +480,7 @@ class TutorialCatalogModel:
         return True
 
     def lock(self) -> None:
-        _SESSIONS.pop(self.worker_url, None)
+        clear_shared_session(self.worker_url)
         self.last_error = ""
         self.last_status_code = 0
 

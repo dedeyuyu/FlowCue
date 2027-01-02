@@ -549,11 +549,22 @@ class CreativeAtlasModel:
             for info in zf.infolist():
                 if info.is_dir():
                     continue
-                rel = Path(info.filename)
-                if len(rel.parts) < 3 or rel.parts[0] != "cards":
+                # Reject zip symlink entries (Unix mode S_IFLNK = 0o120000)
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                     continue
-                card_id = _safe_slug(rel.parts[1], "card")
-                sub_rel = Path(*rel.parts[2:])
+                raw_name = str(info.filename or "")
+                if not raw_name or "\x00" in raw_name:
+                    continue
+                if raw_name.startswith(("/", "\\")) or ":" in raw_name.split("/")[0].split("\\")[0]:
+                    continue
+                norm_name = raw_name.replace("\\", "/")
+                parts = [pt for pt in norm_name.split("/") if pt not in ("", ".")]
+                if ".." in parts:
+                    continue
+                if len(parts) < 3 or parts[0] != "cards":
+                    continue
+                card_id = _safe_slug(parts[1], "card")
+                sub_rel = Path(*parts[2:])
                 target = (cards_root / card_id / sub_rel).resolve()
                 # Zip-slip guard
                 if cards_root not in target.parents:

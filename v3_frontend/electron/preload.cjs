@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 contextBridge.exposeInMainWorld('flowcueNative', {
   isElectron: true,
   getBackendUrl: () => ipcRenderer.invoke('flowcue:get-backend-url'),
+  getCoreToken: () => ipcRenderer.invoke('flowcue:get-core-token'),
   pickFolder: (opts) => ipcRenderer.invoke('flowcue:pick-folder', opts || {}),
   pickFiles: (opts) => ipcRenderer.invoke('flowcue:pick-files', opts || {}),
   revealPath: (targetPath) => ipcRenderer.invoke('flowcue:reveal-path', targetPath),

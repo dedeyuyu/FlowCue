@@ -3,7 +3,7 @@
 
   const isBrowser = typeof window !== "undefined" && typeof document !== "undefined";
 
-  const EXT_VERSION = "2.1.68";
+  const EXT_VERSION = "2.1.72";
   const CLIENT_ID_KEY = "__flowcue_gemini_client_id";
   const LAUNCH_PID_KEY = "__flowcue_launch_pid";
   const GEMINI_HOME_URL = "https://gemini.google.com/app";
@@ -288,7 +288,9 @@
 
       if (iconNames.length > 0) {
         const icons = Array.from(
-          el.querySelectorAll("mat-icon[fonticon], mat-icon[data-mat-icon-name], mat-icon")
+          el.querySelectorAll(
+            'mat-icon[fonticon], mat-icon[data-mat-icon-name], mat-icon, span[aria-hidden="true"], [data-mat-icon-name]'
+          )
         );
         for (const ic of icons) {
           const fi = normText(
@@ -306,31 +308,34 @@
   function isInSidebar(el) {
     if (!el || typeof el.closest !== "function") return false;
     return Boolean(
-      el.closest("bard-sidenav, side-navigation-content, mat-sidenav, nav[aria-label], [data-test-id='side-nav']")
+      el.closest(
+        'bard-sidenav, side-navigation-content, mat-sidenav, nav[aria-label], [data-test-id="side-nav"], #fc-gemini-root'
+      )
     );
   }
 
   function findComposerEditor() {
-    return findFirstVisible([
+    const candidates = [
+      '[data-test-id="prompt-input"][contenteditable="true"]',
+      'main form [role="textbox"][contenteditable="true"]',
       'rich-textarea div.ql-editor[contenteditable="true"]',
       'div.ql-editor[role="textbox"][contenteditable="true"]',
       'rich-textarea [contenteditable="true"]',
-    ]);
+    ];
+    for (const sel of candidates) {
+      const nodes = document.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (isElementVisible(el) && !isInSidebar(el)) return el;
+      }
+    }
+    return null;
   }
 
   function getComposerScope() {
-    const explicit = findFirstVisible([
-      "input-area-v2",
-      "input-container",
-      ".input-area-container",
-      ".text-input-field",
-      "fieldset",
-    ]);
-    if (explicit) return explicit;
     const editor = findComposerEditor();
     if (editor) {
       const container = editor.closest(
-        "input-area-v2, input-container, .input-area-container, .text-input-field, form, fieldset, [class*='input-area']"
+        'form, input-area-v2, input-container, .input-area-container, .text-input-field, fieldset, [class*="input-area"]'
       );
       if (container && !isInSidebar(container)) return container;
       let cur = editor.parentElement;
@@ -341,6 +346,15 @@
         cur = cur.parentElement;
       }
     }
+    const explicit = findFirstVisible([
+      "main form",
+      "input-area-v2",
+      "input-container",
+      ".input-area-container",
+      ".text-input-field",
+      "fieldset",
+    ]);
+    if (explicit && !isInSidebar(explicit)) return explicit;
     return null;
   }
 
@@ -453,6 +467,9 @@
     return closed;
   }
 
+  let _activeVideoHandlerRef = null;
+  let _musicBusyRef = false;
+
   function setStatusBadge(text, state = "idle") {
     if (!isBrowser) return;
     const host = document.body || document.documentElement;
@@ -479,6 +496,11 @@
     } else if (document.body && badge.parentNode !== document.body) {
       document.body.appendChild(badge);
     }
+    if (_activeVideoHandlerRef && !_musicBusyRef && state !== "running" && state !== "error") {
+      badge.style.display = "none";
+      return;
+    }
+    badge.style.display = "block";
     const palette = {
       idle: { bg: "rgba(15, 23, 42, 0.85)", fg: "#e2e8f0" },
       connected: { bg: "rgba(6, 78, 59, 0.90)", fg: "#d1fae5" },
@@ -539,6 +561,7 @@
 
   function isMusicModeSelected() {
     const deselectBtn = findFirstVisible([
+      'button[jslog*="297655"]',
       'toolbox-drawer gem-button[data-test-id="deselect-drawer-item-gem-button"] button',
       'toolbox-drawer button[aria-label*="音乐"]',
       'toolbox-drawer button[aria-label*="Music" i]',
@@ -546,24 +569,31 @@
       'input-area-v2 button[aria-label*="取消选择"][aria-label*="音乐"]',
       'input-area-v2 button[aria-label*="Deselect"][aria-label*="Music" i]',
     ]);
-    if (deselectBtn) return true;
+    if (deselectBtn && !isInSidebar(deselectBtn)) return true;
     const editor = findFirstVisible([
+      '[data-test-id="prompt-input"][aria-label*="音乐"]',
+      '[data-test-id="prompt-input"][aria-placeholder*="音乐"]',
+      '[data-test-id="prompt-input"][aria-label*="music" i]',
+      '[data-test-id="prompt-input"][aria-placeholder*="music" i]',
       'rich-textarea div.ql-editor[data-placeholder*="描述要创作的音乐"]',
       'rich-textarea div.ql-editor[data-placeholder*="描述你想创作的音乐"]',
       'rich-textarea div.ql-editor[data-placeholder*="Describe the music" i]',
       'rich-textarea div.ql-editor[data-placeholder*="music" i]',
     ]);
-    if (editor) return true;
+    if (editor && !isInSidebar(editor)) return true;
     const vocalChip = findFirstVisible([
       'input-companion-chip button[jslog*="339102"]',
       'input-companion button[jslog*="339102"]',
     ]);
-    return Boolean(vocalChip);
+    return Boolean(vocalChip && !isInSidebar(vocalChip));
   }
 
   function findPlusButton() {
     const scope = getComposerScope();
     const selectors = [
+      'button[jslog*="300142"]',
+      'button[aria-label*="打开输入菜单"]',
+      'button[aria-label*="Open input menu" i]',
       'simplified-input-menu button[aria-label="上传和工具"]',
       'simplified-input-menu button[aria-label*="上传和工具"]',
       'simplified-input-menu button[aria-label*="Upload and tools" i]',
@@ -576,7 +606,7 @@
       'button[aria-label*="添加"]',
       'button[aria-label*="Add files" i]',
       'button[aria-label*="Add" i]',
-      'button[jslog*="300142"]',
+      'button[aria-haspopup="menu"]:not([data-test-id="bard-mode-menu-button"]):not([jslog*="316870"]):not([jslog*="354351"]):not([jslog*="316871"])',
     ];
 
     if (scope) {
@@ -584,15 +614,18 @@
         findFirstVisible(selectors, scope) ||
         findByTextAndIcon(
           "button",
-          ["上传和工具", "Upload and tools", "添加", "Add"],
+          ["打开输入菜单", "Open input menu", "上传和工具", "Upload and tools", "添加", "Add"],
           ["plus", "add", "add_2"],
           scope
         );
       if (el && !isInSidebar(el)) return el;
     }
 
-    // 仅允许匹配明确的 simplified-input-menu 或「上传和工具」按钮，绝不全局搜 "plus" 以防误点侧栏「+ 新建笔记本」
+    // 仅允许匹配明确的 jslog / simplified-input-menu / 输入菜单 /「上传和工具」按钮，绝不全局搜 "plus" 以防误点侧栏「+ 新建笔记本」
     const strictGlobal = findFirstVisible([
+      'button[jslog*="300142"]',
+      'button[aria-label*="打开输入菜单"]',
+      'button[aria-label*="Open input menu" i]',
       'simplified-input-menu button[aria-label="上传和工具"]',
       'simplified-input-menu button[aria-label*="上传和工具"]',
       'simplified-input-menu button[aria-label*="Upload and tools" i]',
@@ -600,7 +633,6 @@
       "simplified-input-menu button",
       'button[aria-label="上传和工具"]',
       'button[aria-label*="Upload and tools" i]',
-      'button[jslog*="300142"]',
     ]);
     if (strictGlobal && !isInSidebar(strictGlobal)) return strictGlobal;
     return null;
@@ -702,23 +734,25 @@
   function listVisibleMenuPanels() {
     return Array.from(
       document.querySelectorAll(
-        'gem-menu[role="menu"], div.mat-mdc-menu-panel[role="menu"], div.cdk-overlay-pane [role="menu"], div.cdk-overlay-pane mat-menu'
+        'div[role="menu"], gem-menu[role="menu"], div.mat-mdc-menu-panel[role="menu"], div.cdk-overlay-pane [role="menu"], div.cdk-overlay-pane mat-menu'
       )
-    ).filter(isElementVisible);
+    ).filter((el) => isElementVisible(el) && !el.closest?.("#fc-gemini-root"));
   }
 
   function findMusicMenuItemInPanels() {
     const panels = listVisibleMenuPanels();
     const scopes = panels.length ? panels : [];
     const itemSelector =
-      'gem-menu-item, button[role="menuitem"], button[role="menuitemcheckbox"], [role="menuitem"], .mat-mdc-menu-item';
+      'gem-menu-item, div[role="menuitemcheckbox"], div[role="menuitem"], button[role="menuitem"], button[role="menuitemcheckbox"], [role="menuitem"], [role="menuitemcheckbox"], .mat-mdc-menu-item';
     const textPats = ["制作音乐", "创作音乐", "生成音乐", "Create music", "Generate music", "Music", "制作音轨"];
     const iconPats = ["music", "music_note", "library_music", "audio_spark", "queue_music"];
 
     for (const scope of scopes) {
       const hit =
-        findFirstVisible(['gem-menu-item[jslog*="297655"]', 'button[jslog*="297655"]', '[data-test-id*="music" i]'], scope) ||
-        findByTextAndIcon(itemSelector, textPats, iconPats, scope);
+        findFirstVisible(
+          ['[jslog*="297655"]', 'gem-menu-item[jslog*="297655"]', 'button[jslog*="297655"]', '[data-test-id*="music" i]'],
+          scope
+        ) || findByTextAndIcon(itemSelector, textPats, iconPats, scope);
       if (hit) return hit;
     }
     return null;
@@ -727,9 +761,11 @@
   function findToolsSubmenuItemInPanels() {
     const panels = listVisibleMenuPanels();
     const itemSelector =
-      'gem-menu-item, button[role="menuitem"], button[role="menuitemcheckbox"], [role="menuitem"], .mat-mdc-menu-item';
+      'gem-menu-item, div[role="menuitem"], div[role="menuitemcheckbox"], button[role="menuitem"], button[role="menuitemcheckbox"], [role="menuitem"], .mat-mdc-menu-item';
     for (const scope of panels) {
-      const hit = findByTextAndIcon(itemSelector, ["更多工具", "工具", "More tools", "Tools"], ["tune", "build"], scope);
+      const hit =
+        findFirstVisible(['[jslog*="308513"]'], scope) ||
+        findByTextAndIcon(itemSelector, ["更多工具", "工具", "More tools", "Tools"], ["tune", "build"], scope);
       if (hit) return hit;
     }
     return null;
@@ -928,8 +964,10 @@
 
   function getResponseContainers() {
     return Array.from(
-      document.querySelectorAll("model-response, response-container, div.response-container-content")
-    );
+      document.querySelectorAll(
+        'model-response, response-container, div.response-container-content, [data-test-id="model-response"], message-content'
+      )
+    ).filter((el) => !el.closest?.("#fc-gemini-root"));
   }
 
   async function startFreshChatIfNeeded({ shouldAbort = null } = {}) {
@@ -1217,21 +1255,55 @@
     let connectFailCount = 0;
     let busy = false;
     let activeAbortToken = 0;
+    let mediaHttpUrl = "";
+    let mediaToken = "";
+    let serverClientId = "";
+    let isSecondaryTab = false;
+    let videoHandler = null;
     let instanceInfo = { instance_id: "", instance_name: "", browser_session: "" };
     let bgVersion = "";
     const pendingAckResolvers = new Map();
 
+    function syncBusyRef() {
+      _musicBusyRef = Boolean(busy);
+    }
+
+    function isVideoBusyNow() {
+      try {
+        return Boolean(videoHandler && typeof videoHandler.isBusy === "function" && videoHandler.isBusy());
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function getVideoStatusSnapshot() {
+      try {
+        if (videoHandler && typeof videoHandler.getStatusSnapshot === "function") {
+          const snap = videoHandler.getStatusSnapshot();
+          if (snap && typeof snap === "object") return snap;
+        }
+      } catch (_) {}
+      return {
+        video_busy: false,
+        gemini_cooldown: false,
+        gemini_cooldown_until: 0,
+        gemini_cooldown_reason: "",
+        quota_text: "",
+      };
+    }
+
     function setKeepAwake(active) {
+      const next = active === "passive" ? "passive" : Boolean(active);
       try {
         if (typeof window.__flowSetKeepAwake === "function") {
-          window.__flowSetKeepAwake(Boolean(active));
+          window.__flowSetKeepAwake(next);
         } else {
-          window.__flowKeepAwakeActive = Boolean(active);
+          window.__flowKeepAwakeActive = next === true;
         }
       } catch (_) {
-        window.__flowKeepAwakeActive = Boolean(active);
+        window.__flowKeepAwakeActive = next === true;
       }
-      if (active) {
+      if (next === true) {
         sendToExtension("keepTabAwake", { enabled: true }, 4000).catch(() => {});
       }
     }
@@ -1283,19 +1355,32 @@
     }
 
     function sendOnline() {
-      const probe = probeGeminiPageState(busy);
+      const vSnap = getVideoStatusSnapshot();
+      const musicBusy = Boolean(busy);
+      const videoBusy = Boolean(vSnap.video_busy);
+      const anyBusy = musicBusy || videoBusy;
+      const probe = probeGeminiPageState(anyBusy);
+      const cooling = Boolean(vSnap.gemini_cooldown);
       const onlinePayload = {
         type: "online",
         client_id: clientId,
         platform: "gemini",
-        status: busy ? "busy" : "idle",
-        remaining_points: probe.logged_in === false ? 0 : 100,
+        capabilities: ["music", "video"],
+        status: anyBusy ? "busy" : "idle",
+        remaining_points: probe.logged_in === false ? 0 : (cooling ? 0 : 100),
         email: probe.email || "",
         logged_in: probe.logged_in,
         login_reason: probe.login_reason || "",
         page_ready: probe.page_ready,
         composer_ready: probe.composer_ready,
-        busy: Boolean(busy),
+        music_busy: musicBusy,
+        video_busy: videoBusy,
+        busy: anyBusy,
+        gemini_cooldown: cooling,
+        gemini_cooldown_until: Number(vSnap.gemini_cooldown_until || 0),
+        gemini_cooldown_reason: String(vSnap.gemini_cooldown_reason || ""),
+        free_quota_available: probe.logged_in === false ? false : !cooling,
+        quota_text: vSnap.quota_text || (probe.logged_in === false ? "🔒 未登录 Gemini" : (cooling ? "❄️ Gemini 冷却中" : "🟢 Gemini 就绪")),
         url: probe.url || cleanCurrentUrl(),
         instance_id: instanceInfo.instance_id,
         instance_name: instanceInfo.instance_name,
@@ -1307,6 +1392,34 @@
       sendWs(onlinePayload);
       return onlinePayload;
     }
+
+    window.__FLOWCUE_GEMINI_BRIDGE__ = {
+      version: EXT_VERSION,
+      getClientId: () => clientId,
+      getInstanceInfo: () => ({ ...instanceInfo }),
+      getLaunchProfileId: () => launchProfileId,
+      isConnected: () => Boolean(ws && ws.readyState === 1),
+      getMediaConfig: () => ({ mediaHttpUrl, mediaToken, isSecondaryTab, serverClientId }),
+      isMusicBusy: () => Boolean(busy),
+      setKeepAwake,
+      sendToExtension,
+      sendWs,
+      sendOnline,
+      cleanCurrentUrl,
+      probeGeminiPageState,
+      registerVideoHandler(handler) {
+        videoHandler = handler || null;
+        _activeVideoHandlerRef = videoHandler;
+        // 挂载浮动 ⚡ 视频控制台且配乐空闲时，自动隐藏底部静态配乐胶囊避免遮挡
+        if (videoHandler && !busy) {
+          const b = document.getElementById("__flowcue_gemini_badge");
+          if (b) b.style.display = "none";
+        }
+        if (ws && ws.readyState === 1) {
+          sendOnline();
+        }
+      },
+    };
 
     function sendStatus(batchId, taskId, status, progressText) {
       sendWs({
@@ -1378,6 +1491,7 @@
       }
 
       busy = true;
+      syncBusyRef();
       setKeepAwake(true);
       gLog("开始执行配乐任务:", { batchId, taskId, title });
       setStatusBadge(`🎵 FlowCue 配乐生成中: ${title}`, "running");
@@ -1535,7 +1649,8 @@
         interceptor.disarm();
         if (myToken === activeAbortToken) {
           busy = false;
-          setKeepAwake(false);
+          syncBusyRef();
+          setKeepAwake(ws && ws.readyState === 1 ? "passive" : false);
           if (!taskSucceeded && ws && ws.readyState === 1) {
             setStatusBadge(`🎵 FlowCue 配乐通道已就绪 (v${EXT_VERSION})`, "connected");
           }
@@ -1616,11 +1731,77 @@
         const msgType = msg.type || msg.action;
         const reqId = msg.request_id || "";
 
-        if (msgType === "server_hello" || msgType === "pong") {
+        if (msgType === "server_hello") {
+          if (typeof msg.media_http_url === "string" && msg.media_http_url) {
+            mediaHttpUrl = msg.media_http_url;
+          }
+          if (typeof msg.media_token === "string" && msg.media_token) {
+            mediaToken = msg.media_token;
+          }
+          if (typeof msg.client_id === "string" && msg.client_id) {
+            serverClientId = msg.client_id;
+            isSecondaryTab = msg.client_id.includes("#");
+          }
+          try {
+            if (videoHandler && typeof videoHandler.onConnected === "function") {
+              videoHandler.onConnected(msg);
+            }
+          } catch (_) {}
+          return;
+        }
+        if (msgType === "pong") {
           return;
         }
         if (msgType === "ping") {
           sendWs({ type: "pong" });
+          return;
+        }
+
+        if (
+          msgType === "flow_video_chunk_response" ||
+          msgType === "read_local_image_response" ||
+          msgType === "clear_tasks" ||
+          msgType === "clear_cooldown"
+        ) {
+          try {
+            if (videoHandler && typeof videoHandler.handleMessage === "function") {
+              await videoHandler.handleMessage(msg);
+            }
+          } catch (_) {}
+          return;
+        }
+
+        if (msgType === "set_tab_zoom_response") {
+          return;
+        }
+        if (msgType === "set_tab_zoom" || msgType === "set_dock_layout") {
+          const p = msg.params || {};
+          const zoomVal = p.zoom ?? msg.zoom ?? 0.5;
+          const dockedVal = typeof p.docked === "boolean" ? p.docked : true;
+          const rectDip = p.rect_dip || msg.rect_dip || null;
+          const slotIndex = p.slot_index ?? msg.slot_index ?? null;
+          sendToExtension("setDockLayout", {
+            zoom: zoomVal,
+            rectDip,
+            docked: dockedVal,
+            slotIndex,
+          })
+            .then((res) => {
+              sendWs({
+                action: "set_tab_zoom_response",
+                request_id: reqId,
+                success: Boolean(res && res.ok),
+                zoom_ok: Boolean(res && res.zoom_ok),
+                bounds_ok: Boolean(res && res.bounds_ok),
+                zoom: res && res.zoom != null ? res.zoom : zoomVal,
+                actual_zoom: res && res.actual_zoom != null ? res.actual_zoom : null,
+                bounds: (res && res.bounds) || null,
+                window_id: res && res.window_id != null ? res.window_id : null,
+                slot_index: res && res.slot_index != null ? res.slot_index : slotIndex,
+                error: (res && res.error) || "",
+              });
+            })
+            .catch(() => {});
           return;
         }
 
@@ -1642,29 +1823,52 @@
             sendToExtension("keepTabAwake", { enabled: true }, 4000).catch(() => {});
             dismissBlockingPopups();
           }
-          const probe = probeGeminiPageState(busy);
+          const vSnap = getVideoStatusSnapshot();
+          const musicBusy = Boolean(busy);
+          const videoBusy = Boolean(vSnap.video_busy);
+          const anyBusy = musicBusy || videoBusy;
+          const cooling = Boolean(vSnap.gemini_cooldown);
+          const probe = probeGeminiPageState(anyBusy);
+          const quotaText =
+            vSnap.quota_text || (probe.logged_in === false ? "🔒 未登录 Gemini" : (cooling ? "❄️ Gemini 冷却中" : "🟢 Gemini 就绪"));
           sendWs({
             action: "get_points_response",
             request_id: reqId,
             success: true,
             client_id: clientId,
             platform: "gemini",
+            capabilities: ["music", "video"],
             email: probe.email || "",
             logged_in: probe.logged_in,
             login_reason: probe.login_reason || "",
             page_ready: probe.page_ready,
             composer_ready: probe.composer_ready,
-            busy: Boolean(busy),
-            remaining_points: probe.logged_in === false ? 0 : 100,
+            music_busy: musicBusy,
+            video_busy: videoBusy,
+            busy: anyBusy,
+            gemini_cooldown: cooling,
+            gemini_cooldown_until: Number(vSnap.gemini_cooldown_until || 0),
+            gemini_cooldown_reason: String(vSnap.gemini_cooldown_reason || ""),
+            free_quota_available: probe.logged_in === false ? false : !cooling,
+            quota_text: quotaText,
+            remaining_points: probe.logged_in === false ? 0 : (cooling ? 0 : 100),
             url: probe.url || cleanCurrentUrl(),
             data: {
-              remaining_points: probe.logged_in === false ? 0 : 100,
+              remaining_points: probe.logged_in === false ? 0 : (cooling ? 0 : 100),
               email: probe.email || "",
               logged_in: probe.logged_in,
               login_reason: probe.login_reason || "",
               page_ready: probe.page_ready,
               composer_ready: probe.composer_ready,
-              busy: Boolean(busy),
+              music_busy: musicBusy,
+              video_busy: videoBusy,
+              busy: anyBusy,
+              gemini_cooldown: cooling,
+              gemini_cooldown_until: Number(vSnap.gemini_cooldown_until || 0),
+              gemini_cooldown_reason: String(vSnap.gemini_cooldown_reason || ""),
+              free_quota_available: probe.logged_in === false ? false : !cooling,
+              quota_text: quotaText,
+              capabilities: ["music", "video"],
               platform: "gemini",
               mode: "gemini",
               url: probe.url || cleanCurrentUrl(),
@@ -1753,11 +1957,12 @@
           return;
         }
 
-        if (msgType === "stop_gemini_music" || msgType === "stop_tasks") {
+        if (msgType === "stop_gemini_music") {
           activeAbortToken += 1;
           busy = false;
+          syncBusyRef();
           interceptor.disarm();
-          setKeepAwake(false);
+          setKeepAwake(isVideoBusyNow() ? true : (ws && ws.readyState === 1 ? "passive" : false));
           setStatusBadge(`🎵 FlowCue 配乐通道已就绪 (v${EXT_VERSION})`, "connected");
           sendWs({
             action: "stop_gemini_music_response",
@@ -1766,6 +1971,56 @@
             client_id: clientId,
           });
           sendOnline();
+          return;
+        }
+
+        if (msgType === "stop_tasks") {
+          activeAbortToken += 1;
+          busy = false;
+          syncBusyRef();
+          interceptor.disarm();
+          let vRes = null;
+          try {
+            if (videoHandler && typeof videoHandler.onStopTasks === "function") {
+              vRes = videoHandler.onStopTasks(msg);
+            }
+          } catch (_) {}
+          setKeepAwake(isVideoBusyNow() ? true : (ws && ws.readyState === 1 ? "passive" : false));
+          setStatusBadge(`🎵 FlowCue 配乐通道已就绪 (v${EXT_VERSION})`, "connected");
+          sendWs({
+            action: "stop_tasks_response",
+            request_id: reqId,
+            success: true,
+            mode: (vRes && vRes.mode) || "force",
+            phase: (vRes && vRes.phase) || "idle",
+            client_id: clientId,
+          });
+          sendOnline();
+          return;
+        }
+
+        if (msgType === "run_tasks" || msgType === "execute_tasks") {
+          if (busy) {
+            sendWs({
+              action: "run_tasks_response",
+              request_id: reqId,
+              success: false,
+              error: "当前 Gemini 标签页正在执行配乐任务",
+              client_id: clientId,
+            });
+            return;
+          }
+          if (!videoHandler || typeof videoHandler.handleMessage !== "function") {
+            sendWs({
+              action: "run_tasks_response",
+              request_id: reqId,
+              success: false,
+              error: "Gemini 视频模块未初始化",
+              client_id: clientId,
+            });
+            return;
+          }
+          await videoHandler.handleMessage(msg);
           return;
         }
 
@@ -1780,12 +2035,26 @@
             });
             return;
           }
+          if (isVideoBusyNow()) {
+            await sendResultAndWaitAck({
+              batch_id: String(msg.batch_id || ""),
+              task_id: String((msg.task && msg.task.task_id) || ""),
+              ok: false,
+              error: "当前 Gemini 标签页正在执行视频生成任务",
+            });
+            return;
+          }
           runGeminiMusicTask(String(msg.batch_id || ""), msg.task || {});
         }
       };
 
       ws.onclose = () => {
         ws = null;
+        try {
+          if (videoHandler && typeof videoHandler.onDisconnected === "function") {
+            videoHandler.onDisconnected();
+          }
+        } catch (_) {}
         gWarn("WebSocket 连接已断开，准备重连...");
         setStatusBadge("FlowCue 已断开（重连中）", "idle");
         scheduleReconnect(3000);

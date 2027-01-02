@@ -1,9 +1,11 @@
-# FlowCue pinned runtime dependency lockfile (generated after AppSec audit)
+# FlowCue pinned runtime dependency lockfile (Classic + v3 FastAPI backend)
 # Install exact audited versions with:
 #   pip install -r requirements.lock
 #
-# Direct runtime dependencies:
+# Direct runtime dependencies (Classic):
 #   PyQt6, beautifulsoup4, gdown, pillow (>=13.0.0), requests, urllib3, websockets, yt-dlp
+# Direct/core runtime dependencies (v3 FlowCue-Core backend):
+#   fastapi, starlette, uvicorn, pydantic, httpx, python-multipart, PyYAML
 
 PyQt6==6.11.0
 PyQt6-Qt6==6.11.2
@@ -24,3 +26,19 @@ typing_extensions==4.16.0
 urllib3==2.8.0
 websockets==17.4
 yt-dlp==2026.12.06
+
+# v3 FlowCue-Core FastAPI backend runtime dependencies
+PyYAML==6.0.5
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+fastapi==0.168.4
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+pydantic==2.14.4
+python-multipart==0.0.37
+starlette==1.11.2
+typing-inspection==0.4.5
+uvicorn==0.58.0

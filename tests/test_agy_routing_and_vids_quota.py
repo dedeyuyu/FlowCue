@@ -52,7 +52,7 @@ def _app() -> QApplication:
 
 def test_agy_stage_order_covers_all_stage_meta():
     assert set(STAGE_ORDER) == set(STAGE_META.keys())
-    assert len(STAGE_ORDER) == 19
+    assert len(STAGE_ORDER) == 20
 
 
 def test_agy_config_v10_defaults_migration_and_resolution():
@@ -191,7 +191,7 @@ def test_agy_config_dialog_routing_tab_headless_smoke():
     try:
         assert dlg.tabs.count() == 4
         assert dlg.tabs.currentIndex() == 3
-        assert dlg.tbl_stage_routing.rowCount() == 19
+        assert dlg.tbl_stage_routing.rowCount() == 20
 
         # Populate live models: banned Hydrogen & Helium-Low must be filtered out
         dlg._populate_models_combo([

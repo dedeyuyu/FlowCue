@@ -52,6 +52,25 @@ _ALLOWED_IMAGE_EXTS = {
 }
 
 
+_MAX_FLOW_VIDEO_BYTES = 250 * 1024 * 1024
+_MAX_CHUNK_SESSIONS = 32
+_MAX_DOWNLOAD_REDIRECTS = 6
+
+
+def _is_allowed_flow_download_url(raw_url: str) -> bool:
+    try:
+        u = urllib.parse.urlparse(str(raw_url or "").strip())
+        if u.scheme != "https" or u.username or u.password:
+            return False
+        host = (u.hostname or "").lower()
+        return (
+            host in ("flow-content.google", "flow.google.com", "labs.google", "docs.google.com", "storage.googleapis.com")
+            or host.endswith((".flow.google.com", ".labs.google", ".googlevideo.com", ".googleusercontent.com", ".usercontent.google.com"))
+        )
+    except Exception:
+        return False
+
+
 def is_allowed_ws_origin(origin: str | None) -> bool:
     if not origin:
         return True
@@ -799,31 +818,61 @@ class AsyncPluginGateway:
             })
             return
         try:
-            u = urllib.parse.urlparse(raw_url)
-            host = (u.hostname or "").lower()
-            allowed_host = u.scheme == "https" and (
-                host in ("flow-content.google", "flow.google.com", "labs.google", "docs.google.com", "storage.googleapis.com")
-                or host.endswith((".flow.google.com", ".labs.google", ".googlevideo.com", ".googleusercontent.com", ".usercontent.google.com"))
-            )
-            if not allowed_host:
+            if not _is_allowed_flow_download_url(raw_url):
                 raise ValueError("下载链接不在受信任的 Google Flow/Vids 域名白名单内")
 
             def _dl():
                 import requests
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = target_path.with_name(f".{target_path.stem}_{uuid.uuid4().hex[:8]}.mp4.part")
+                cur_url = raw_url
                 try:
-                    with requests.get(raw_url, stream=True, timeout=(15, 75), headers={"Referer": "https://flow.google.com/"}) as r:
+                    resp_obj = None
+                    for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+                        if not _is_allowed_flow_download_url(cur_url):
+                            return False, "重定向目标不在受信任域名白名单内", True, 0
+                        r = requests.get(
+                            cur_url,
+                            stream=True,
+                            allow_redirects=False,
+                            timeout=(15, 75),
+                            headers={"Referer": "https://flow.google.com/"},
+                        )
+                        if r.status_code in (301, 302, 303, 307, 308):
+                            loc = (r.headers.get("Location") or "").strip()
+                            r.close()
+                            if not loc:
+                                return False, "重定向缺少 Location 头", True, 0
+                            cur_url = urllib.parse.urljoin(cur_url, loc)
+                            continue
+                        resp_obj = r
+                        break
+                    if resp_obj is None:
+                        return False, "重定向次数过多", True, 0
+                    with resp_obj as r:
                         if r.status_code >= 400:
                             return False, f"HTTP {r.status_code}", True, 0
+                        ctype = (r.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                        if ctype and not (ctype.startswith("video/") or ctype == "application/octet-stream"):
+                            return False, f"非视频 Content-Type: {ctype}", True, 0
                         written = 0
+                        head_buf = bytearray()
                         with open(tmp, "wb") as fh:
                             for chunk in r.iter_content(chunk_size=128 * 1024):
-                                if chunk:
-                                    fh.write(chunk)
-                                    written += len(chunk)
+                                if not chunk:
+                                    continue
+                                if len(head_buf) < 16:
+                                    head_buf.extend(chunk[: 16 - len(head_buf)])
+                                written += len(chunk)
+                                if written > _MAX_FLOW_VIDEO_BYTES:
+                                    return False, f"视频超过最大大小限制 ({_MAX_FLOW_VIDEO_BYTES}B)", False, written
+                                fh.write(chunk)
                         if written < 10 * 1024:
                             return False, f"视频过小 ({written}B)", True, written
+                        if len(head_buf) < 8 or head_buf[4:8] != b"ftyp":
+                            return False, "文件头不是有效的 MP4 (缺少 ftyp)", True, written
+                    if target_path.is_symlink():
+                        return False, "安全拦截：禁止覆盖符号链接目标", False, 0
                     os.replace(str(tmp), str(target_path))
                     return True, str(target_path.resolve()), False, written
                 finally:
@@ -861,53 +910,78 @@ class AsyncPluginGateway:
         resp: dict[str, Any] = {"action": "flow_video_chunk_response", "request_id": req_id, "upload_id": upload_id, "success": False}
         try:
             if phase == "start":
-                ok_p, target_path, err_p = self.path_guard.is_allowed_path(msg.get("target_path") or "", require_media_ext=True)
-                if not ok_p or target_path is None or target_path.suffix.lower() != ".mp4":
-                    resp["error"] = err_p or "目标路径不合法"
+                if len(self._chunk_uploads) >= _MAX_CHUNK_SESSIONS:
+                    resp["error"] = "并发分片上传会话已达上限"
+                elif upload_id in self._chunk_uploads:
+                    resp["error"] = "upload_id 已存在，禁止覆盖会话"
                 else:
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = target_path.with_name(f".{target_path.stem}_{uuid.uuid4().hex[:8]}.mp4.part")
-                    self._chunk_uploads[upload_id] = {
-                        "ws": ws,
-                        "target_path": target_path,
-                        "tmp": tmp,
-                        "fh": open(tmp, "wb"),
-                        "written": 0,
-                    }
-                    resp["success"] = True
+                    ok_p, target_path, err_p = self.path_guard.is_allowed_path(msg.get("target_path") or "", require_media_ext=True)
+                    if not ok_p or target_path is None or target_path.suffix.lower() != ".mp4":
+                        resp["error"] = err_p or "目标路径不合法"
+                    elif target_path.is_symlink():
+                        resp["error"] = "安全拦截：禁止覆盖符号链接目标"
+                    else:
+                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = target_path.with_name(f".{target_path.stem}_{uuid.uuid4().hex[:8]}.mp4.part")
+                        self._chunk_uploads[upload_id] = {
+                            "ws": ws,
+                            "target_path": target_path,
+                            "tmp": tmp,
+                            "fh": open(tmp, "wb"),
+                            "written": 0,
+                        }
+                        resp["success"] = True
             elif phase == "chunk":
                 rec = self._chunk_uploads.get(upload_id)
                 if not rec or rec["ws"] is not ws:
                     resp["error"] = "分片会话不存在"
                 else:
                     raw = base64.b64decode(str(msg.get("data") or ""))
-                    rec["fh"].write(raw)
-                    rec["written"] += len(raw)
-                    resp["success"] = True
-                    resp["received"] = rec["written"]
+                    if rec["written"] + len(raw) > _MAX_FLOW_VIDEO_BYTES:
+                        self._chunk_uploads.pop(upload_id, None)
+                        try:
+                            rec["fh"].close()
+                        except Exception:
+                            pass
+                        rec["tmp"].unlink(missing_ok=True)
+                        resp["error"] = f"视频超过最大大小限制 ({_MAX_FLOW_VIDEO_BYTES}B)"
+                    else:
+                        rec["fh"].write(raw)
+                        rec["written"] += len(raw)
+                        resp["success"] = True
+                        resp["received"] = rec["written"]
             elif phase == "finish":
-                rec = self._chunk_uploads.pop(upload_id, None)
+                rec = self._chunk_uploads.get(upload_id)
                 if not rec or rec["ws"] is not ws:
                     resp["error"] = "分片会话不存在"
                 else:
+                    self._chunk_uploads.pop(upload_id, None)
                     rec["fh"].close()
                     if rec["written"] < 10 * 1024:
                         rec["tmp"].unlink(missing_ok=True)
                         resp["error"] = "视频过小"
+                    elif rec["target_path"].is_symlink():
+                        rec["tmp"].unlink(missing_ok=True)
+                        resp["error"] = "安全拦截：禁止覆盖符号链接目标"
                     else:
                         os.replace(str(rec["tmp"]), str(rec["target_path"]))
                         resp["success"] = True
                         resp["saved_path"] = str(rec["target_path"].resolve())
                         resp["size"] = rec["written"]
             elif phase == "abort":
-                rec = self._chunk_uploads.pop(upload_id, None)
-                if rec:
+                rec = self._chunk_uploads.get(upload_id)
+                if rec and rec["ws"] is ws:
+                    self._chunk_uploads.pop(upload_id, None)
                     try:
                         rec["fh"].close()
                     except Exception:
                         pass
                     rec["tmp"].unlink(missing_ok=True)
-                resp["success"] = True
+                    resp["success"] = True
+                elif not rec:
+                    resp["success"] = True
+                else:
+                    resp["error"] = "无权中止其他连接的会话"
         except Exception as exc:
             resp["error"] = str(exc)
         await self._send_json(ws, resp)
@@ -959,122 +1033,6 @@ class AsyncPluginGateway:
             info["current_batch"] = batch_id
             await self._emit_client("updated", info)
         return ok
-
-    async def send_run_tasks_to_client_async(
-        self,
-        client_id: str,
-        batch_id: str,
-        tasks_data: list[dict[str, Any]],
-        *,
-        clear_existing: bool = True,
-        clear_before_run: bool = False,
-        fail_fast_sec: float | None = None,
-        max_wait_sec: float | None = None,
-        page_ready_timeout_sec: float | None = None,
-    ) -> bool:
-        """Sends Flow/Vids tasks via `run_tasks` RPC (attaches hostedStatusHook & ACK in ui.js!)."""
-        ws, info = self._find_socket(client_id)
-        if ws is None or info is None:
-            return False
-
-        def _encode_img(path_str: str) -> str:
-            if not path_str:
-                return ""
-            p = Path(path_str)
-            if p.is_file() and p.suffix.lower() in _ALLOWED_IMAGE_EXTS and p.stat().st_size <= 50 * 1024 * 1024:
-                mime = f"image/{_ALLOWED_IMAGE_EXTS[p.suffix.lower()]}"
-                return f"data:{mime};base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
-            return ""
-
-        self._grant_payload_paths(tasks_data)
-        processed: list[dict[str, Any]] = []
-        for task in tasks_data:
-            tc = dict(task)
-            if tc.get("local_image_path") and not tc.get("image_data_url"):
-                b64 = await asyncio.to_thread(_encode_img, str(tc["local_image_path"]))
-                if b64:
-                    tc["image_data_url"] = b64
-            if tc.get("end_local_image_path") and not tc.get("end_image_data_url"):
-                b64e = await asyncio.to_thread(_encode_img, str(tc["end_local_image_path"]))
-                if b64e:
-                    tc["end_image_data_url"] = b64e
-                    tc["endImageDataUrl"] = b64e
-            if tc.get("end_local_image_path") or tc.get("end_image_name"):
-                tc["mode"] = "VIDEO_FRAMES"
-            processed.append(tc)
-
-        params: dict[str, Any] = {
-            "batch_id": batch_id,
-            "tasks": processed,
-            "clear_existing": bool(clear_existing),
-            "clear_before_run": bool(clear_before_run),
-        }
-        if fail_fast_sec is not None:
-            params["fail_fast_sec"] = float(fail_fast_sec)
-        if max_wait_sec is not None:
-            params["max_wait_sec"] = float(max_wait_sec)
-        if page_ready_timeout_sec is not None:
-            params["page_ready_timeout_sec"] = float(page_ready_timeout_sec)
-
-        res = await self.send_rpc_action_async(client_id, "run_tasks", params)
-        ok = bool(res)
-        if ok:
-            info["status"] = "busy"
-            info["current_batch"] = batch_id
-            await self._emit_client("updated", info)
-        return ok
-
-    async def send_gemini_music_task_to_client_async(
-        self,
-        client_id: str,
-        batch_id: str,
-        task_dict: dict[str, Any],
-    ) -> bool:
-        """Sends top-level `execute_gemini_music_task` matching extension/injects/gemini-music-ui.js."""
-        ws, info = self._find_socket(client_id)
-        if ws is None or info is None:
-            return False
-        ok = await self._send_json(ws, {
-            "type": "execute_gemini_music_task",
-            "batch_id": str(batch_id or ""),
-            "task": dict(task_dict or {}),
-        })
-        if ok:
-            info["status"] = "busy"
-            info["current_batch"] = str(batch_id or "")
-            await self._emit_client("updated", info)
-        return ok
-
-    async def send_gemini_music_ack_async(
-        self,
-        client_id: str,
-        request_id: str,
-        ok: bool = True,
-        data: dict[str, Any] | None = None,
-    ) -> bool:
-        ws, _info = self._find_socket(client_id)
-        if ws is None:
-            return False
-        return await self._send_json(ws, {
-            "type": "gemini_music_task_result_ack",
-            "request_id": str(request_id or ""),
-            "ok": bool(ok),
-            "data": dict(data or {}),
-        })
-
-    async def query_all_clients_urls_async(self) -> int:
-        sent = 0
-        for c in self.get_online_clients():
-            cid = str(c.get("client_id") or "")
-            if cid and await self.send_rpc_action_async(cid, "get_url", {}):
-                sent += 1
-        return sent
-
-    async def set_client_instance_name_async(self, client_id: str, name: str) -> bool:
-        return bool(await self.send_rpc_action_async(client_id, "set_instance_name", {"instance_name": str(name or "")}))
-
-    async def cruise_activate_client_async(self, client_id: str) -> bool:
-        return bool(await self.send_rpc_action_async(client_id, "cruise_activate", {}))
 
     async def query_all_clients_points_async(self, platform: str | None = None, params: dict[str, Any] | None = None) -> int:
         clients = self.get_online_clients(platform=platform)

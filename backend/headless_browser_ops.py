@@ -52,6 +52,38 @@ def resolve_target_url_for_profile(profile: dict[str, Any], target: str, custom_
     return saved or default_url
 
 
+_BLOCKED_BROWSER_EXE_NAMES = frozenset({
+    "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
+    "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
+    "python.exe", "pythonw.exe", "node.exe", "bash.exe", "sh.exe", "wsl.exe",
+    "conhost.exe", "explorer.exe", "cmd", "powershell", "pwsh", "bash", "sh",
+    "python", "python3", "node",
+})
+
+
+def validate_browser_exe_path(exe_path: str, *, require_exists: bool = True) -> str:
+    """Validates a configured browser executable path against UNC, LOLBins, interpreters, and non-exe targets."""
+    raw = str(exe_path or "").strip().strip('"')
+    if not raw:
+        raise ValueError("浏览器可执行文件路径不能为空")
+    if any(ord(ch) < 32 for ch in raw):
+        raise ValueError(f"安全拦截：路径包含非法控制字符: {raw}")
+    if raw.startswith(("\\\\", "//")):
+        raise ValueError(f"安全拦截：禁止使用 UNC 网络路径作为浏览器程序: {raw}")
+    if not os.path.isabs(raw):
+        raise ValueError(f"安全拦截：浏览器路径必须为绝对路径: {raw}")
+    name = os.path.basename(raw).lower()
+    if name in _BLOCKED_BROWSER_EXE_NAMES:
+        raise ValueError(f"安全拦截：禁止将系统命令或脚本解释器作为浏览器程序: {name}")
+    if sys.platform == "win32" and not name.endswith(".exe"):
+        raise ValueError(f"安全拦截：Windows 下浏览器可执行文件必须为 .exe: {name}")
+    if require_exists:
+        if not os.path.isfile(raw):
+            raise ValueError(f"浏览器可执行文件不存在: {raw}")
+        return str(Path(raw).resolve())
+    return os.path.normpath(raw)
+
+
 def build_headless_launch_cmd(
     profile: dict[str, Any],
     target_url: str,
@@ -59,9 +91,7 @@ def build_headless_launch_cmd(
     attach_profile_tag: bool = True,
     window_rect: tuple[int, int, int, int] | None = None,
 ) -> list[str]:
-    exe = str(profile.get("exe_path") or "").strip()
-    if not exe or not os.path.isfile(exe):
-        raise ValueError(f"浏览器可执行文件不存在: {exe}")
+    exe = validate_browser_exe_path(str(profile.get("exe_path") or ""))
     url = str(target_url or "").strip()
     if not url or not is_allowed_browser_launch_url(url):
         raise ValueError(f"安全拦截：不允许的启动 URL: {url}")

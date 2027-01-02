@@ -70,6 +70,7 @@ time.sleep(0.5)
 
 bridge_script = r"""
 import asyncio
+import hmac
 import os
 import signal
 from pathlib import Path
@@ -84,7 +85,8 @@ GPU_LABEL = os.environ.get("GPU_LABEL", "Colab GPU")
 
 
 def authed(request):
-    return request.headers.get("X-Bridge-Token") == TOKEN
+    provided = request.headers.get("X-Bridge-Token") or ""
+    return bool(TOKEN) and hmac.compare_digest(provided.encode("utf-8"), TOKEN.encode("utf-8"))
 
 
 async def handle_meta(request):
@@ -763,6 +765,7 @@ time.sleep(0.5)
 
 bridge_script = r"""
 import asyncio
+import hmac
 import os
 import signal
 from pathlib import Path
@@ -777,7 +780,8 @@ GPU_LABEL = os.environ.get("GPU_LABEL", "Colab GPU")
 
 
 def authed(request):
-    return request.headers.get("X-Bridge-Token") == TOKEN
+    provided = request.headers.get("X-Bridge-Token") or ""
+    return bool(TOKEN) and hmac.compare_digest(provided.encode("utf-8"), TOKEN.encode("utf-8"))
 
 
 async def handle_meta(request):

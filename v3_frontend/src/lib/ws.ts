@@ -1,4 +1,4 @@
-import { getApiBaseUrl } from './api';
+import { getApiBaseUrl, getCoreToken } from './api';
 
 export interface CoreWsEvent {
   type: string;
@@ -52,7 +52,9 @@ class CoreWsClient {
 
   private connect(): void {
     if (this.stopped) return;
-    const wsUrl = getApiBaseUrl().replace(/^http/, 'ws') + '/ws/ui';
+    const tok = getCoreToken();
+    const qs = tok ? `?token=${encodeURIComponent(tok)}` : '';
+    const wsUrl = getApiBaseUrl().replace(/^http/, 'ws') + '/ws/ui' + qs;
     try {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;

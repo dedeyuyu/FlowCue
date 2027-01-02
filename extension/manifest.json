@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "FlowCue 插件",
-  "version": "2.1.68",
-  "description": "针对 Muse (muse.ai)、Google Labs Flow (Omni 1.2)、PixVerse V6、Dola (Seedance 2.0)、Google Vids、Gemini 纯音乐、RunningHub、Colab H3 算力节点与 ChatGPT 生图平台的批量视频/图片/音乐生成与自动化桥接工具 (FlowCue 配套扩展)。",
+  "version": "2.1.72",
+  "description": "针对 Muse (muse.ai)、Google Labs Flow (Omni 1.2)、PixVerse V6、Dola (Seedance 2.0)、Google Vids、Gemini 视频与纯音乐、RunningHub、Colab H3 算力节点与 ChatGPT 生图平台的批量视频/图片/音乐生成与自动化桥接工具 (FlowCue 配套扩展)。",
   "permissions": [
     "storage",
     "downloads",
@@ -132,7 +132,8 @@
       ],
       "js": [
         "injects/flow-proxy.js",
-        "injects/gemini-music-ui.js"
+        "injects/gemini-music-ui.js",
+        "injects/gemini-video-ui.js"
       ],
       "run_at": "document_start",
       "world": "MAIN",

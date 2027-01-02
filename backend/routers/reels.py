@@ -957,11 +957,17 @@ async def export_reels_batch(req: ExportReelsReq, request: Request) -> dict[str,
     enc_info = detect_best_h264_encoder()
     best_enc = str(enc_info.get("encoder") or "libx264") if isinstance(enc_info, dict) else "libx264"
 
+    out_dir_override: Path | None = None
+    if req.output_dir.strip():
+        ok_od, out_dir_override, err_od = ctx.path_guard.validate_safe_external_path(req.output_dir.strip())
+        if not ok_od or out_dir_override is None:
+            raise HTTPException(status_code=403, detail=err_od or "无效导出目录")
+
     def _export_one(t: dict[str, Any]) -> tuple[bool, str]:
         if _EXPORT_CANCEL:
             return False, "已取消"
         vpath = Path(t["video_path"]).resolve()
-        out_dir = Path(req.output_dir.strip()) if req.output_dir.strip() else (vpath.parent / "reels_export")
+        out_dir = out_dir_override if out_dir_override is not None else (vpath.parent / "reels_export")
         out_dir.mkdir(parents=True, exist_ok=True)
         out_mp4 = out_dir / f"{vpath.stem}_reels.mp4"
 

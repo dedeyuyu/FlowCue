@@ -3,8 +3,13 @@ __pycache__/
 *.pyc
 .app_config.json
 .mcp_bridge.json
+.mcp_bridge_v3.json
 .browser_manager.json
+.colab_pool.json
+.colab_task_queue.json
 agy_automation_config.json
+agy_logs/
+cookies/
 story_global_edit_rules.json
 story_edit_jobs/
 gpt_image_tasks.json

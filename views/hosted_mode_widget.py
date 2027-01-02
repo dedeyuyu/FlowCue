@@ -92,6 +92,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
     ROLLING_PROFILE_MAX_CONSEC_FAILS = 2
     MUSE_ROLLING_GEN_STALL_TIMEOUT_SEC = 900.0
     MUSE_NAV_GRACE_SEC = 45.0
+    GEMINI_ROLLING_GEN_STALL_TIMEOUT_SEC = 900.0
+    GEMINI_NAV_GRACE_SEC = 30.0
 
     def __init__(
         self,
@@ -141,6 +143,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         self.flow_wave_group = "__ALL__"
         self.vids_wave_group = "Vids分组"
         self.muse_wave_group = "Muse分组"
+        self.gemini_wave_group = "Gemini分组"
         self._dual_phase = "flow"
         self._dual_stop_requested = False
         self._dual_pending_vids_cfg = None
@@ -216,6 +219,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         self._flow_rolling_mode = False
         self._flow_rolling_engine = "flow"
         self._muse_nav_wait_until = {}
+        self._gemini_nav_wait_until = {}
         self._rolling_max_seg_attempts = self.ROLLING_MAX_SEG_ATTEMPTS
         self._rolling_dispatch_ack_timeout_sec = self.ROLLING_DISPATCH_ACK_TIMEOUT_SEC
         self._rolling_gen_stall_timeout_sec = self.ROLLING_GEN_STALL_TIMEOUT_SEC
@@ -403,7 +407,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             self.max_subtasks_per_batch = max(0, cfg_subtasks)
             if cm is not None:
                 cm_eng = str(getattr(cm, "hosted_engine", "flow") or "flow").strip().lower()
-                if cm_eng in ("flow", "vids", "flow_then_vids", "muse"):
+                if cm_eng in ("flow", "vids", "flow_then_vids", "muse", "gemini"):
                     self.hosted_engine = cm_eng
                 cm_mg = str(getattr(cm, "story_muse_browser_group", "Muse分组") or "Muse分组").strip()
                 if cm_mg:
@@ -416,9 +420,10 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             if src_settings.exists():
                 d = json.loads(src_settings.read_text(encoding="utf-8"))
                 raw_eng = str(d.get("hosted_engine", self.hosted_engine) or "flow").strip().lower()
-                self.hosted_engine = raw_eng if raw_eng in ("flow", "vids", "flow_then_vids", "muse") else "flow"
+                self.hosted_engine = raw_eng if raw_eng in ("flow", "vids", "flow_then_vids", "muse", "gemini") else "flow"
                 self.vids_wave_group = str(d.get("vids_wave_group", self.vids_wave_group) or "Vids分组").strip() or "Vids分组"
                 self.muse_wave_group = str(d.get("muse_wave_group", self.muse_wave_group) or "Muse分组").strip() or "Muse分组"
+                self.gemini_wave_group = str(d.get("gemini_wave_group", self.gemini_wave_group) or "Gemini分组").strip() or "Gemini分组"
                 self.threshold = int(d.get("threshold", 50))
                 self.close_threshold = max(0, int(d.get("close_threshold", 10)))
                 raw_mpa = d.get("max_points_per_account", self.DEFAULT_MAX_POINTS_PER_ACCOUNT)
@@ -511,6 +516,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 "hosted_engine": self.hosted_engine,
                 "vids_wave_group": self.vids_wave_group,
                 "muse_wave_group": self.muse_wave_group,
+                "gemini_wave_group": self.gemini_wave_group,
                 "threshold": self.threshold, "close_threshold": self.close_threshold,
                 "max_subtasks_per_batch": self.max_subtasks_per_batch,
                 "max_points_per_account": self.max_points_per_account,
@@ -732,6 +738,13 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 f"🎨 Muse 引擎 · 单号串行连刷至冷却({cd_h}h)自动换号 · 免预传图 · 直存目标路径(免归位)"
             )
             return
+        if self._is_gemini_engine():
+            bm_model = self._get_bm_model() if hasattr(self, "_get_bm_model") else None
+            cd_h = bm_model.get_default_gemini_cooldown_hours() if (bm_model and hasattr(bm_model, "get_default_gemini_cooldown_hours")) else 24
+            self.lbl_param_summary.setText(
+                f"💎 Gemini 引擎 · 创作视频(8~10s) · 单号串行连刷至冷却({cd_h}h)自动换号 · 直存免归位"
+            )
+            return
         if self._is_vids_engine():
             v_norm, v_pro = self._get_vids_monthly_limits()
             self.lbl_param_summary.setText(
@@ -803,6 +816,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         self.combo_hosted_engine.addItem("🎥 Vids", "vids")
         self.combo_hosted_engine.addItem("🌊→🎥 Flow+Vids", "flow_then_vids")
         self.combo_hosted_engine.addItem("🎨 Muse", "muse")
+        self.combo_hosted_engine.addItem("💎 Gemini", "gemini")
         eng_idx = self.combo_hosted_engine.findData(self.hosted_engine)
         self.combo_hosted_engine.setCurrentIndex(eng_idx if eng_idx >= 0 else 0)
         self.combo_hosted_engine.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -816,7 +830,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             "• 🌊 Flow：按剩余积分自动打包、预传图并下载后归位\n"
             "• 🎥 Vids：Google Vids 月度额度模式（普通25次/月，Pro 150次/月，不测实时额度/不限时长），满额才标本月已满（未满不冷却）\n"
             "• 🌊→🎥 Flow+Vids：先跑 Flow；Flow 可用浏览器或积分耗尽后，自动切入 Vids 接力刷完剩余分镜\n"
-            "• 🎨 Muse：智能体随任务直传参考图、单号连刷至冷却自动换号、直接落盘项目目录（免归位）"
+            "• 🎨 Muse：智能体随任务直传参考图、单号连刷至冷却自动换号、直接落盘项目目录（免归位）\n"
+            "• 💎 Gemini：自动点「+ → 创作视频 → 画幅/视频模式」，默认约 8~10 秒，直存项目目录（免归位）"
         )
         self.combo_hosted_engine.currentIndexChanged.connect(self._on_hosted_engine_changed)
         bar.addWidget(self.combo_hosted_engine)
@@ -1087,10 +1102,13 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
     def _is_muse_engine(self) -> bool:
         return str(getattr(self, "hosted_engine", "flow") or "flow").strip().lower() == "muse"
 
+    def _is_gemini_engine(self) -> bool:
+        return str(getattr(self, "hosted_engine", "flow") or "flow").strip().lower() == "gemini"
+
     def _active_hosted_engine(self) -> str:
         if getattr(self, "flow_wave_active", False) and getattr(self, "_flow_rolling_mode", False):
             re = str(getattr(self, "_flow_rolling_engine", "flow") or "flow").strip().lower()
-            if re in ("flow", "vids", "muse"):
+            if re in ("flow", "vids", "muse", "gemini"):
                 return re
         eng = str(getattr(self, "hosted_engine", "flow") or "flow").strip().lower()
         if eng == "vids":
@@ -1099,6 +1117,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             return "vids" if str(getattr(self, "_dual_phase", "flow") or "flow").strip().lower() == "vids" else "flow"
         if eng == "muse":
             return "muse"
+        if eng == "gemini":
+            return "gemini"
         return "flow"
 
     def _is_rolling_vids(self) -> bool:
@@ -1110,6 +1130,11 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         if getattr(self, "flow_wave_active", False) and getattr(self, "_flow_rolling_mode", False):
             return str(getattr(self, "_flow_rolling_engine", "flow") or "flow").strip().lower() == "muse"
         return self._is_muse_engine()
+
+    def _is_rolling_gemini(self) -> bool:
+        if getattr(self, "flow_wave_active", False) and getattr(self, "_flow_rolling_mode", False):
+            return str(getattr(self, "_flow_rolling_engine", "flow") or "flow").strip().lower() == "gemini"
+        return self._is_gemini_engine()
 
     def _get_vids_monthly_limits(self) -> tuple[int, int]:
         bm_model = self._get_bm_model() if hasattr(self, "_get_bm_model") else None
@@ -1226,8 +1251,92 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 return False, str(c.get("muse_cooldown_reason") or "Muse 冷却中")
         return True, ""
 
+    def _mark_gemini_nav_grace(self, cid: str | None, seconds: float | None = None):
+        import time as _t
+        cid_s = str(cid or "").strip()
+        if not cid_s:
+            return
+        dur = float(self.GEMINI_NAV_GRACE_SEC if seconds is None else seconds)
+        self._gemini_nav_wait_until[cid_s] = _t.monotonic() + max(2.0, dur)
+
+    def _clear_gemini_nav_grace(self, cid: str | None):
+        cid_s = str(cid or "").strip()
+        if cid_s:
+            self._gemini_nav_wait_until.pop(cid_s, None)
+
+    def _is_gemini_in_nav_grace(self, cid: str | None) -> bool:
+        import time as _t
+        cid_s = str(cid or "").strip()
+        if not cid_s:
+            return False
+        until = float(self._gemini_nav_wait_until.get(cid_s) or 0.0)
+        if until <= 0.0:
+            return False
+        if _t.monotonic() <= until:
+            return True
+        self._gemini_nav_wait_until.pop(cid_s, None)
+        return False
+
+    def _is_gemini_profile_busy(self, cid: str | None, *, pid: str = "", iid: str = "", exclude_batch: dict | None = None) -> bool:
+        """硬护栏：确保同一个 Gemini 账号/分身任何时刻最多只有 1 条在跑视频任务，绝不同号并行！"""
+        cid_s = str(cid or "").strip()
+        entry = (self.plan or {}).get(cid_s) or {}
+        c_live = self._get_rolling_gemini_client(cid_s) if cid_s else None
+        pid_s = str(
+            pid
+            or (c_live or {}).get("launch_profile_id")
+            or (c_live or {}).get("profile_id")
+            or (getattr(self, "_flow_rolling_cid_to_pid", None) or {}).get(cid_s)
+            or ""
+        ).strip()
+        raw_iid = str(iid or (c_live or {}).get("instance_id") or entry.get("iid") or "").strip()
+        fc_iid = raw_iid if raw_iid.upper().startswith("FC-") else ""
+        if not (pid_s or fc_iid or cid_s):
+            return False
+        for b in (self.batches or []):
+            if b is exclude_batch or b.get("engine") != "gemini":
+                continue
+            if b.get("run_state") not in ("已发送", "生成中"):
+                continue
+            bcid = str(b.get("cid") or "").strip()
+            if cid_s and bcid and bcid == cid_s:
+                return True
+            bpid = str(b.get("_profile_id") or (getattr(self, "_flow_rolling_cid_to_pid", None) or {}).get(bcid) or "").strip()
+            biid = str(b.get("iid") or "").strip()
+            if pid_s and bpid and bpid == pid_s:
+                return True
+            if fc_iid and biid.upper().startswith("FC-") and biid == fc_iid:
+                return True
+        return False
+
+    def _is_gemini_client_available(self, c: dict | None) -> tuple[bool, str]:
+        if not isinstance(c, dict):
+            return False, "未连接"
+        if c.get("logged_in") is False:
+            return False, str(c.get("login_reason") or "未登录 Gemini")
+        if c.get("music_busy"):
+            return False, "正在生成音乐"
+        bm_model = self._get_bm_model() if hasattr(self, "_get_bm_model") else None
+        if bm_model and callable(getattr(bm_model, "get_gemini_status", None)):
+            try:
+                g_st, g_rem, _g_last = bm_model.get_gemini_status(c)
+                if g_st == "not_logged_in":
+                    return False, "未登录 Gemini"
+                if g_st == "cooldown":
+                    fmt_fn = getattr(bm_model, "format_gemini_cooldown_short", None)
+                    short = fmt_fn(g_rem) if callable(fmt_fn) else f"{max(1, int(g_rem // 3600))}h"
+                    return False, f"冷却中({short})"
+            except Exception:
+                pass
+        if c.get("gemini_cooldown"):
+            until_ts = float(c.get("gemini_cooldown_until") or 0.0)
+            if until_ts <= 0 or until_ts > time.time():
+                return False, str(c.get("gemini_cooldown_reason") or "Gemini 冷却中")
+        return True, ""
+
     def _apply_hosted_engine_ui(self):
         is_muse = self._is_muse_engine()
+        is_gemini = self._is_gemini_engine()
         is_vids = self._is_vids_engine()
         is_dual = self._is_dual_flow_vids_engine()
         v_norm, v_pro = self._get_vids_monthly_limits()
@@ -1242,11 +1351,15 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 self.lbl_wg.setText("🎥分组:")
             elif is_muse:
                 self.lbl_wg.setText("🎨分组:")
+            elif is_gemini:
+                self.lbl_wg.setText("💎分组:")
             else:
                 self.lbl_wg.setText("🌐分组:")
         if hasattr(self, "btn_refresh"):
             if is_muse:
                 tip = "向所有已连接的 Muse 浏览器发送状态自检（登录态与冷却状态）"
+            elif is_gemini:
+                tip = "向所有已连接的 Gemini 浏览器发送状态自检（登录态、音乐占用与冷却状态）"
             elif is_vids:
                 tip = "Vids 不支持实时额度检测；点击仅刷新在线状态与月度已满标记"
             else:
@@ -1256,6 +1369,9 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             if is_muse:
                 self.btn_upload_and_run.setText("🎨 一键开始")
                 self.btn_upload_and_run.setToolTip("Muse 引擎免预传图：直接按序派发口播任务给已分配的 Muse 浏览器并直存目标路径（免归位）")
+            elif is_gemini:
+                self.btn_upload_and_run.setText("💎 一键开始")
+                self.btn_upload_and_run.setToolTip("Gemini 创作视频引擎免预传图：自动点「+ → 创作视频 → 画幅/视频模式」，默认约 8~10 秒，直存目标路径（免归位）")
             elif is_vids:
                 self.btn_upload_and_run.setText("🎥 一键开始")
                 self.btn_upload_and_run.setToolTip(
@@ -1276,6 +1392,11 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 self.btn_flow_wave.setToolTip(
                     "Muse 单窗动态并发（直达 https://muse.ai/thread/new）：单号连续跑完一条自动切新旁聊跑下一条，直到额度耗尽自动标记冷却并拉起下一个 Muse 分身，视频直存目标路径（免归位）"
                 )
+            elif is_gemini:
+                self.btn_flow_wave.setText("💎 单窗并发")
+                self.btn_flow_wave.setToolTip(
+                    "Gemini 单窗动态并发（直达 https://gemini.google.com/app）：自动点「+ → 创作视频 → 画幅/视频模式」，单号连刷至冷却自动换号，视频直存目标路径（免归位）"
+                )
             elif is_vids:
                 self.btn_flow_wave.setText("🎥 单窗并发")
                 self.btn_flow_wave.setToolTip(
@@ -1295,12 +1416,14 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 )
         if hasattr(self, "btn_batch_check_video"):
             self.btn_batch_check_video.setToolTip(
-                "Muse 口播视频已直接落盘到项目 downloads/videos/ 目录（免归位）；点击此处可快速核查全项目视频完整性"
-                if is_muse else "打开当前所选「项目管理」工作区的全项目视频完整性核查与一键批量归位"
+                "Muse / Gemini 视频已直接落盘到项目 downloads/videos/ 目录（免归位）；点击此处可快速核查全项目视频完整性"
+                if (is_muse or is_gemini) else "打开当前所选「项目管理」工作区的全项目视频完整性核查与一键批量归位"
             )
         if hasattr(self, "combo_flow_browser_group"):
             if is_muse:
                 g_tip = "选择「🎨 单窗并发」执行 Muse 口播任务时要打开的浏览器分身分组（推荐 Muse分组）"
+            elif is_gemini:
+                g_tip = "选择「💎 单窗并发」执行 Gemini 创作视频任务时要打开的浏览器分身分组（推荐 Gemini分组）"
             elif is_vids:
                 g_tip = "选择「🎥 单窗并发」执行 Google Vids 任务时要打开的浏览器分身分组（推荐 Vids分组）"
             elif is_dual:
@@ -1314,7 +1437,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         if not hasattr(self, "combo_hosted_engine"):
             return
         new_eng = str(self.combo_hosted_engine.currentData() or "flow").strip().lower()
-        new_eng = new_eng if new_eng in ("flow", "vids", "flow_then_vids", "muse") else "flow"
+        new_eng = new_eng if new_eng in ("flow", "vids", "flow_then_vids", "muse", "gemini") else "flow"
         if new_eng == self.hosted_engine:
             return
         if self._busy() or self.flow_wave_active:
@@ -1328,7 +1451,6 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         self._dual_phase = "flow"
         self._dual_stop_requested = False
         self._dual_pending_vids_cfg = None
-        # 切换引擎时清空旧引擎残留的未运行分配，避免不同引擎批次混跑
         if self.batches or self.plan:
             self.batches = []
             self.plan = {}
@@ -1337,6 +1459,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         self._save_settings()
         log_map = {
             "muse": "🎨 已切换全局托管引擎 → Muse 智能体（直传参考图 · 单号连刷至冷却自动换号 · 直存目标路径免归位）",
+            "gemini": "💎 已切换全局托管引擎 → Gemini 创作视频（自动点 + → 创作视频 → 画幅/视频模式 · 默认约8~10s · 直存免归位）",
             "vids": "🎥 已切换全局托管引擎 → Google Vids（不测实时额度 · 普通25/Pro150次每月 · 按项目独立拆批不重复 · 满额才标本月已满）",
             "flow_then_vids": "🌊→🎥 已切换全局托管引擎 → Flow+Vids 双引擎（先跑 Flow，耗尽后自动切入 Vids 接力）",
             "flow": "🌊 已切换全局托管引擎 → Google Flow（按剩余积分拆批 · 分组传图 · 批量归位）",
@@ -1350,6 +1473,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             active_eng = self._active_hosted_engine()
             if active_eng == "muse":
                 return [c for c in clients if str(c.get("platform") or "").strip().lower() == "muse"]
+            if active_eng == "gemini":
+                return [c for c in clients if str(c.get("platform") or "").strip().lower() in ("gemini", "gemini_music")]
             if active_eng == "vids":
                 return [c for c in clients if is_vids_client(c) or str(c.get("platform") or "").strip().lower() == "vids"]
             excluded = {
@@ -1500,8 +1625,9 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         clients = self._clients()
         active_eng = self._active_hosted_engine()
         is_muse = (active_eng == "muse")
+        is_gemini = (active_eng == "gemini")
         is_vids = (active_eng == "vids")
-        low = sum(1 for c in clients if self._is_low(c)) if (not is_muse and not is_vids) else 0
+        low = sum(1 for c in clients if self._is_low(c)) if (not is_muse and not is_gemini and not is_vids) else 0
         no_id = sum(1 for c in clients if not c.get("instance_id"))
         self._update_recognize_btn()
         if not self._is_recognizing():
@@ -1513,6 +1639,14 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             self.lbl_conn.setText(
                 f"🟢 识别中(Muse) | 在线 {len(primary_m)} 个 | 可用 {avail_cnt} 个"
                 + (f" | ❄️ 冷却/未登录 {unavail_cnt} 个" if unavail_cnt else "")
+            )
+        elif is_gemini:
+            primary_g = [c for c in clients if not c.get("secondary_tab")]
+            avail_cnt = sum(1 for c in primary_g if self._is_gemini_client_available(c)[0])
+            unavail_cnt = len(primary_g) - avail_cnt
+            self.lbl_conn.setText(
+                f"🟢 识别中(Gemini) | 在线 {len(primary_g)} 个 | 可用 {avail_cnt} 个"
+                + (f" | ❄️ 冷却/占用/未登录 {unavail_cnt} 个" if unavail_cnt else "")
             )
         elif is_vids:
             primary_v = [c for c in clients if not c.get("secondary_tab")]
@@ -1570,6 +1704,21 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                     else:
                         mark, color = f"❄️ {reason_m}", YELLOW
                         pts_col_txt = "冷却中"
+                elif is_gemini:
+                    ok_g, reason_g = self._is_gemini_client_available(c)
+                    if ok_g:
+                        live_st = str(c.get("status") or "").strip()
+                        mark, color = (f"💎 Gemini ({live_st})" if live_st and live_st not in ("idle", "空闲就绪") else "💎 Gemini 就绪"), GREEN
+                        pts_col_txt = "可用"
+                    elif "未登录" in reason_g:
+                        mark, color = f"🔒 {reason_g}", RED
+                        pts_col_txt = "未登录"
+                    elif "音乐" in reason_g:
+                        mark, color = f"🎵 {reason_g}", YELLOW
+                        pts_col_txt = "音乐中"
+                    else:
+                        mark, color = f"❄️ {reason_g}", YELLOW
+                        pts_col_txt = "冷却中"
                 elif is_vids:
                     ok_v, reason_v = self._is_vids_client_available(c)
                     v_lim = self._get_vids_monthly_limit_for_client(c)
@@ -1596,6 +1745,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 if c.get("secondary_tab"):
                     if is_muse:
                         mark = "🟡 同一浏览器的第2个 Muse 标签页（不分配任务）"
+                    elif is_gemini:
+                        mark = "🟡 同一浏览器的第2个 Gemini 标签页（不分配任务）"
                     elif is_vids:
                         mark = "🟡 同一浏览器的第2个 Vids 标签页（不分配任务）"
                     else:
@@ -1610,7 +1761,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                     c["_name_pushed"] = True
                     self.plugin_server.set_instance_name(cid, saved)
                 id_txt = (iid or "(旧版插件无ID)") + (f"（{alias}）" if alias else "")
-                email_txt = email or ("(Muse 浏览器)" if is_muse else ("(Vids 浏览器)" if is_vids else "(未识别账号)"))
+                email_txt = email or ("(Muse 浏览器)" if is_muse else ("(Gemini 浏览器)" if is_gemini else ("(Vids 浏览器)" if is_vids else "(未识别账号)")))
                 if email and email_count.get(email, 0) > 1:
                     email_txt += "  ⚠️同邮箱多个浏览器"
                 tip = f"client_id: {cid}\n浏览器进程 PID: {c.get('browser_pid') or '-'}\n用户数据目录: {c.get('user_data_dir') or '-'}"
@@ -1622,7 +1773,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 if entry:
                     bl = [b for b in self.batches if b["id"] in entry["batch_ids"]]
                     self._put(self.tbl_browsers, i, 5, "、".join(b["short"] for b in bl), color)
-                    if is_muse:
+                    if is_muse or is_gemini:
                         self._put(self.tbl_browsers, i, 6, f"{len(bl)} 条", color, center=True)
                     elif is_vids:
                         cnt_v = sum(len(b.get("tasks") or []) for b in bl)
@@ -1668,12 +1819,18 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
 
     def _refresh_batches(self):
         is_muse = self._is_muse_engine()
+        is_gemini = self._is_gemini_engine()
         is_vids = (self._active_hosted_engine() == "vids")
         total_pts = sum(b["points"] for b in self.batches)
         unassigned = [b for b in self.batches if not b.get("cid")]
         if is_muse:
             self.lbl_summary.setText(
                 f"🎨 Muse 共 {len(self.batches)} 条分镜（直存免归位）"
+                + (f" · ⚠️ 未分配 {len(unassigned)} 条" if unassigned else "")
+            )
+        elif is_gemini:
+            self.lbl_summary.setText(
+                f"💎 Gemini 共 {len(self.batches)} 条分镜（直存免归位）"
                 + (f" · ⚠️ 未分配 {len(unassigned)} 条" if unassigned else "")
             )
         elif is_vids:
@@ -1690,16 +1847,19 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             self.tbl_batches.setRowCount(len(self.batches))
             for i, b in enumerate(self.batches):
                 is_mb = (b.get("engine") == "muse")
+                is_gb = (b.get("engine") == "gemini")
                 is_vb = (b.get("engine") == "vids")
                 self._put(self.tbl_batches, i, 0, b["project_label"], tip=b["project_path"])
-                self._put(self.tbl_batches, i, 1, f"第 {b['batch_no']} 条" if is_mb else f"第 {b['batch_no']} 批", center=True)
+                self._put(self.tbl_batches, i, 1, f"第 {b['batch_no']} 条" if (is_mb or is_gb) else f"第 {b['batch_no']} 批", center=True)
                 self._put(self.tbl_batches, i, 2, ", ".join(str(x + 1) for x in b["seg_indices"]))
-                self._put(self.tbl_batches, i, 3, "Muse" if is_mb else ("Vids" if is_vb else f"{b['points']}"), center=True)
+                self._put(self.tbl_batches, i, 3, "Muse" if is_mb else ("Gemini" if is_gb else ("Vids" if is_vb else f"{b['points']}")), center=True)
                 if b.get("cid"):
                     self._put(self.tbl_batches, i, 4, self._label(b) + ("  [低积分号]" if b.get("to_low") else ""))
                 else:
                     un_txt = "⚠️ 未分配（没有可用 Muse 浏览器）" if is_mb else (
-                        "⚠️ 未分配（没有本月可用 Vids 浏览器）" if is_vb else "⚠️ 未分配（没有积分足够的浏览器）"
+                        "⚠️ 未分配（没有可用 Gemini 浏览器）" if is_gb else (
+                            "⚠️ 未分配（没有本月可用 Vids 浏览器）" if is_vb else "⚠️ 未分配（没有积分足够的浏览器）"
+                        )
                     )
                     self._put(self.tbl_batches, i, 4, un_txt, YELLOW)
 
@@ -1709,6 +1869,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 pending_cnt = b.get("upload_pending_count") or len(b["images"])
                 if is_mb:
                     txt, col = f"🎨 随任务直传 ({len(b['images'])} 图)", GREEN
+                elif is_gb:
+                    txt, col = f"💎 随任务直传 ({len(b['images'])} 图)", GREEN
                 elif is_vb:
                     txt, col = f"🎥 运行时自动传图 ({len(b['images'])} 图)", GREEN
                 elif st == "成功":
@@ -1734,6 +1896,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 txt = rs
                 if is_mb and rs == "生成中" and b.get("muse_live_msg"):
                     txt = f"🎨 {b['muse_live_msg']}"
+                elif is_gb and rs == "生成中" and b.get("gemini_live_msg"):
+                    txt = f"💎 {b['gemini_live_msg']}"
                 elif rs == "未开始" and self.running and b.get("cid") and b["upload_state"] == "成功" and b["cid"] not in self.run_released_cids:
                     txt = "⏳ 排队等待下一批"
                     col = YELLOW
@@ -1804,6 +1968,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             self.combo_flow_browser_group.addItem(f"📁 {g} ({counts.get(g, 0)})", g)
         if self._is_muse_engine():
             target_group = self.muse_wave_group
+        elif self._is_gemini_engine():
+            target_group = self.gemini_wave_group
         elif self._is_vids_engine():
             target_group = self.vids_wave_group
         else:
@@ -1811,12 +1977,16 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         idx = self.combo_flow_browser_group.findData(target_group)
         if idx < 0 and self._is_muse_engine():
             idx = self.combo_flow_browser_group.findData("Muse分组")
+        elif idx < 0 and self._is_gemini_engine():
+            idx = self.combo_flow_browser_group.findData("Gemini分组")
         elif idx < 0 and self._is_vids_engine():
             idx = self.combo_flow_browser_group.findData("Vids分组")
         if idx < 0:
             idx = 0
             if self._is_muse_engine():
                 self.muse_wave_group = "__ALL__"
+            elif self._is_gemini_engine():
+                self.gemini_wave_group = "__ALL__"
             elif self._is_vids_engine():
                 self.vids_wave_group = "__ALL__"
             else:
@@ -1848,6 +2018,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         if val:
             if self._is_muse_engine():
                 self.muse_wave_group = str(val)
+            elif self._is_gemini_engine():
+                self.gemini_wave_group = str(val)
             elif self._is_vids_engine():
                 self.vids_wave_group = str(val)
             else:
@@ -2088,11 +2260,14 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             return
         from views.browser_manager_tab import WaveRunConfigDialog
         is_muse = self._is_muse_engine()
+        is_gemini = self._is_gemini_engine()
         is_vids = self._is_vids_engine()
         is_dual = self._is_dual_flow_vids_engine()
         groups, counts, checked_cnt, total_cnt = self._browser_group_stats()
         if is_muse:
             active_wave_group = self.muse_wave_group
+        elif is_gemini:
+            active_wave_group = self.gemini_wave_group
         elif is_vids:
             active_wave_group = self.vids_wave_group
         else:
@@ -2101,12 +2276,17 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         default_grp = "__ALL__" if active_wave_group in ("__ALL__", "__CHECKED__") else active_wave_group
         if is_muse and default_grp == "__ALL__" and "Muse分组" in groups:
             default_grp = "Muse分组"
+        elif is_gemini and default_grp == "__ALL__" and "Gemini分组" in groups:
+            default_grp = "Gemini分组"
         elif is_vids and default_grp == "__ALL__" and "Vids分组" in groups:
             default_grp = "Vids分组"
         def_all_p = getattr(self, "flow_wave_all_projects", True)
         if is_muse:
             est_batches = self._count_pending_muse_segments_for_wave(def_all_p)
             plat_lbl = "Muse 全局托管（口播）"
+        elif is_gemini:
+            est_batches = self._count_pending_gemini_segments_for_wave(def_all_p)
+            plat_lbl = "Gemini 全局托管（创作视频）"
         elif is_vids:
             est_batches = self._count_pending_vids_tasks_for_wave(def_all_p)
             plat_lbl = "Google Vids 全局托管（月度额度）"
@@ -2127,7 +2307,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             default_timeout=getattr(self, "flow_wave_timeout", self.DEFAULT_FLOW_WAVE_TIMEOUT),
             default_auto_close=getattr(self, "flow_wave_auto_close", True),
             default_all_projects=def_all_p,
-            show_max_points_per_account=(not is_muse and not is_vids),
+            show_max_points_per_account=(not is_muse and not is_gemini and not is_vids),
             default_max_points_per_account=self._current_max_points_per_account(),
             default_allow_pro_fallback=self._current_allow_pro_fallback(),
             group_counts=counts,
@@ -2141,6 +2321,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         picked_grp = "__CHECKED__" if cfg["only_checked"] else (cfg["group_name"] or "__ALL__")
         if is_muse:
             self.muse_wave_group = picked_grp
+        elif is_gemini:
+            self.gemini_wave_group = picked_grp
         elif is_vids:
             self.vids_wave_group = picked_grp
         else:
@@ -2149,14 +2331,14 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         self.flow_wave_timeout = cfg["connect_timeout_sec"]
         self.flow_wave_auto_close = cfg["auto_close_wave"]
         self.flow_wave_all_projects = cfg["all_projects"]
-        if not is_muse and not is_vids and "max_points_per_account" in cfg:
+        if not is_muse and not is_gemini and not is_vids and "max_points_per_account" in cfg:
             mpa_val = max(0, min(10000, int(cfg["max_points_per_account"] or 0)))
             self.max_points_per_account = mpa_val
             if hasattr(self, "spin_max_points_per_account"):
                 self.spin_max_points_per_account.blockSignals(True)
                 self.spin_max_points_per_account.setValue(mpa_val)
                 self.spin_max_points_per_account.blockSignals(False)
-        if not is_muse and not is_vids and "allow_pro_fallback" in cfg:
+        if not is_muse and not is_gemini and not is_vids and "allow_pro_fallback" in cfg:
             fb_val = bool(cfg["allow_pro_fallback"])
             self.allow_pro_fallback = fb_val
             if hasattr(self, "chk_allow_pro_fallback"):
@@ -2169,6 +2351,10 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             if is_muse:
                 self._log(
                     f"💾 已保存 Muse 单窗并发参数（分组={self.muse_wave_group} · 最大同时在线 {self.flow_wave_size} 个 · 超时 {self.flow_wave_timeout}s）"
+                )
+            elif is_gemini:
+                self._log(
+                    f"💾 已保存 Gemini 单窗并发参数（分组={self.gemini_wave_group} · 最大同时在线 {self.flow_wave_size} 个 · 超时 {self.flow_wave_timeout}s）"
                 )
             elif is_vids:
                 self._log(
@@ -2208,7 +2394,22 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             )
             return
         bm_model = self._get_bm_model()
-        if is_muse:
+        if is_gemini:
+            if bm_model and callable(getattr(bm_model, "filter_and_order_gemini_profiles_for_wave", None)):
+                kept, skipped = bm_model.filter_and_order_gemini_profiles_for_wave(profiles)
+                if skipped:
+                    self._log(
+                        f"⏭️ 已自动跳过处于冷却期或未登录 Gemini 的分身 {len(skipped)} 个；剩余可用 Gemini 账号 {len(kept)} 个"
+                    )
+                profiles = kept
+                if not profiles:
+                    QMessageBox.information(
+                        self, "暂无可用 Gemini 账号",
+                        "所选分组中的 Gemini 分身当前均处于冷却期或标记为未登录。\n"
+                        "可在「🌐 浏览器管理」右键清除 Gemini 冷却标记，或更换未冷却分组。",
+                    )
+                    return
+        elif is_muse:
             if bm_model and callable(getattr(bm_model, "filter_and_order_muse_profiles_for_wave", None)):
                 kept, skipped = bm_model.filter_and_order_muse_profiles_for_wave(profiles)
                 if skipped:
@@ -2267,7 +2468,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         self._flow_wave_ready_cids = set()
         self.flow_wave_active = True
         self._flow_rolling_mode = bool(use_rolling)
-        self._flow_rolling_engine = "muse" if is_muse else "flow"
+        self._flow_rolling_engine = "muse" if is_muse else ("gemini" if is_gemini else "flow")
         if use_rolling:
             self.batches = []
             self.plan = {}
@@ -2282,6 +2483,12 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 self._log(
                     f"🎨 启动 Muse 口播单窗动态并发（共 {tot_seg_cnt} 条分镜 · {len(profiles)} 个可用 Muse 账号 · 最大同时在线 {cfg['wave_size']} 个；"
                     f"单号连续刷到额度耗尽自动标记 {cd_h}h 冷却并秒换下一号，审核拦截不冷却账号直接跑下一条，视频直存目标路径免归位！）"
+                )
+            elif is_gemini:
+                cd_h = bm_model.get_default_gemini_cooldown_hours() if (bm_model and hasattr(bm_model, "get_default_gemini_cooldown_hours")) else 24
+                self._log(
+                    f"💎 启动 Gemini 创作视频单窗动态并发（共 {tot_seg_cnt} 条分镜 · {len(profiles)} 个可用 Gemini 账号 · 最大同时在线 {cfg['wave_size']} 个；"
+                    f"自动点「+ → 创作视频 → 画幅/视频模式」，单号连刷至额度耗尽自动标记 {cd_h}h 冷却并换号，审核拦截跳过不冷却，视频直存免归位！）"
                 )
             else:
                 self._log(
@@ -2303,6 +2510,17 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 max_browsers_fn=(lambda ap=cfg["all_projects"]: self._count_unassigned_muse_segments_for_rolling(ap)),
                 profile_filter_fn=(bm_model.is_muse_available if (bm_model and callable(getattr(bm_model, "is_muse_available", None))) else None),
                 owner_label="🤖 全局托管(Muse)",
+            )
+        elif is_gemini:
+            start_kwargs = dict(
+                wave_size=cfg["wave_size"],
+                platform="gemini",
+                stagger_sec=stagger,
+                connect_timeout_sec=cfg["connect_timeout_sec"],
+                auto_close_wave=cfg["auto_close_wave"],
+                max_browsers_fn=(lambda ap=cfg["all_projects"]: self._count_unassigned_gemini_segments_for_rolling(ap)),
+                profile_filter_fn=(bm_model.is_gemini_available if (bm_model and callable(getattr(bm_model, "is_gemini_available", None))) else None),
+                owner_label="🤖 全局托管(Gemini)",
             )
         else:
             start_kwargs = dict(
@@ -2530,6 +2748,24 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             if isinstance(c, dict) and not c.get("secondary_tab") and str(c.get("platform") or "").lower() == "muse"
         ]
 
+    def _get_gemini_clients_from_server(self) -> list[dict]:
+        ps = getattr(self, "plugin_server", None)
+        if not ps:
+            return []
+        getter = getattr(ps, "get_online_clients", None) or getattr(ps, "get_all_clients", None)
+        if not callable(getter):
+            return []
+        try:
+            raw = getter(platform="gemini")
+        except TypeError:
+            raw = getter()
+        except Exception:
+            return []
+        return [
+            c for c in (raw or [])
+            if isinstance(c, dict) and not c.get("secondary_tab") and str(c.get("platform") or "").lower() in ("gemini", "gemini_music")
+        ]
+
     def _get_vids_clients_from_server(self) -> list[dict]:
         ps = getattr(self, "plugin_server", None)
         if not ps:
@@ -2754,6 +2990,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         self._rolling_upload_pending = {}
         self._rolling_upload_retries = {}
         self._muse_nav_wait_until = {}
+        self._gemini_nav_wait_until = {}
         self._vids_dispatched_seg_keys = set()
         self._flow_rolling_engine = "flow"
         self._rolling_batches_cache = None
@@ -2919,6 +3156,9 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         if self._is_rolling_muse():
             stall_span = float(getattr(self, "MUSE_ROLLING_GEN_STALL_TIMEOUT_SEC", 900.0) or 900.0)
             hard_span = max(stall_span + 300.0, float(n_tasks) * stall_span)
+        elif self._is_rolling_gemini():
+            stall_span = float(getattr(self, "GEMINI_ROLLING_GEN_STALL_TIMEOUT_SEC", 900.0) or 900.0)
+            hard_span = max(stall_span + 300.0, float(n_tasks) * stall_span)
         elif self._is_rolling_vids():
             stall_span = 480.0
             hard_span = max(900.0, float(n_tasks) * 480.0)
@@ -2934,6 +3174,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             "hard_deadline": now_m + hard_span,
             "task_count": n_tasks,
             "is_muse": self._is_rolling_muse(),
+            "is_gemini": self._is_rolling_gemini(),
             "is_vids": self._is_rolling_vids(),
         }
         if not self._flow_rolling_watchdog_timer.isActive():
@@ -2972,13 +3213,17 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         ack_limit = max(0.1, float(self._rolling_dispatch_ack_timeout_sec or self.ROLLING_DISPATCH_ACK_TIMEOUT_SEC))
         default_stall_limit = max(0.2, float(self._rolling_gen_stall_timeout_sec or self.ROLLING_GEN_STALL_TIMEOUT_SEC))
         muse_stall_limit = max(60.0, float(getattr(self, "MUSE_ROLLING_GEN_STALL_TIMEOUT_SEC", 900.0) or 900.0))
+        gemini_stall_limit = max(60.0, float(getattr(self, "GEMINI_ROLLING_GEN_STALL_TIMEOUT_SEC", 900.0) or 900.0))
         tripped = []
         for cid_s, wd in list(self._flow_rolling_run_watchdogs.items()):
             if cid_s in self._flow_rolling_retired_cids or cid_s in self._flow_rolling_closing_cids:
                 self._flow_rolling_run_watchdogs.pop(cid_s, None)
                 continue
             phase = str(wd.get("phase") or "dispatching")
-            stall_limit = muse_stall_limit if wd.get("is_muse") else (480.0 if wd.get("is_vids") else default_stall_limit)
+            stall_limit = (
+                muse_stall_limit if wd.get("is_muse")
+                else (gemini_stall_limit if wd.get("is_gemini") else (480.0 if wd.get("is_vids") else default_stall_limit))
+            )
             if phase == "dispatching" and (now_m - float(wd.get("sent_at") or now_m)) >= ack_limit:
                 tripped.append((cid_s, wd, f"发送任务后 {int(round(ack_limit))} 秒无插件接收确认"))
             elif phase == "generating" and (
@@ -3237,6 +3482,42 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 return c
         return None
 
+    def _count_pending_gemini_segments_for_wave(self, all_projects: bool) -> int | None:
+        try:
+            batches, errors = self._collect_project_batches(all_projects)
+            if errors and not batches:
+                return None
+            return sum(len(b.get("tasks") or []) for b in (batches or []))
+        except Exception:
+            return None
+
+    def _count_unassigned_gemini_segments_for_rolling(self, all_projects: bool) -> int | None:
+        try:
+            unclaimed = self._collect_unclaimed_rolling_segments(all_projects)
+            if not unclaimed:
+                return 0
+            probes_cnt = len(self._flow_rolling_probes)
+            return max(0, len(unclaimed) - probes_cnt)
+        except Exception:
+            return None
+
+    def _get_rolling_gemini_client(self, cid: str):
+        cid_s = str(cid or "").strip()
+        if not cid_s:
+            return None
+        for c in self._get_gemini_clients_from_server():
+            if str(c.get("client_id") or "") == cid_s:
+                return c
+        ps = getattr(self, "plugin_server", None)
+        if ps and callable(getattr(ps, "get_client", None)):
+            c = ps.get_client(cid_s)
+            if isinstance(c, dict) and not c.get("secondary_tab") and str(c.get("platform") or "").lower() in ("gemini", "gemini_music"):
+                return c
+        for c in self._clients():
+            if str(c.get("client_id") or "") == cid_s and not c.get("secondary_tab"):
+                return c
+        return None
+
     def _count_pending_vids_tasks_for_wave(self, all_projects: bool) -> int | None:
         try:
             batches, errors = self._collect_project_batches(all_projects)
@@ -3305,6 +3586,8 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             return self._get_rolling_vids_client(cid)
         if self._is_rolling_muse():
             return self._get_rolling_muse_client(cid)
+        if self._is_rolling_gemini():
+            return self._get_rolling_gemini_client(cid)
         cid_s = str(cid or "").strip()
         if not cid_s:
             return None
@@ -3345,6 +3628,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
 
         self._flow_wave_ready_cids.add(cid_s)
         is_muse = self._is_rolling_muse()
+        is_gemini = self._is_rolling_gemini()
         is_vids = self._is_rolling_vids()
         if not is_vids and self.plugin_server and callable(getattr(self.plugin_server, "send_rpc_action", None)):
             try:
@@ -3352,7 +3636,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             except Exception:
                 pass
         now_mono = _t.monotonic()
-        probe_timeout = 12.0 if (is_muse or is_vids) else float(getattr(self, "ROLLING_PAGE_READY_TIMEOUT_SEC", 30.0) or 30.0)
+        probe_timeout = 12.0 if (is_muse or is_gemini or is_vids) else float(getattr(self, "ROLLING_PAGE_READY_TIMEOUT_SEC", 30.0) or 30.0)
         self._flow_rolling_probes[cid_s] = {
             "cid": cid_s,
             "profile": dict(prof or {}),
@@ -3360,6 +3644,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             "deadline": now_mono + probe_timeout,
             "last_retry_at": now_mono,
             "is_muse": is_muse,
+            "is_gemini": is_gemini,
             "is_vids": is_vids,
         }
         if not self._flow_rolling_probe_timer.isActive():
@@ -3381,9 +3666,9 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 continue
             if ctx.get("is_vids"):
                 ready_items.append((cid_s, ctx))
-            elif ctx.get("is_muse"):
-                muse_ready = (c.get("logged_in") is not None) or bool(c.get("page_ready"))
-                if muse_ready or now_mono >= ctx["deadline"]:
+            elif ctx.get("is_muse") or ctx.get("is_gemini"):
+                ready_ok = (c.get("logged_in") is not None) or bool(c.get("page_ready"))
+                if ready_ok or now_mono >= ctx["deadline"]:
                     ready_items.append((cid_s, ctx))
                 elif now_mono - ctx["last_retry_at"] >= 2.0:
                     ctx["last_retry_at"] = now_mono
@@ -3719,6 +4004,99 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         self.batches.append(b)
         return b, had_unclaimed
 
+    def _allocate_single_gemini_rolling_batch(
+        self,
+        client_dict: dict,
+        *,
+        profile_id: str = "",
+        append_to_entry: bool = False,
+    ) -> tuple[dict | None, bool]:
+        """为单个健康 Gemini 浏览器从未认领口播分镜池中取出 1 条待生成任务，免预上传、直存目标路径（免归位）。"""
+        from views.hosted.allocation_mixin import _collect_task_image_paths
+        all_p = bool((self._flow_wave_cfg or {}).get("all_projects", True))
+        unclaimed = self._collect_unclaimed_rolling_segments(all_p)
+        had_unclaimed = bool(unclaimed)
+        if not had_unclaimed:
+            return None, False
+
+        pid_s = str(profile_id or "").strip()
+        has_other_profiles = self._has_other_rolling_profiles_besides(pid_s) if pid_s else False
+        ordered = sorted(
+            unclaimed,
+            key=lambda x: (0 if int(x.get("fail_cnt") or 0) > 0 else 1, x["project_path"], int(x["seg"])),
+        )
+        picked = None
+        for x in ordered:
+            if has_other_profiles and pid_s and int(x.get("fail_cnt") or 0) > 0 and x.get("last_pid") == pid_s:
+                continue
+            picked = x
+            break
+        if picked is None:
+            if has_other_profiles:
+                return None, had_unclaimed
+            picked = ordered[0]
+
+        cid = str(client_dict.get("client_id") or "")
+        pp = str(picked["project_path"] or "")
+        label = str(picked["project_label"] or Path(pp).name or "项目")
+        pid_name = Path(pp).name if pp else "gemini"
+        seg_idx = int(picked["seg"])
+        task_copy = dict(picked["task"])
+        dl_path = str(task_copy.get("download_path") or task_copy.get("target_video_path") or "").strip()
+        if dl_path:
+            task_copy["target_video_path"] = dl_path
+            task_copy["download_path"] = dl_path
+        task_copy["is_talking_head"] = True
+        task_copy["platform"] = "gemini"
+        task_copy["video_format"] = "video"
+        task_copy["segment_name"] = Path(dl_path).stem if dl_path else f"seg_{seg_idx + 1:02d}"
+
+        self._flow_rolling_batch_seq += 1
+        seq = self._flow_rolling_batch_seq
+        is_retry = int(picked.get("fail_cnt") or 0) > 0
+        imgs = _collect_task_image_paths(task_copy)
+        b = {
+            "id": self._make_batch_id(f"{pid_name}#GR{seq}"),
+            "short": f"{label.split()[0] if label else pid_name}-{'重试' if is_retry else 'Gemini'}#{seg_idx + 1}",
+            "project_path": pp,
+            "project_label": label,
+            "batch_no": seq,
+            "tasks": [task_copy],
+            "seg_indices": [seg_idx],
+            "images": imgs,
+            "points": 0,
+            "engine": "gemini",
+            "cid": cid,
+            "email": self._email(client_dict),
+            "iid": self._iid(client_dict),
+            "who": self._who(client_dict),
+            "_profile_id": pid_s,
+            "to_low": False,
+            "upload_state": "成功",
+            "upload_failed": {},
+            "run_state": "未开始",
+            "ok": 0,
+            "fail": 0,
+            "done_paths": set(),
+            "fail_msgs": {},
+        }
+        entry = self.plan.get(cid) if append_to_entry else None
+        if entry is None:
+            entry = {
+                "cid": cid,
+                "email": self._email(client_dict),
+                "iid": self._iid(client_dict),
+                "who": self._who(client_dict),
+                "points": 0,
+                "low": False,
+                "engine": "gemini",
+                "batch_ids": [],
+            }
+            self.plan[cid] = entry
+        entry["batch_ids"].append(b["id"])
+        self.batches.append(b)
+        return b, had_unclaimed
+
     def _allocate_vids_rolling_batches_for_client(
         self,
         client_dict: dict,
@@ -3887,6 +4265,50 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
                 f"🎥 [Vids 单窗并发] {lbl} 已认领 {tot_v} 个任务（按 {len(v_batches)} 个独立项目批次拆分 · {mark_note}），"
                 "即将激活窗口并依次执行！"
             )
+            self.running = True
+            self.run_released_cids.add(cid)
+            self._update_rolling_task_status_ui()
+            self._schedule_refresh()
+            self._dispatch_next(self.plan[cid])
+            self._recheck_rolling_slots_soon()
+            return
+        if self._is_rolling_gemini():
+            if self._is_gemini_profile_busy(cid, pid=pid_s, iid=str(c.get("instance_id") or "")):
+                self._log(f"🛡️ [Gemini 单窗并发] {lbl} 已有在途视频任务，严格单号串行，忽略重复认领 ({cid})")
+                return
+            ok_g, reason_g = self._is_gemini_client_available(c)
+            if not ok_g:
+                bm_model = self._get_bm_model()
+                if "未登录" in reason_g and bm_model and callable(getattr(bm_model, "record_gemini_not_logged_in", None)):
+                    c_rec = dict(c)
+                    if pid_s:
+                        c_rec["profile_id"] = pid_s
+                    bm_model.record_gemini_not_logged_in(c_rec, reason=reason_g)
+                    bm_tab = self._get_bm_tab()
+                    if bm_tab:
+                        if callable(getattr(bm_tab, "schedule_refresh", None)):
+                            bm_tab.schedule_refresh()
+                        elif callable(getattr(bm_tab, "refresh_table", None)):
+                            bm_tab.refresh_table()
+                self._log(f"⛔ [Gemini 单窗并发] {lbl} 不可用（{reason_g}），立即关闭并换下一个分身顶上")
+                self._retire_flow_rolling_client(cid, reason=f"Gemini {reason_g}", close_browser=True, allow_requeue=False)
+                return
+            bm_model = self._get_bm_model()
+            if bm_model and callable(getattr(bm_model, "clear_gemini_not_logged_in", None)):
+                c_rec = dict(c)
+                if pid_s:
+                    c_rec["profile_id"] = pid_s
+                bm_model.clear_gemini_not_logged_in(c_rec)
+            gb, had_unclaimed = self._allocate_single_gemini_rolling_batch(c, profile_id=pid_s, append_to_entry=False)
+            if not gb:
+                if had_unclaimed:
+                    self._log(f"ℹ️ [Gemini 单窗并发] {lbl} 当前无可承接分镜，回收窗口")
+                    self._retire_flow_rolling_client(cid, reason="当前无可承接分镜", close_browser=True, allow_requeue=False)
+                else:
+                    self._log(f"ℹ️ [Gemini 单窗并发] {lbl} 已无待生成分镜，立即回收该窗口")
+                    self._retire_flow_rolling_client(cid, reason="已无待生成任务", close_browser=True, allow_requeue=False)
+                return
+            self._log(f"💎 [Gemini 单窗并发] {lbl} 已认领 {gb['short']}（创作视频 8~10s · 直存免归位），立即启动生成！")
             self.running = True
             self.run_released_cids.add(cid)
             self._update_rolling_task_status_ui()
@@ -4850,6 +5272,342 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         else:
             self._check_all_done()
 
+    def _build_gemini_bm_record(self, cid: str | None) -> dict:
+        cid_s = str(cid or "").strip()
+        c = self._get_rolling_gemini_client(cid_s) if cid_s else None
+        rec = dict(c) if isinstance(c, dict) else {"client_id": cid_s, "platform": "gemini"}
+        entry = (self.plan or {}).get(cid_s) or {}
+        pid = str(
+            rec.get("profile_id")
+            or rec.get("launch_profile_id")
+            or (getattr(self, "_flow_rolling_cid_to_pid", None) or {}).get(cid_s)
+            or ""
+        ).strip()
+        sched = getattr(self, "_flow_wave_scheduler", None)
+        if not pid and sched is not None:
+            try:
+                c2p = getattr(sched, "_rolling_cid_to_pid", None) or getattr(sched, "_client_to_profile", None) or {}
+                pid = str(c2p.get(cid_s) or "").strip()
+            except Exception:
+                pass
+        if pid:
+            rec["profile_id"] = pid
+        if not rec.get("email") and entry.get("email"):
+            rec["email"] = entry["email"]
+        if not rec.get("instance_id") and entry.get("iid"):
+            rec["instance_id"] = entry["iid"]
+        return rec
+
+    def _failover_manual_gemini_batches(self, exhausted_cid: str, reason: str = "Gemini 账号不可用"):
+        cid_s = str(exhausted_cid or "").strip()
+        if not cid_s:
+            return
+        healthy = [
+            c for c in self._get_gemini_clients_from_server()
+            if str(c.get("client_id") or "") != cid_s and self._is_gemini_client_available(c)[0]
+        ]
+        pending_batches = [
+            b for b in self.batches
+            if b.get("engine") == "gemini"
+            and b.get("cid") == cid_s
+            and b.get("run_state") in ("未开始", "额度耗尽(待换号)", "未登录跳过")
+        ]
+        if not pending_batches:
+            self._check_all_done()
+            return
+        if not healthy:
+            self._log(f"⚠️ {reason}：剩余 {len(pending_batches)} 条 Gemini 视频任务暂无其他可用在线 Gemini 浏览器接手，请打开新账号或使用「💎 单窗并发」自动换号。")
+            self._check_all_done()
+            return
+        old_entry = self.plan.get(cid_s)
+        touched_entries = []
+        for idx, b in enumerate(pending_batches):
+            tgt = healthy[idx % len(healthy)]
+            tgt_cid = str(tgt.get("client_id") or "")
+            if old_entry and b["id"] in old_entry.get("batch_ids", []):
+                old_entry["batch_ids"].remove(b["id"])
+            b["cid"] = tgt_cid
+            b["email"] = self._email(tgt)
+            b["iid"] = self._iid(tgt)
+            b["who"] = self._who(tgt)
+            b["run_state"] = "未开始"
+            b["fail_msgs"] = {}
+            tgt_entry = self.plan.setdefault(
+                tgt_cid,
+                {
+                    "cid": tgt_cid,
+                    "email": self._email(tgt),
+                    "iid": self._iid(tgt),
+                    "who": self._who(tgt),
+                    "points": 0,
+                    "low": False,
+                    "engine": "gemini",
+                    "batch_ids": [],
+                },
+            )
+            if b["id"] not in tgt_entry["batch_ids"]:
+                tgt_entry["batch_ids"].append(b["id"])
+            if tgt_cid not in self.run_released_cids:
+                self.run_released_cids.add(tgt_cid)
+            if tgt_entry not in touched_entries:
+                touched_entries.append(tgt_entry)
+        self._log(f"🔄 [Gemini 自动故障转移] 已将 {len(pending_batches)} 条剩余任务从耗尽账号转移至 {len(touched_entries)} 个健康 Gemini 浏览器继续生成！")
+        self._schedule_refresh()
+        for e in touched_entries:
+            QTimer.singleShot(800, lambda ent=e: self._dispatch_next(ent))
+
+    def _handle_gemini_account_unavailable(
+        self,
+        cid: str | None,
+        *,
+        kind: str = "QUOTA_EXHAUSTED",
+        reason: str = "",
+        reset_at_ts: float = 0.0,
+        failed_batch: dict | None = None,
+    ):
+        cid_s = str(cid or "").strip()
+        if not cid_s:
+            return
+        self._clear_gemini_nav_grace(cid_s)
+        self._clear_rolling_run_watchdog(cid_s)
+        bm_model = self._get_bm_model()
+        rec = self._build_gemini_bm_record(cid_s)
+        lbl = self._label(self.plan.get(cid_s) or rec)
+        if bm_model:
+            try:
+                if kind == "NOT_LOGGED_IN":
+                    if callable(getattr(bm_model, "record_gemini_not_logged_in", None)):
+                        bm_model.record_gemini_not_logged_in(rec, reason=reason or "Gemini 未登录")
+                else:
+                    if callable(getattr(bm_model, "mark_gemini_cooldown", None)):
+                        cd_h = bm_model.get_default_gemini_cooldown_hours() if hasattr(bm_model, "get_default_gemini_cooldown_hours") else 24
+                        bm_model.mark_gemini_cooldown(
+                            rec,
+                            hours=cd_h,
+                            until_ts=float(reset_at_ts or 0.0),
+                            reason=reason or ("Gemini 账号受限" if kind == "ACCOUNT_RESTRICTED" else "Gemini 视频额度耗尽"),
+                        )
+                bm_tab = self._get_bm_tab()
+                if bm_tab:
+                    if callable(getattr(bm_tab, "schedule_refresh", None)):
+                        bm_tab.schedule_refresh()
+                    elif callable(getattr(bm_tab, "refresh_table", None)):
+                        bm_tab.refresh_table()
+            except Exception as exc:
+                logger.warning(f"更新 Gemini 账号状态失败: {exc}")
+
+        if failed_batch is not None:
+            failed_batch["_rolling_fails_accounted"] = True
+            failed_batch["run_state"] = "未登录跳过" if kind == "NOT_LOGGED_IN" else "额度耗尽(待换号)"
+
+        if kind == "NOT_LOGGED_IN":
+            self._log(f"🔒 [Gemini] {lbl} 未登录（{reason or '请先登录 gemini.google.com'}），已退回本条任务不消耗重试次数")
+        elif kind == "ACCOUNT_RESTRICTED":
+            self._log(f"🚫 [Gemini] {lbl} 账号受限（{reason or '账号受限'}），已标记冷却并退回本条任务")
+        else:
+            self._log(f"❄️ [Gemini] {lbl} 额度已耗尽（{reason or '无可用额度'}），已标记冷却并退回本条任务准备换号！")
+
+        if getattr(self, "_flow_rolling_mode", False) and getattr(self, "flow_wave_active", False):
+            self._retire_flow_rolling_client(
+                cid_s,
+                reason=f"Gemini {'未登录' if kind == 'NOT_LOGGED_IN' else '额度耗尽(冷却)'}",
+                close_browser=True,
+                allow_requeue=False,
+            )
+            self._recheck_rolling_slots_soon()
+        else:
+            self._failover_manual_gemini_batches(cid_s, reason=reason or kind)
+
+    def _try_continue_gemini_rolling_client(self, cid: str):
+        if not self.flow_wave_active or not self._flow_rolling_mode or not self._is_rolling_gemini():
+            return
+        cid_s = str(cid or "").strip()
+        if not cid_s or cid_s in self._flow_rolling_retired_cids or cid_s in self._flow_rolling_closing_cids:
+            return
+        entry = self.plan.get(cid_s)
+        c = self._resolve_client(entry) if entry else self._get_rolling_gemini_client(cid_s)
+        if not isinstance(c, dict):
+            if self._is_gemini_in_nav_grace(cid_s):
+                QTimer.singleShot(1200, lambda target_cid=cid_s: self._try_continue_gemini_rolling_client(target_cid))
+                return
+            self._retire_flow_rolling_client(cid_s, reason="Gemini 切新对话后连接断开", close_browser=True, allow_requeue=False)
+            return
+
+        real_cid = str(c.get("client_id") or cid_s)
+        if real_cid != cid_s and cid_s in self._flow_rolling_cid_to_pid:
+            self._flow_rolling_cid_to_pid[real_cid] = self._flow_rolling_cid_to_pid[cid_s]
+        pid_s = self._flow_rolling_cid_to_pid.get(real_cid) or self._flow_rolling_cid_to_pid.get(cid_s, "")
+
+        if self._is_gemini_profile_busy(real_cid, pid=pid_s, iid=str(c.get("instance_id") or "")):
+            return
+        cur_entry = self.plan.get(real_cid) or entry
+        if cur_entry:
+            mine = [b for b in self.batches if b["id"] in cur_entry["batch_ids"]]
+            if any(b.get("run_state") in ("已发送", "生成中") for b in mine):
+                return
+
+        ok_g, reason_g = self._is_gemini_client_available(c)
+        if not ok_g:
+            self._log(f"❄️ [Gemini 单窗并发] {self._label(c)} 状态变更为不可用（{reason_g}），关闭并换下一号")
+            self._retire_flow_rolling_client(real_cid, reason=f"Gemini {reason_g}", close_browser=True, allow_requeue=False)
+            return
+
+        gb, had_unclaimed = self._allocate_single_gemini_rolling_batch(c, profile_id=pid_s, append_to_entry=True)
+        if not gb:
+            if had_unclaimed:
+                self._log(f"ℹ️ [Gemini 单窗并发] {self._label(c)} 暂无适合本号承接的分镜，回收窗口让其他账号接力")
+            else:
+                self._log(f"✅ [Gemini 单窗并发] {self._label(c)} 已将全部待生成视频任务跑完，回收该窗口")
+            self._retire_flow_rolling_client(real_cid, reason="Gemini 任务已全部完成", close_browser=None, allow_requeue=False)
+            return
+
+        self._clear_gemini_nav_grace(cid_s)
+        self._clear_gemini_nav_grace(real_cid)
+        self._log(f"🔁 [Gemini 连刷] {self._label(c)} 已准备新对话，自动接续下一条：{gb['short']}")
+        self.running = True
+        self.run_released_cids.add(real_cid)
+        self._update_rolling_task_status_ui()
+        self._schedule_refresh()
+        self._dispatch_next(self.plan[real_cid])
+        self._recheck_rolling_slots_soon()
+
+    def _handle_gemini_hosted_batch_finished(self, b: dict, msg: dict):
+        """处理 Gemini 插件回传的 hosted_batch_finished：直存验收、审核拦截不冷却续跑、额度耗尽冷却换号。"""
+        cid_s = str(b.get("cid") or msg.get("client_id") or "").strip()
+        b.pop("gemini_live_msg", None)
+        if getattr(self, "_flow_rolling_mode", False):
+            self._clear_rolling_run_watchdog(cid_s)
+
+        results = msg.get("results") or []
+        quota_exhausted = bool(msg.get("quota_exhausted")) or str(msg.get("error_code") or "").upper() == "QUOTA_EXHAUSTED"
+        not_logged_in = (str(msg.get("error_code") or "").upper() == "NOT_LOGGED_IN") or (msg.get("logged_in") is False)
+        account_restricted = str(msg.get("error_code") or "").upper() == "ACCOUNT_RESTRICTED"
+        moderation_blocked = False
+        reset_at_ts = float(msg.get("reset_at_ts") or 0.0)
+        special_reason = str(msg.get("message") or msg.get("login_reason") or "").strip()
+
+        for r in results:
+            if not isinstance(r, dict):
+                continue
+            dp = str(r.get("download_path") or r.get("target_video_path") or r.get("saved_path") or "").strip()
+            if not dp and b.get("tasks"):
+                dp = str((b["tasks"][0] or {}).get("download_path") or (b["tasks"][0] or {}).get("target_video_path") or "").strip()
+            r_status = str(r.get("status") or "").strip().lower()
+            r_code = str(r.get("error_code") or "").strip().upper()
+            r_msg = str(r.get("message") or "").strip()
+
+            if r_status == "success":
+                self._record_success(b, dp, direct_saved=bool(r.get("direct_saved", True)))
+            else:
+                if r.get("quota_exhausted") or r_code == "QUOTA_EXHAUSTED":
+                    quota_exhausted = True
+                    reset_at_ts = max(reset_at_ts, float(r.get("reset_at_ts") or 0.0))
+                    if r_msg:
+                        special_reason = r_msg
+                elif r_code == "NOT_LOGGED_IN" or r.get("logged_in") is False:
+                    not_logged_in = True
+                    if r_msg:
+                        special_reason = r_msg
+                elif r.get("account_restricted") or r_code == "ACCOUNT_RESTRICTED":
+                    account_restricted = True
+                    if r_msg:
+                        special_reason = r_msg
+                elif r.get("moderation_blocked") or r_code == "MODERATION_BLOCKED":
+                    moderation_blocked = True
+                    if r_msg:
+                        special_reason = r_msg
+                if dp and dp not in b["done_paths"]:
+                    b["fail_msgs"][dp] = r_msg or r_code or "Gemini 生成失败"
+
+        b["ok"] = len(b["done_paths"])
+        b["fail"] = len([k for k in b["fail_msgs"] if k not in b["done_paths"]])
+
+        if b["ok"] > 0 and b.get("project_path"):
+            self._after_project_change(b["project_path"], reload_list=True)
+
+        if quota_exhausted or not_logged_in or account_restricted:
+            kind = "NOT_LOGGED_IN" if not_logged_in else ("ACCOUNT_RESTRICTED" if account_restricted else "QUOTA_EXHAUSTED")
+            self._handle_gemini_account_unavailable(
+                cid_s,
+                kind=kind,
+                reason=special_reason,
+                reset_at_ts=reset_at_ts,
+                failed_batch=b,
+            )
+            self._schedule_refresh()
+            return
+
+        if moderation_blocked and b["ok"] == 0:
+            b["run_state"] = "审核拦截"
+            b["_rolling_fails_accounted"] = True
+            bm_model = self._get_bm_model()
+            if bm_model and callable(getattr(bm_model, "record_gemini_moderation_blocked", None)):
+                bm_model.record_gemini_moderation_blocked(self._build_gemini_bm_record(cid_s), reason=special_reason or "内容审核拦截")
+            self._log(f"⚠️ [Gemini 审核拦截·不冷却账号] {b['short']} 触发内容审核（{special_reason or '审核拦截'}），跳过该分镜并立即继续下一条！")
+            if getattr(self, "_flow_rolling_mode", False):
+                pid_s = self._flow_rolling_cid_to_pid.get(cid_s, "")
+                for seg_i in (b.get("seg_indices") or []):
+                    self._record_rolling_segment_failure(
+                        b.get("project_path") or "",
+                        int(seg_i),
+                        b.get("short") or "",
+                        reason=f"Gemini 审核拦截: {special_reason or '内容审核'}",
+                        profile_id=pid_s,
+                        immediate_quarantine=True,
+                    )
+                self._mark_gemini_nav_grace(cid_s)
+                QTimer.singleShot(2500, lambda target_cid=cid_s: self._try_continue_gemini_rolling_client(target_cid))
+            else:
+                self._mark_gemini_nav_grace(cid_s)
+                entry = self.plan.get(cid_s)
+                if entry:
+                    QTimer.singleShot(2500, lambda e=entry: self._dispatch_next(e))
+                else:
+                    self._check_all_done()
+            self._schedule_refresh()
+            return
+
+        b["run_state"] = "完成"
+        self._log(
+            f"🏁 [Gemini] {b['short']} 完成：✅ 成功 {b['ok']}，❌ 失败 {b['fail']}"
+            + (("：" + "、".join(f"{Path(k).name}({v})" for k, v in b["fail_msgs"].items() if k not in b["done_paths"])) if b["fail"] else "")
+            + ("（插件被手动停止）" if msg.get("stopped") else "")
+        )
+        if msg.get("stopped"):
+            self._schedule_refresh()
+            if getattr(self, "_flow_rolling_mode", False) and getattr(self, "flow_wave_active", False):
+                self._retire_flow_rolling_client(cid_s, reason="插件已手动停止", close_browser=False, allow_requeue=False)
+            else:
+                self._check_all_done()
+            return
+
+        if getattr(self, "_flow_rolling_mode", False) and getattr(self, "flow_wave_active", False):
+            if b["fail"] > 0:
+                self._record_rolling_failures_for_batches([b], default_reason="Gemini 生成失败")
+                self._mark_rolling_client_error(cid_s)
+                pid_s = self._flow_rolling_cid_to_pid.get(cid_s, "")
+                consec = int(self._flow_rolling_profile_consec_fails.get(pid_s, 0) or 0) if pid_s else 1
+                if consec >= int(self._rolling_profile_max_consec_fails or 2):
+                    self._log(f"⚠️ [Gemini 单窗并发] {self._label(b)} 连续失败 {consec} 次，关闭该窗并换新分身重试")
+                    self._retire_flow_rolling_client(cid_s, reason=f"Gemini 连续失败 {consec} 次", close_browser=True, allow_requeue=False)
+                    self._recheck_rolling_slots_soon()
+                    self._schedule_refresh()
+                    return
+                self._recheck_rolling_slots_soon()
+            self._mark_gemini_nav_grace(cid_s)
+            self._update_rolling_task_status_ui()
+            self._schedule_refresh()
+            QTimer.singleShot(2500, lambda target_cid=cid_s: self._try_continue_gemini_rolling_client(target_cid))
+            return
+
+        self._mark_gemini_nav_grace(cid_s)
+        self._schedule_refresh()
+        entry = self.plan.get(cid_s)
+        if entry:
+            QTimer.singleShot(2500, lambda e=entry: self._dispatch_next(e))
+        else:
+            self._check_all_done()
+
     def _maybe_complete_rolling_flow_client(self, cid: str, *, reason: str = "单窗任务完成", force_close_browser: bool | None = None):
         if not self.flow_wave_active or not self._flow_rolling_mode:
             return
@@ -4886,6 +5644,15 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             if any(b.get("run_state") in ("已发送", "生成中") or (b.get("run_state") == "未开始" and b.get("upload_state") == "成功") for b in mine):
                 return
             self._try_continue_muse_rolling_client(cid_s)
+            return
+        if self._is_rolling_gemini():
+            entry = self.plan.get(cid_s)
+            if not entry:
+                return
+            mine = [b for b in self.batches if b["id"] in entry["batch_ids"]]
+            if any(b.get("run_state") in ("已发送", "生成中") or (b.get("run_state") == "未开始" and b.get("upload_state") == "成功") for b in mine):
+                return
+            self._try_continue_gemini_rolling_client(cid_s)
             return
         if any(item.get("cid") == cid_s for item in self._rolling_upload_wait_queue):
             return
@@ -5088,6 +5855,9 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
         if self._is_muse_in_nav_grace(cid_s):
             self._log(f"🔄 [Muse 单窗并发] 浏览器正在自动跳转 /thread/new 空白旁聊，等待短瞬重连（{cid_s}）...")
             return
+        if self._is_gemini_in_nav_grace(cid_s):
+            self._log(f"🔄 [Gemini 单窗并发] 浏览器正在自动切换新对话，等待短瞬重连（{cid_s}）...")
+            return
         self._clear_rolling_run_watchdog(cid_s)
         if cid_s in self._flow_rolling_probes:
             self._flow_rolling_probes.pop(cid_s, None)
@@ -5124,6 +5894,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
     def _on_flow_wave_all_finished(self, _ok: bool, _summary: str):
         was_rolling = bool(self._flow_rolling_mode)
         was_muse_rolling = was_rolling and self._is_rolling_muse()
+        was_gemini_rolling = was_rolling and self._is_rolling_gemini()
         was_vids_rolling = was_rolling and self._is_rolling_vids()
         final_stats = self._rolling_task_stats() if was_rolling else None
         quarantined_report = []
@@ -5149,6 +5920,7 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             if (
                 not was_vids_rolling
                 and not was_muse_rolling
+                and not was_gemini_rolling
                 and self._is_dual_flow_vids_engine()
                 and not getattr(self, "_dual_stop_requested", False)
                 and rem_left > 0
@@ -5169,24 +5941,26 @@ class HostedModeWidget(CruiseMixin, BrowserOpsMixin, AllocationMixin, UploadMixi
             self._apply_hosted_engine_ui()
             tail_parts = []
             if st["quarantined"] > 0:
-                if was_muse_rolling:
+                if was_muse_rolling or was_gemini_rolling:
                     tail_parts.append(f"🛑 审核拦截/重试后留置 {st['quarantined']} 条")
                 else:
                     tail_parts.append(f"🛑 重试 1 次后仍失败留置 {st['quarantined']} 条")
             if rem_left > 0:
                 if was_muse_rolling:
                     tail_parts.append(f"⚠️ 另有 {rem_left} 条因可用 Muse 账号均已冷却/耗尽未执行")
+                elif was_gemini_rolling:
+                    tail_parts.append(f"⚠️ 另有 {rem_left} 条因可用 Gemini 账号均已冷却/耗尽未执行")
                 elif was_vids_rolling:
                     tail_parts.append(f"⚠️ 另有 {rem_left} 条因本月可用 Vids 账号均已用满未执行")
                 else:
                     tail_parts.append(f"⚠️ 另有 {rem_left} 条因可用浏览器或积分耗尽未执行")
             if tail_parts:
                 tail_txt = "，" + "，".join(tail_parts)
-            elif was_muse_rolling:
-                tail_txt = "（全部口播视频已直存项目目录，免归位！）"
+            elif was_muse_rolling or was_gemini_rolling:
+                tail_txt = "（全部视频已直存项目目录，免归位！）"
             else:
                 tail_txt = "（全部任务 100% 完成！）"
-            eng_name = "Muse 口播" if was_muse_rolling else ("Google Vids" if was_vids_rolling else "Flow")
+            eng_name = "Muse 口播" if was_muse_rolling else ("Gemini 创作视频" if was_gemini_rolling else ("Google Vids" if was_vids_rolling else "Flow"))
             summary_line = f"🎉 {eng_name} 单窗动态并发全部结束（总计 {st['total']} 条分镜）：✅ 完成 {st['done']} 条{tail_txt}"
             self._log(summary_line)
             if quarantined_report:
